@@ -59,6 +59,7 @@
     "katex": "^0.16.47",
     "libarchive.js": "^2.0.2",
     "lodash": "^4.17.21",
+    "mermaid": "12.4.0",
     "pdf-merger-js": "^5.1.2",
     "pinyin-pro": "^3.26.0",
     "qrcode.react": "^3.1.0",
