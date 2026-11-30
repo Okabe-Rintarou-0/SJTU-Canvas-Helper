@@ -22,7 +22,6 @@ vi.mock("../../lib/account_sessions", () => ({ changeSessionAccount: mocks.chang
 vi.mock("../../lib/message", () => ({ useAppMessage: () => [mocks.message, null] }));
 vi.mock("../layout", () => ({ default: ({ children }: PropsWithChildren) => <>{children}</> }));
 vi.mock("../log_modal", () => ({ default: ({ onClose }: { onClose: () => void }) => <div role="dialog" aria-label="日志与反馈"><button onClick={onClose}>关闭日志</button></div> }));
-vi.mock("@lobehub/icons", () => ({ ProviderIcon: () => null }));
 vi.mock("react-json-view-ts", () => ({ default: ({ src }: { src: unknown }) => <pre>{JSON.stringify(src)}</pre> }));
 
 let config: AppConfig;
@@ -42,12 +41,14 @@ beforeEach(() => {
   mocks.saveConfig.mockResolvedValue(undefined);
   mocks.validatePath.mockResolvedValue(undefined);
   mocks.open.mockResolvedValue("D:\\Selected");
-  mocks.invoke.mockImplementation(async (command: string) => {
+  mocks.invoke.mockImplementation(async (command: string, args?: { request?: { op: string } }) => {
     if (command === "list_accounts") return ["Default", "Study"];
     if (command === "read_account_info") return { current_account: "Default" };
     if (command === "check_extra_login_status") return true;
     if (command === "get_raw_config") return JSON.stringify({ theme: "light" });
     if (command === "test_token") return { name: "测试用户" };
+    if (command === "downloaded_files") return { directory: config.save_path, files: [], totalBytes: 0, warnings: [], busy: false };
+    if (command === "app_data") return args?.request?.op === "overview" ? { directory: "D:/应用数据", totalBytes: 0, categories: [] } : [];
   });
 });
 afterEach(cleanup);
@@ -83,6 +84,13 @@ it("opens and focuses the playback proxy setting from a playback error link", as
   fireEvent.change(port, { target: { value: "3031" } });
   save();
   await waitFor(() => expect(mocks.saveConfig).toHaveBeenCalledWith(expect.objectContaining({ proxy_port: 3031 })));
+});
+
+it("focuses the PPT cleanup switch from the download settings link", async () => {
+  render(<MemoryRouter initialEntries={["/settings?focus=ppt-cleanup"]}><SettingsPage /></MemoryRouter>);
+  const cleanupSwitch = await screen.findByRole("switch", { name: "导出 PPT 时去除无用页面" });
+  expect(screen.getByText("导出 PPT 时去除无用页面")).toBeVisible();
+  await waitFor(() => expect(cleanupSwitch).toHaveFocus());
 });
 
 it("rejects empty, out-of-range and fractional playback ports before saving", async () => {
@@ -123,14 +131,11 @@ it("opens token instructions for the selected Canvas and returns to the draft", 
   expect(mocks.saveConfig).not.toHaveBeenCalled();
 });
 
-it("uses the same token instructions in first-run onboarding", async () => {
-  config.token = "";
-  render(<MemoryRouter><SettingsPage /></MemoryRouter>);
-  const tour = within(await screen.findByRole("dialog", { name: "填写您的 Canvas Token" }));
-  expect(tour.getByText("点击“创建新访问许可证”")).toBeVisible();
-  expect(tour.getByRole("link", { name: "打开 Canvas 个人设置" })).toHaveAttribute("href", "https://oc.sjtu.edu.cn/profile/settings");
-  fireEvent.click(tour.getByRole("button", { name: "下一步" }));
-  expect(screen.getByRole("dialog", { name: "填写您的下载保存目录" })).toBeVisible();
+it("links to the full-window setup guide from diagnostics", async () => {
+  await openSettings();
+  section("工具与诊断");
+  expect(screen.getByRole("link", { name: "预览配置向导" })).toHaveAttribute("href", "/setup");
+  expect(mocks.saveConfig).not.toHaveBeenCalled();
 });
 
 it("keeps edits across categories and saves all categories together", async () => {
@@ -207,8 +212,10 @@ it("retains token visibility, token test, folder selection and account creation"
   fireEvent.click(screen.getByRole("button", { name: "测试 Canvas Token" }));
   await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("test_token", { token: "test-token" }));
   expect(await screen.findByText("Token 校验通过，已连接到 测试用户 的 Canvas。")).toBeVisible();
+  section("存储与数据");
   fireEvent.click(screen.getByRole("button", { name: "选择目录" }));
   await waitFor(() => expect(screen.getByLabelText("下载保存目录")).toHaveValue("D:\\Selected"));
+  section("账号与连接");
   expect(screen.getByRole("button", { name: "删除当前账号" })).toBeDisabled();
   fireEvent.click(screen.getByRole("button", { name: "新建账号" }));
   fireEvent.change(screen.getByLabelText("新账号名称"), { target: { value: "Research" } });
@@ -300,3 +307,15 @@ it("can switch existing accounts and recover an unavailable extra login", async 
   await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("switch_account", { account: "Study" }));
   expect(mocks.changeAccount).toHaveBeenCalled();
 }, 15000);
+
+it("defaults recording topics off and saves the experiment setting", async () => {
+  await openSettings();
+  section("高级与实验");
+  const toggle = screen.getByRole("switch", { name: "生成课堂主题" });
+  expect(toggle).not.toBeChecked();
+  fireEvent.click(toggle);
+  save();
+  await waitFor(() => expect(mocks.saveConfig).toHaveBeenCalledWith(expect.objectContaining({
+    experimental_video_topics: true,
+  })));
+});
