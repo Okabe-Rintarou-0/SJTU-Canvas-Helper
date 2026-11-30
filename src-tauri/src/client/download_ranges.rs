@@ -166,14 +166,21 @@ mod tests {
         drop(stage);
         assert_eq!(std::fs::read(&target).unwrap(), b"original");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        let target2 = dir.join("complete.mp4");
-        let (stage, mut file) = StagedDownload::create(&target2, "complete").unwrap();
-        file.write_all(b"complete").unwrap();
-        file.sync_all().unwrap();
-        drop(file);
-        assert!(!target2.exists());
-        stage.publish().unwrap();
-        assert_eq!(std::fs::read(target2).unwrap(), b"complete");
+        let new_target = dir.join("complete.mp4");
+        for destination in [&target, &new_target] {
+            let (stage, mut file) = StagedDownload::create(destination, "complete").unwrap();
+            file.write_all(b"complete").unwrap();
+            file.sync_all().unwrap();
+            drop(file);
+            if destination == &target {
+                assert_eq!(std::fs::read(destination).unwrap(), b"original");
+            } else {
+                assert!(!destination.exists());
+            }
+            stage.publish().unwrap();
+            assert_eq!(std::fs::read(destination).unwrap(), b"complete");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
