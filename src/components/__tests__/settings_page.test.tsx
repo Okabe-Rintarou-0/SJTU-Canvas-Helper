@@ -197,6 +197,12 @@ it("focuses the PPT cleanup switch from the download settings link", async () =>
   await waitFor(() => expect(cleanupSwitch).toHaveFocus());
 });
 
+it("opens the external Agent settings from the Agents page link", async () => {
+  render(<MemoryRouter initialEntries={["/settings?section=ai"]}><SettingsPage /></MemoryRouter>);
+  expect(await screen.findByRole("heading", { name: "外部 Agent" })).toBeVisible();
+  expect(screen.getByRole("tab", { name: "AI 与模型" })).toHaveAttribute("aria-selected", "true");
+});
+
 it("rejects empty, out-of-range and fractional playback ports before saving", async () => {
   await openSettings();
   section("高级与实验");

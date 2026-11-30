@@ -4,6 +4,7 @@ import { useEffect, useRef } from "react";
 
 import CourseSelect from "../components/course_select";
 import BasicLayout from "../components/layout";
+import { ReferencedConversationDock } from "../components/canvas_agent_dock";
 import { WorkspaceHero } from "../components/workspace_hero";
 import SyllabusContent from "../components/syllabus_content";
 import { useReferenceLocation } from "../lib/agent_reference_location";
@@ -25,7 +26,7 @@ export default function SyllabusPage() {
   }, [referencedCourseId, locationKey, setSelectedCourseId]);
 
   return (
-    <BasicLayout>
+    <BasicLayout><ReferencedConversationDock priorityCourseId={syllabusCourseId}>
       <Box sx={{ minHeight: "100%", color: "text.primary" }}>
         <WorkspaceHero
           chipLabel="教学大纲"
@@ -50,6 +51,6 @@ export default function SyllabusPage() {
 
         <SyllabusContent courseId={syllabusCourseId} />
       </Box>
-    </BasicLayout>
+    </ReferencedConversationDock></BasicLayout>
   );
 }

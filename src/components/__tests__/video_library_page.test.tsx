@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
 import VideoPage from "../../page/video";
 import CanvasAgentPage from "../../page/agent";
-import { Link, MemoryRouter } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import RetainedVideoWorkspace from "../retained_video_workspace";
 import { clearVideoSummaryMaterials } from "../../lib/video_summary_task";
 import { canvasAgentSession } from "../../lib/canvas_agent_session";
@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({ invoke: vi.fn(), exports: vi.fn(), open: vi.fn
   generateTopics: false,
   realCourseSelect: false,
   missingKeys: [] as string[],
+  savedTranscriptKeys: [] as string[],
   unknownKeys: [] as string[],
   courses: [{ id: 10, name: "测试课程", course_code: "TEST", teachers: [], term: { id: 1, name: "2026-2027 秋" }, enrollments: [] }],
   messages: { success: vi.fn(), error: vi.fn(), info: vi.fn() },
@@ -50,9 +51,10 @@ vi.mock("../video_live_player", () => ({
   </div>,
 }));
 vi.mock("../video_library_player", () => ({
-  default: ({ initialKey, seconds, session, onClose, onMiniChange }: Parameters<typeof import("../video_library_player").default>[0]) =>
+  default: ({ initialKey, seconds, session, onClose, onMiniChange, onAsk }: Parameters<typeof import("../video_library_player").default>[0]) =>
     <div data-recording={initialKey} data-seconds={seconds} data-playlist={session.videos.map(({ videoId }) => videoId).join(",")}>
       播放器内容<button onClick={onClose}>测试关闭播放器</button><button onClick={() => onMiniChange?.(true)}>测试迷你播放</button>
+      {onAsk && <button onClick={() => onAsk(session.videos.find((video) => `${video.source}:${video.videoId}` === initialKey)!, 125125)}>问 Agents</button>}
     </div>,
 }));
 const dataMock = createDataMock();
@@ -74,7 +76,7 @@ beforeEach(() => {
   mocks.cleanUpPpt = false;
   mocks.modern = false;
   mocks.generateTopics = false;
-  mocks.realCourseSelect = false; mocks.missingKeys = []; mocks.unknownKeys = [];
+  mocks.realCourseSelect = false; mocks.missingKeys = []; mocks.savedTranscriptKeys = []; mocks.unknownKeys = [];
   mocks.open.mockResolvedValue("D:/导出"); mocks.exports.mockResolvedValue(2); mocks.saveMaterial.mockResolvedValue(true);
   mocks.invoke.mockImplementation(async (command: string, args?: { request: { key: string; title: string }; recordingKey?: string }) => {
     if (command === "read_account_info") return { current_account: "test-account", all_accounts: [] };
@@ -88,7 +90,7 @@ beforeEach(() => {
     if (command === "get_video_live_sessions") return { sessions: [], serverTime: Date.now() };
     if (command === "inspect_video_recording") {
       if (mocks.unknownKeys.includes(args!.request.key)) throw new Error("网络错误");
-      return { subtitleAvailable: !mocks.missingKeys.includes(args!.request.key), transcriptAvailable: false };
+      return { subtitleAvailable: !mocks.missingKeys.includes(args!.request.key), transcriptAvailable: mocks.savedTranscriptKeys.includes(args!.request.key) };
     }
     if (command === "prepare_video_material") return { key: args!.request.key, title: args!.request.title, text: "字幕正文", subtitleAvailable: true, srt: "字幕", warnings: [] };
     if (command === "canvas_agent_chat") return summaryReply("整堂课总结");
@@ -107,6 +109,55 @@ it("opens a recording deep link at the exact cited timestamp", async () => {
   expect(mocks.invoke).toHaveBeenCalledWith("get_agent_reference_video", {
     scope: { source: "canvas", id: 10 }, recordingKey: "canvas:b",
   });
+  fireEvent.click(screen.getByRole("button", { name: "问 Agents" }));
+  const sidebar = within(await screen.findByRole("complementary", { name: "Agents 侧栏" }));
+  const input = await sidebar.findByRole("textbox", { name: "消息" });
+  await waitFor(() => expect(input).toHaveFocus());
+  expect(sidebar.getByRole("button", { name: "录像b · 00:02:05" })).toBeVisible();
+  expect(mocks.invoke).not.toHaveBeenCalledWith("canvas_agent_chat", expect.anything());
+  fireEvent.change(input, { target: { value: "这里为什么要这样推导？" } });
+  fireEvent.click(sidebar.getByRole("button", { name: "发送" }));
+  await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("canvas_agent_chat", expect.objectContaining({
+    messages: [expect.objectContaining({ content: expect.stringContaining('"time_ms":125125') })],
+  })));
+  fireEvent.click(within(sidebar.getByRole("log")).getByRole("button", { name: "录像b · 00:02:05" }));
+  expect(screen.getByText("播放器内容")).toHaveAttribute("data-seconds", "125.125");
+});
+
+it("opens a cited recording with its conversation and prioritizes the selected course in sidebar history", async () => {
+  mocks.courses = [{ ...testCourse, term: { id: 1, name: "2025-2026 秋" } },
+    { ...secondCourse, term: { id: 2, name: "2026-2027 秋" } }];
+  const references = [{ id: "r-recording", kind: "video", label: "录像b",
+    scope: { source: "canvas", id: 10 }, recordingKey: "canvas:b" }];
+  for (const [id, title, courseId, messages] of [
+    ["linked", "录像讨论", 10, [{ id: "reply", role: "assistant", content: "参见 [12 秒](#ref=r-recording&timeMs=12540)",
+      createdAt: "2026-11-28", references }]],
+    ["other", "其他课程会话", 11, []],
+  ] as const) {
+    await dataMock.invoke({ account: "test-account", request: { op: "put", category: "history", collection: "canvas-agent",
+      key: id, version: 1, value: { id, title, courseId, messages, provider: "canvas", updatedAt: "2026-11-28" } } });
+  }
+  render(<MemoryRouter initialEntries={["/agent"]}><Routes>
+    <Route path="/agent" element={<CanvasAgentPage />} />
+    <Route path="/video" element={<VideoPage />} />
+  </Routes></MemoryRouter>);
+  fireEvent.click(await screen.findByRole("button", { name: "录像讨论 · Canvas Agent" }));
+  fireEvent.click(screen.getByRole("button", { name: "12 秒" }));
+  fireEvent.click(screen.getByRole("link", { name: "在原页面打开" }));
+
+  const sidebar = within(await screen.findByRole("complementary", { name: "Agents 侧栏" }));
+  expect(sidebar.getByRole("heading", { name: "录像讨论" })).toBeVisible();
+  expect(sidebar.getByRole("button", { name: "12 秒" })).toBeVisible();
+  expect(await screen.findByText("播放器内容")).toHaveAttribute("data-seconds", "12.54");
+  fireEvent.click(sidebar.getByRole("button", { name: "返回会话列表" }));
+  expect(sidebar.queryByRole("log")).not.toBeInTheDocument();
+  const history = within(sidebar.getByRole("list"));
+  const rows = history.getAllByRole("button");
+  expect(rows.map((item) => item.getAttribute("aria-description"))).toEqual(["测试课程", "另一门课程"]);
+  expect(rows[0]).toHaveTextContent("测试课程");
+  expect(rows[0]).toHaveAttribute("aria-current", "true");
+  fireEvent.click(rows[0]);
+  expect(sidebar.getByRole("heading", { name: "录像讨论" })).toBeVisible();
 });
 
 it("resumes a legacy saved classroom summary from Canvas Agent with its original recordings", async () => {
@@ -119,6 +170,11 @@ it("resumes a legacy saved classroom summary from Canvas Agent with its original
     messages: [{ id: "legacy-reply", role: "assistant", content: "旧正文见 [00:00:19](#video=canvas%3Ab&t=19)", createdAt: "2026-09-28T00:00:00Z" }],
   };
   localStorage.setItem("video-material-summaries-v7", JSON.stringify([prior, {
+    ...prior, key: "count-title", title: "3 小节",
+    scopes: [{ id: "same-lesson", title: "3 小节", videos: [videos[0], videos[1], {
+      ...videos[1], videoId: "d", courseBeginTime: "2026-09-28 09:50", courseEndTime: "2026-09-28 10:35",
+    }] }],
+  }, {
     ...prior, key: "unmatched", title: "仅视频空间的总结", namespace: `${JSON.stringify(["test-account", null, 89])}:ppt-cleanup-v7=0`,
     courseScope: { source: "videoSpace", id: 89 },
   }]));
@@ -127,13 +183,14 @@ it("resumes a legacy saved classroom summary from Canvas Agent with its original
   const canvasGroup = screen.getByRole("button", { name: /测试课程 · 2026-2027 秋/ });
   const unbound = screen.getByRole("button", { name: "未绑定课程" });
   expect(document.getElementById(canvasGroup.getAttribute("aria-controls")!)).toContainElement(summary);
+  expect(document.getElementById(canvasGroup.getAttribute("aria-controls")!))
+    .toContainElement(screen.getByRole("button", { name: /08:00–10:35.*课堂总结/ }));
   expect(document.getElementById(unbound.getAttribute("aria-controls")!))
     .toContainElement(screen.getByRole("button", { name: "仅视频空间的总结 · 课堂总结" }));
   fireEvent.click(summary);
   expect(await screen.findByText(/已读取本地历史/)).toBeVisible();
   expect(localStorage.getItem("video-material-summaries-v7")).toBeNull();
-  fireEvent.click(screen.getByText("所选 1 小节"));
-  expect(within(screen.getByRole("log")).getByText("原来的第二小节")).toBeVisible();
+  expect(within(screen.getByRole("log")).getByRole("button", { name: "录像b" })).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: /跳转到 原来的第二小节 · 00:00:19/ }));
   const player = await screen.findByText("播放器内容");
   expect(player).toHaveAttribute("data-recording", "canvas:b");
@@ -165,16 +222,57 @@ async function load(sections = 2) {
   else await screen.findByText(`${sections} 小节`);
   return view;
 }
-async function beginSummary(name: string | RegExp = /开始总结|转录音频后总结|查看总结/) {
-  const dialog = await screen.findByRole("dialog", { name: /^总结所选/ });
-  const button = await waitFor(() => {
-    const currentButton = within(dialog).getByRole("button", { name });
-    expect(currentButton).toBeEnabled();
-    return currentButton;
-  });
-  fireEvent.click(button);
-  await waitFor(() => expect(dialog).not.toBeInTheDocument(), { timeout: 5_000 });
+async function beginSummary() {
+  const dock = within(await screen.findByRole("complementary", { name: "Agents 侧栏" }));
+  const send = await dock.findByRole("button", { name: "发送" });
+  await waitFor(() => expect(send).toBeEnabled());
+  fireEvent.click(send);
 }
+
+it("lets an installed Agent summarize the selected classroom recordings", async () => {
+  const videoInvoke = mocks.invoke.getMockImplementation()!;
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === "list_external_agents") return ["opencode"];
+    if (command === "start_external_agent") return "local-open-code";
+    if (command === "prepare_external_agent") return { nativeSessionId: "native-class", models: [], efforts: [], replay: null };
+    if (command === "prompt_external_agent") return { ...summaryReply("OpenCode 课堂笔记"), activities: [], stopped: false };
+    return videoInvoke(command, args);
+  });
+  await load();
+  mocks.missingKeys = mocks.savedTranscriptKeys = ["canvas:a"];
+  fireEvent.click(within(screen.getByText("2026-09-28").closest("tr")!).getByRole("button", { name: "AI 总结" }));
+  const input = await screen.findByRole("textbox", { name: "消息" });
+  expect(input).toHaveValue("总结所选 2 小节");
+  const dock = within(screen.getByRole("complementary", { name: "Agents 侧栏" }));
+  expect(dock.getByRole("button", { name: "录像a" })).toBeVisible();
+  fireEvent.keyUp(dock.getByRole("button", { name: "录像b" }), { key: "Delete" });
+  expect(dock.queryByRole("button", { name: "录像b" })).not.toBeInTheDocument();
+  expect(input).toHaveValue("总结所选 1 小节");
+  fireEvent.change(input, { target: { value: "侧重解释课堂例题" } });
+  const agent = screen.getByRole("combobox", { name: "Agent" });
+  fireEvent.mouseDown(agent);
+  fireEvent.click(await screen.findByRole("option", { name: "OpenCode" }));
+  expect(input).toHaveValue("侧重解释课堂例题");
+  expect(await dock.findByText("1 小节暂无字幕。其中 1 小节已有无时间戳转录，将用于总结。")).toBeVisible();
+  expect(dock.queryByRole("checkbox")).not.toBeInTheDocument();
+  fireEvent.click(dock.getByText("发送时附加总结指令"));
+  expect(dock.getByText(/仅使用已有资料；本次未授权发起音频转录/)).toBeVisible();
+  fireEvent.click(dock.getByRole("button", { name: "修改或取消绑定课程" }));
+  const bindingDialog = screen.getByRole("dialog", { name: "设置会话课程" });
+  fireEvent.click(within(bindingDialog).getByRole("button", { name: "解除课程绑定" }));
+  await waitFor(() => expect(bindingDialog).not.toBeVisible());
+  expect(mocks.invoke).not.toHaveBeenCalledWith("prompt_external_agent", expect.anything());
+  expect(mocks.invoke).not.toHaveBeenCalledWith("prepare_video_material", expect.anything());
+  await beginSummary();
+  expect(await dock.findByText("OpenCode 课堂笔记")).toBeVisible();
+  expect(within(dock.getByRole("log")).getByRole("button", { name: "录像a" })).toBeVisible();
+  expect(mocks.invoke).toHaveBeenCalledWith("prompt_external_agent", expect.objectContaining({
+    prompt: expect.stringMatching(/本次未授权发起音频转录[\s\S]*侧重解释课堂例题[\s\S]*"recording_key":"canvas:a"/),
+  }));
+  expect(mocks.invoke.mock.calls.find(([command]) => command === "prompt_external_agent")?.[1].prompt).not.toContain("canvas:b");
+  expect(canvasAgentSession.getSnapshot().conversations[0]).toMatchObject({ courseId: null, provider: "opencode" });
+  expect(mocks.invoke).not.toHaveBeenCalledWith("canvas_agent_chat", expect.anything());
+});
 
 it("adds a video from the modern directory to the selected sidebar conversation", async () => {
   mocks.modern = true;
@@ -229,6 +327,7 @@ it.each([false, true])("drags one section and the whole lesson without including
       { scope: { source: "canvas", id: 10 }, recordingKey: "canvas:b" },
     ] });
     view.unmount();
+    if (lesson.kind !== "videoLesson") throw new Error("Expected a lesson reference");
     render(<MemoryRouter initialEntries={[referenceRoute(lesson)]}><VideoPage /></MemoryRouter>);
     expect(await screen.findByText("播放器内容")).toHaveAttribute("data-playlist", "a,b");
   } finally {
@@ -398,10 +497,10 @@ describe("video library workflows", () => {
     await load(); mocks.unknownKeys = ["canvas:a"];
     fireEvent.click(within(screen.getByText("2026-09-28").closest("tr")!).getByRole("button", { name: "AI 总结" }));
     expect(await screen.findByText("1 小节的字幕状态检查失败。")).toBeVisible();
-    expect(screen.queryByRole("button", { name: "转录音频后总结" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: "缺少字幕时转录音频" })).not.toBeInTheDocument();
     mocks.unknownKeys = []; mocks.missingKeys = ["canvas:a"];
     fireEvent.click(screen.getByRole("button", { name: "重试" }));
-    expect(await screen.findByRole("button", { name: "转录音频后总结" })).toBeEnabled();
+    expect(await screen.findByRole("checkbox", { name: "缺少字幕时转录音频" })).not.toBeChecked();
     expect(mocks.invoke.mock.calls.some(([command]) => command === "transcribe_video_material")).toBe(false);
   });
   it("keeps incomplete coverage visible while folding detailed material diagnostics", async () => {
@@ -411,7 +510,7 @@ describe("video library workflows", () => {
     mocks.invoke.mockImplementation(async (command, ...args) => command === "prepare_video_material" && args[0].request.key === "canvas:b"
       ? { key: "canvas:b", title: "第二小节", text: "", srt: "", subtitleAvailable: false, warnings: ["没有字幕"] } : original(command, ...args));
     fireEvent.click(within(screen.getByText("2026-09-28").closest("tr")!).getByRole("button", { name: "AI 总结" }));
-    await beginSummary("仅用现有资料总结");
+    await beginSummary();
     await waitFor(() => expect(screen.getByText("未纳入本次总结：2026-09-28 08:55。可重新生成以重试。")).toBeVisible());
     expect(await screen.findByRole("button", { name: "查看资料" })).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(screen.getByRole("button", { name: "查看资料" }));
@@ -432,19 +531,27 @@ describe("video library workflows", () => {
   it("lets the user summarize existing material without starting a new transcription", async () => {
     await load();
     mocks.missingKeys = ['canvas:a', 'canvas:b'];
+    mocks.savedTranscriptKeys = ['canvas:a'];
     const original = mocks.invoke.getMockImplementation()!;
     mocks.invoke.mockImplementation(async (command, ...args) => {
-      if (command === "prepare_video_material") return { key: "a", title: "课堂", text: "PPT 文字", srt: "", subtitleAvailable: false, ocrAvailable: true, warnings: [] };
+      if (command === "prepare_video_material") return { key: args[0].request.key, title: "课堂",
+        text: args[0].request.key === "canvas:a" ? "PPT 文字\n已有转录正文" : "PPT 文字",
+        srt: "", subtitleAvailable: false, transcriptAvailable: args[0].request.key === "canvas:a", ocrAvailable: true, warnings: [] };
       if (command === "canvas_agent_chat") return { ...summaryReply("整堂课总结"), artifacts: { update: { title: "递归下降与语法树" } } };
       return original(command, ...args);
     });
     fireEvent.click(within(screen.getByText("2026-09-28").closest("tr")!).getByRole("button", { name: "AI 总结" }));
-    await beginSummary("仅用现有资料总结");
+    expect(await screen.findByText("2 小节暂无字幕。其中 1 小节已有无时间戳转录，将用于总结。")).toBeVisible();
+    expect(screen.getByRole("checkbox", { name: "缺少字幕时转录音频" })).not.toBeChecked();
+    await beginSummary();
     await screen.findByText(/已保存到本地/);
     expect(await screen.findByRole("heading", { name: "递归下降与语法树" })).toBeVisible();
     expect(canvasAgentSession.getSnapshot().conversations[0]).toMatchObject({ courseId: 10, title: "递归下降与语法树" });
     expect(mocks.invoke.mock.calls.some(([command]) => command === "transcribe_video_material")).toBe(false);
-    expect(canvasAgentSession.getSnapshot().videoSummary?.transcribeMissing).toBe(false);
+    const request = mocks.invoke.mock.calls.find(([command]) => command === "canvas_agent_chat")![1];
+    expect(request.task.text).toContain("PPT 文字");
+    expect(request.task.text).toContain("已有转录正文");
+    expect(canvasAgentSession.getSnapshot().videoSummary).toMatchObject({ transcribeMissing: false });
   });
 
   it("keeps the original UI by default and retains course, filters and selection across layout changes", async () => {
@@ -625,7 +732,7 @@ describe("video library workflows", () => {
     const row = lesson.closest("tr")!;
     expect(within(row).getByRole("button", { name: "播放" })).toBeEnabled();
     expect(within(row).getByRole("button", { name: "AI 总结" })).toBeEnabled();
-    expect(screen.queryByRole("button", { name: /开始总结|转录音频后总结|查看总结/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: "消息" })).not.toBeInTheDocument();
     fireEvent.click(lesson);
     expect(screen.getByRole("button", { name: "AI 总结…" })).toBeEnabled();
     fireEvent.click(screen.getByRole("checkbox", { name: /选择日期 2026-09-29/ }));
@@ -705,7 +812,8 @@ describe("video library workflows", () => {
       await beginSummary();
       await waitFor(() => expect(finish).toBeDefined());
       choose(/另一门课/);
-      expect(screen.queryByRole("log", { name: "Agent 对话" })).not.toBeInTheDocument();
+      expect(within(screen.getByRole("complementary", { name: "Agents 侧栏" }))
+        .getByRole("log", { name: "Agent 对话" })).toBeVisible();
       await act(async () => finish("第一门课的总结"));
       expect(screen.queryByRole("button", { name: /上次总结|已保存总结/ })).not.toBeInTheDocument();
       choose(/测试课程/);
@@ -748,7 +856,7 @@ describe("video library workflows", () => {
       return original(command, args);
     });
     fireEvent.click(within(screen.getByText("2026-09-28").closest("tr")!).getByRole("button", { name: "AI 总结" }));
-    await beginSummary("仅用现有资料总结");
+    await beginSummary();
     await screen.findByText(/已保存到本地/);
     expect(screen.getByText("已覆盖 2 / 2 小节")).toBeVisible();
     fireEvent.click(await screen.findByRole("button", { name: "查看资料" }));
@@ -783,6 +891,8 @@ describe("video library workflows", () => {
       return original(command, args);
     });
     fireEvent.click(within(screen.getByText("2026-09-28").closest("tr")!).getByRole("button", { name: "AI 总结" }));
+    expect(await screen.findByText("2 小节暂无字幕。")).toBeVisible();
+    fireEvent.click(await screen.findByRole("checkbox", { name: "缺少字幕时转录音频" }));
     await beginSummary();
     await screen.findByText(/已保存到本地/);
     const text = mocks.invoke.mock.calls.find(([command]) => command === "canvas_agent_chat")![1].task.text;
@@ -933,11 +1043,7 @@ describe("video library workflows", () => {
     expect(history.getByText("2026-09-28 08:00 — 2026-09-28 08:45")).toBeVisible();
     expect(history.getByText("2026-09-28 08:55 — 2026-09-28 09:40")).toBeVisible();
     expect(history.queryByText("录像c")).not.toBeInTheDocument();
-    fireEvent.click(history.getByRole("button", { name: "关闭" }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-    openSummary();
-    expect(screen.getByRole("dialog", { name: "总结所选 2 小节" })).toBeVisible();
-    fireEvent.click(await screen.findByRole("button", { name: "查看总结" }));
+    fireEvent.click(history.getByRole("button", { name: "查看总结" }));
     await screen.findByText(/已读取本地历史/);
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(screen.getByRole("log", { name: "Agent 对话" })).toHaveTextContent("整堂课总结");

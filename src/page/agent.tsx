@@ -1,35 +1,40 @@
 import AddRoundedIcon from "@mui/icons-material/AddRounded";
+import ArrowBackRoundedIcon from "@mui/icons-material/ArrowBackRounded";
 import ArrowUpwardRoundedIcon from "@mui/icons-material/ArrowUpwardRounded";
 import NorthWestRoundedIcon from "@mui/icons-material/NorthWestRounded";
 import EditOutlinedIcon from "@mui/icons-material/EditOutlined";
-import HistoryRoundedIcon from "@mui/icons-material/HistoryRounded";
 import MoreHorizRoundedIcon from "@mui/icons-material/MoreHorizRounded";
+import SettingsOutlinedIcon from "@mui/icons-material/SettingsOutlined";
 import StopRoundedIcon from "@mui/icons-material/StopRounded";
 import TerminalRoundedIcon from "@mui/icons-material/TerminalRounded";
 import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
 import AttachFileRoundedIcon from "@mui/icons-material/AttachFileRounded";
 import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
 import SchoolOutlinedIcon from "@mui/icons-material/SchoolOutlined";
+import MemoryRoundedIcon from "@mui/icons-material/MemoryRounded";
+import SpeedRoundedIcon from "@mui/icons-material/SpeedRounded";
 import ViewSidebarOutlinedIcon from "@mui/icons-material/ViewSidebarOutlined";
 import {
-  Alert, Autocomplete, Box, Button, Chip, CircularProgress, Dialog, DialogActions,
-  DialogContent, DialogTitle, IconButton, InputBase, List, ListItemButton, ListItemIcon, ListItemText, ListSubheader,
+  Alert, Box, Button, Chip, CircularProgress, Dialog, DialogActions,
+  DialogContent, DialogTitle, IconButton, InputBase, List, ListItemButton, ListItemIcon, ListItemText,
   Menu, MenuItem, Select, Stack, TextField, Tooltip, Typography,
 } from "@mui/material";
 import { createContext, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { Components } from "react-markdown";
+import { Link as RouterLink, useInRouterContext } from "react-router-dom";
 
 import BasicLayout from "../components/layout";
 import AgentTurnActivity from "../components/agent_turn_activity";
 import AgentReferencePanel, { type ReferenceWindow } from "../components/agent_reference_panel";
 import AgentReferencePicker from "../components/agent_reference_picker";
+import AgentModelMenu from "../components/agent_model_menu";
 import MarkdownContent from "../components/markdown_content";
 import InlineCitation from "../components/inline_citation";
-import VideoSummaryScope from "../components/video_summary_scope";
+import SummaryDraftControls from "../components/summary_draft_controls";
 import VideoSummarySources from "../components/video_summary_sources";
 import { videoSummaryMarkdownComponents } from "../components/video_summary_citations";
-import AgentProviderIcon, { AgentConversationIcons } from "../components/agent_provider_icon";
+import AgentProviderIcon, { AgentConversationProvider, AgentConversationTitle } from "../components/agent_provider_icon";
 import { useAccountTransitioning } from "../lib/account_transition";
 import { useAISession } from "../lib/ai_session_store";
 import { conversationSummaryKind, fileSummaryOpening, fileSummarySuggestions, SUMMARY_KIND_LABELS, summaryTitleWithoutCourse,
@@ -45,7 +50,7 @@ import { useConfigSelector } from "../lib/hooks";
 import { useAppMessage } from "../lib/message";
 import { DEFAULT_LLM_BASE_URL, normalizeLlmModel } from "../lib/llm_config";
 import type { CanvasAgentChatMessage } from "../lib/model";
-import { referenceWindowKey, resolveReferenceLink, type AgentReference } from "../lib/agent_references";
+import { referenceAttachmentKey, referenceWindowKey, resolveReferenceLink, type AgentReference } from "../lib/agent_references";
 import { useAgentCourses } from "../lib/use_agent_courses";
 import { validConversationUpdate } from "../lib/agent_presentation";
 
@@ -67,11 +72,35 @@ const SUGGESTIONS = [
 
 const chatWidth = 760;
 const defaultModelLabel = "CLI 默认";
-const pickerSx = {
-  typography: "body2", width: "fit-content", minWidth: 0, maxWidth: "100%",
-  "& .MuiSelect-select": { pl: 0.75, pr: 3, py: 0.5, "&:focus": { bgcolor: "action.hover" } },
-  "& .MuiSelect-icon": { fontSize: 18, right: 2 },
+const controlSx = {
+  minWidth: 0, minHeight: 28, borderRadius: "999px", color: "text.secondary",
+  fontSize: "0.8125rem", fontWeight: 600, lineHeight: 1.5,
+  "&:not(.Mui-disabled):hover, &.Mui-focused, &.Mui-focusVisible": { bgcolor: "action.hover" },
 } as const;
+const controlIconSx = { fontSize: 18, flexShrink: 0 } as const;
+const controlContentSx = { display: "flex", alignItems: "center", gap: 0.75, minWidth: 0 } as const;
+const iconButtonSx = { ...controlSx, width: 28, p: 0 } as const;
+const labelButtonSx = { ...controlSx, gap: 0.75, px: 0.75, py: 0.25, maxWidth: "100%" } as const;
+const modelLabelSx = { minWidth: 0, overflowWrap: "anywhere", whiteSpace: "normal", userSelect: "none" } as const;
+const selectControlSx = {
+  ...controlSx, maxWidth: "100%",
+  "& .MuiSelect-select.MuiSelect-select": { px: 0.75, py: 0.25, borderRadius: "inherit" },
+  "& .MuiSelect-icon": { display: "none" },
+} as const;
+const iconSelectSx = {
+  ...selectControlSx, width: 28, height: 28, flexShrink: 0,
+  "& .MuiSelect-select.MuiSelect-select.MuiSelect-select": {
+    p: 0, width: "100%", height: "100%", boxSizing: "border-box", borderRadius: "inherit", display: "grid", placeItems: "center",
+  },
+} as const;
+const optionTextSlots = { primary: { variant: "body2" }, secondary: { variant: "caption", component: "div" } } as const;
+const modelMenuProps = { slotProps: { paper: { sx: { maxWidth: "calc(100vw - 32px)", userSelect: "none" } } } };
+const effortMenuProps = { slotProps: { list: { sx: { py: 0.5 } } } };
+const draftAgentSelectSx = {
+  ...selectControlSx,
+  "& .MuiSelect-select.MuiSelect-select": { pl: 0.75, pr: 3, py: 0.25, borderRadius: "inherit" },
+  "& .MuiSelect-icon": { fontSize: 17, right: 3 },
+};
 
 const ReferenceContext = createContext<{
   references: ReadonlyMap<string, AgentReference>; open: (reference: AgentReference) => void;
@@ -131,11 +160,21 @@ const AssistantText = memo(function AssistantText({ content, components, fileSum
   return <MarkdownContent components={components ?? replyMarkdown} recoverWrappedMath recoverCjkStrong={fileSummary} renderMermaid={!pending}>{content}</MarkdownContent>;
 });
 
+function MessageReferences({ references, onOpenReference, afterText = false }: {
+  references?: readonly AgentReference[]; onOpenReference: (reference: AgentReference) => void; afterText?: boolean;
+}) {
+  if (!references?.length) return null;
+  return <Stack direction="row" flexWrap="wrap" gap={0.5} sx={{ mt: afterText ? 0.75 : 0 }}>
+    {references.map((reference) => <InlineCitation key={reference.id} title={reference.label}
+      onClick={() => onOpenReference(reference)}>{reference.label}</InlineCitation>)}
+  </Stack>;
+}
+
 const Message = memo(function Message({ message, progress, canStop, onOpenReference, markdown, fileSummary,
-  proposedCourseName, changesDisabled, onResolveUpdate }: {
+  references = message.references, proposedCourseName, changesDisabled, onResolveUpdate }: {
   message: CanvasAgentChatMessage; progress?: ReplyProgress; canStop: boolean;
   onOpenReference: (reference: AgentReference) => void;
-  markdown?: Components; fileSummary?: boolean;
+  markdown?: Components; fileSummary?: boolean; references?: readonly AgentReference[];
   proposedCourseName?: string; changesDisabled: boolean;
   onResolveUpdate: (messageId: string, accept: boolean) => void;
 }) {
@@ -146,10 +185,7 @@ const Message = memo(function Message({ message, progress, canStop, onOpenRefere
         borderRadius: "6px", bgcolor: "action.hover", whiteSpace: "pre-wrap", overflowWrap: "anywhere",
       }}>
         {message.content}
-        {!!message.references?.length && <Stack direction="row" flexWrap="wrap" gap={0.5} sx={{ mt: message.content ? 0.75 : 0 }}>
-          {message.references.map((reference) => <InlineCitation key={reference.id} title={reference.label}
-            onClick={() => onOpenReference(reference)}>{reference.label}</InlineCitation>)}
-        </Stack>}
+        <MessageReferences references={references} onOpenReference={onOpenReference} afterText={!!message.content} />
       </Box>
     );
   }
@@ -194,17 +230,24 @@ export default function CanvasAgentPage() {
   return <BasicLayout fillHeight><CanvasAgentWorkspace /></BasicLayout>;
 }
 
-export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { embedded?: boolean;
+export function CanvasAgentWorkspace({ embedded = false, visible = true, composerFocus = 0, onVideoCitation, onBackToConversations, headerAction }: { embedded?: boolean;
+  visible?: boolean;
+  composerFocus?: number;
   onVideoCitation?: (reference: Extract<AgentReference, { kind: "video" }>) => boolean;
+  onBackToConversations?: () => void;
+  headerAction?: React.ReactNode;
 }) {
   const state = useAISession(session);
-  const { messages, input, provider, currentId, conversations, details, connecting, configuring, loading, progress, draftReferences, videoSummary } = state;
+  const { messages, input, provider, currentId, conversations, details, connecting, configuring, loading, progress,
+    draftReferences, summaryDraft, videoSummary } = state;
   const changingAccount = useAccountTransitioning();
   const [message] = useAppMessage();
   const [available, setAvailable] = useState<ExternalAgentProvider[] | null>(null);
   const config = useConfigSelector((state) => state.config.data);
+  const inRouter = useInRouterContext();
   const [showHistory, setShowHistory] = useState(false);
   const [menuAnchor, setMenuAnchor] = useState<HTMLElement | null>(null);
+  const [modelAnchor, setModelAnchor] = useState<HTMLElement | null>(null);
   const [dialog, setDialog] = useState<"rename" | "remove" | "terminal" | "regenerate" | "course">();
   const [title, setTitle] = useState("");
   const [collapsedCourses, setCollapsedCourses] = useState(() => new Set<string>());
@@ -213,7 +256,8 @@ export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { em
   const [workspace, setWorkspace] = useState(emptyWorkspace);
   const bodyRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
-  const modelInputRef = useRef<HTMLInputElement>(null);
+  const handledComposerFocus = useRef(0);
+  const modelButtonRef = useRef<HTMLButtonElement>(null);
   const canvasModelInputRef = useRef<{ focus(): void }>(null);
   const stickToBottom = useRef(true);
   const historyId = useId();
@@ -246,6 +290,10 @@ export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { em
   const currentCourseLabel = currentCourseId && (currentCourseOption?.label ?? missingCourseLabel(currentCourseId));
   const currentTitle = current && summaryTitleWithoutCourse(current.title, conversationSummaryKind(current) ? currentCourseOption?.name : undefined);
   const openCoursePicker = () => { setCourseToBind(courseSelection(currentCourseId)); setDialog("course"); };
+  const bindCourse = (courseId: number | null) => {
+    if (currentId) void session.setConversationCourse(currentId, courseId);
+    else session.setDraftCourse(courseId);
+  };
   const fileSummary = current?.fileSummary;
   const summaryOwner = videoSummary && summaryAccount(videoSummary.namespace);
   const returningToDraft = !!currentId && session.hasUnsentDraft();
@@ -263,37 +311,57 @@ export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { em
   const defaultProfile = modelProfiles.find(({ name }) => name === config?.llm_active_api_key);
   const defaultCanvasModel = normalizeLlmModel(defaultProfile?.model.trim() || config?.llm_model || "",
     defaultProfile?.base_url.trim() || config?.llm_base_url || DEFAULT_LLM_BASE_URL);
+  const canvasModelLabel = state.canvasModelProfile
+    ? canvasModels.find((entry) => entry.name === state.canvasModelProfile)?.model || "模型配置已不可用"
+    : defaultCanvasModel;
   const canChangeModel = provider === "canvas" ? canvasModels.length > 0 : !!details?.models.length;
-  const { modelOptions, modelGroupLabels } = useMemo(() => {
+  const modelOptions = useMemo(() => {
     const options = details?.models ?? [];
     const groups = new Map<string, typeof options>();
-    const labels = new Map<string, string>();
     for (const option of options) {
       const id = option.group?.id ?? "";
       const group = groups.get(id);
       if (group) group.push(option);
       else groups.set(id, [option]);
-      if (option.group) labels.set(id, option.group.label);
     }
-    return { modelOptions: Array.from(groups.values()).flat(), modelGroupLabels: labels };
+    return Array.from(groups.values()).flat();
   }, [details?.models]);
   const selectedModel = modelOptions.find(({ value }) => value === details?.model) ?? null;
+  const modelLabel = selectedModel?.label ?? details?.model ?? defaultModelLabel;
   const effortOptions = details?.efforts.map((option) =>
     option.value === "default" ? { ...option, label: "默认档位" } : option) ?? [];
   const selectedEffort = effortOptions.find(({ value }) => value === details?.effort);
-  const canSend = (!videoSummary || !!videoSummary.text) && (!!input.trim() || draftReferences.length > 0);
+  const effortLabel = selectedEffort?.label ?? "推理档位";
+  const externalSummaryReady = provider !== "canvas" && !!videoSummary && (videoSummary.saved
+    || messages.some(({ role, content, pending, error }) => role === "assistant" && !!content && !pending && !error));
+  const timedVideoDraft = draftReferences.some((reference) => reference.kind === "video" && reference.timeMs != null);
+  const canSend = (!videoSummary || !!videoSummary.text || externalSummaryReady)
+    && (!!input.trim() || (!summaryDraft && !timedVideoDraft && draftReferences.length > 0));
+  const summaryNamespace = videoSummary?.namespace;
+  const summaryScopes = videoSummary?.scopes;
+  const summaryReferences = useMemo(() => summaryNamespace && summaryScopes ? videoSummaryReferences(summaryNamespace, summaryScopes) : undefined,
+    [summaryNamespace, summaryScopes]);
+  const firstAttachments = messages[0]?.role === "user" ? messages[0].references : undefined;
+  const summaryAttachments = useMemo(() => {
+    if (!summaryReferences?.size) return firstAttachments;
+    const existing = new Set(firstAttachments?.map(referenceAttachmentKey));
+    const missing = [...summaryReferences.values()].filter((reference) => !existing.has(referenceAttachmentKey(reference)));
+    return missing.length ? [...(firstAttachments ?? []), ...missing] : firstAttachments;
+  }, [firstAttachments, summaryReferences]);
   const knownReferences = useMemo(() => {
     const references = new Map<string, AgentReference>();
+    for (const reference of summaryAttachments ?? []) references.set(reference.id, reference);
     for (const item of messages) {
       for (const reference of item.references ?? []) {
         if (!references.has(reference.id)) references.set(reference.id, reference);
       }
     }
     return references;
-  }, [messages]);
+  }, [messages, summaryAttachments]);
   const openReference = useCallback((reference: AgentReference) => {
-    const key = referenceWindowKey(reference);
     const timed = reference.kind === "video" && reference.timeMs != null;
+    if (timed && onVideoCitation?.(reference)) return;
+    const key = referenceWindowKey(reference);
     const seekRequest = timed ? crypto.randomUUID() : undefined;
     setWorkspace((previous) => {
       const index = previous.windows.findIndex((window) => window.key === key);
@@ -303,15 +371,13 @@ export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { em
         : previous.windows;
       return { windows, activeKey: key, visible: true };
     });
-  }, []);
+  }, [onVideoCitation]);
   const summaryMarkdown = useMemo(() => {
-    if (!videoSummary?.scopes.length) return undefined;
-    const references = videoSummaryReferences(videoSummary.namespace, videoSummary.scopes);
-    const markdown = videoSummaryMarkdownComponents(videoSummary.scopes, references.size ? (_scope, key, seconds) => {
-      const recording = references.get(key);
+    if (!summaryScopes?.length) return undefined;
+    const markdown = videoSummaryMarkdownComponents(summaryScopes, summaryReferences?.size ? (_scope, key, seconds) => {
+      const recording = summaryReferences.get(key);
       if (!recording) return;
-      const timed = { ...recording, timeMs: seconds * 1000 };
-      if (!onVideoCitation?.(timed)) openReference(timed);
+      openReference({ ...recording, timeMs: seconds * 1000 });
     } : undefined);
     const VideoCitation = markdown.a;
     return {
@@ -319,7 +385,7 @@ export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { em
       a: (props) => props.href?.startsWith("#ref=") && props.href
         ? <ReferenceLink href={props.href}>{props.children}</ReferenceLink> : <VideoCitation {...props} />,
     } satisfies Components;
-  }, [onVideoCitation, openReference, videoSummary?.namespace, videoSummary?.scopes]);
+  }, [openReference, summaryReferences, summaryScopes]);
   const closeReference = (key: string) => setWorkspace((previous) => {
     const index = previous.windows.findIndex((window) => window.key === key);
     if (index === -1) return previous;
@@ -332,6 +398,11 @@ export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { em
   useEffect(() => {
     if (!changingAccount) void session.loadHistory();
   }, [changingAccount]);
+  useLayoutEffect(() => {
+    if (!visible || composerFocus <= handledComposerFocus.current) return;
+    handledComposerFocus.current = composerFocus;
+    composerRef.current?.focus({ preventScroll: true });
+  }, [composerFocus, visible]);
   useEffect(() => {
     let active = true;
     void invoke<ExternalAgentProvider[]>("list_external_agents").then(
@@ -343,10 +414,11 @@ export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { em
   useEffect(() => {
     if (!currentId && provider !== "canvas" && !providerDisabled && !navigationDisabled
       && !state.connectionError && available?.includes(provider)) void session.prepare();
-  }, [available, currentId, navigationDisabled, provider, providerDisabled, state.connectionError]);
+  }, [available, currentId, navigationDisabled, provider, providerDisabled, state.connectionError, summaryDraft]);
   useLayoutEffect(() => {
     stickToBottom.current = true;
     setMenuAnchor(null);
+    setModelAnchor(null);
     setDialog(undefined);
   }, [currentId, provider]);
   useLayoutEffect(() => {
@@ -360,8 +432,8 @@ export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { em
   }, [changingAccount]);
   useLayoutEffect(() => {
     const body = bodyRef.current;
-    if (body && stickToBottom.current) body.scrollTo?.({ top: body.scrollHeight, behavior: "instant" });
-  }, [messages, progress?.steps, workspace.visible]);
+    if (body && visible && stickToBottom.current) body.scrollTo?.({ top: body.scrollHeight, behavior: "instant" });
+  }, [messages, progress?.steps, workspace.visible, showHistory, visible]);
 
   const start = () => {
     const preferred = session.preferredProvider();
@@ -373,26 +445,33 @@ export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { em
   const send = () => {
     if (busy || providerDisabled || !canSend) return;
     stickToBottom.current = true;
-    void session.send(input);
+    const modelIdentity = summaryDraft?.kind === "video" && provider === "canvas"
+      ? videoSummaryModelIdentity(config, state.canvasModelProfile) : undefined;
+    void session.send(input, modelIdentity);
   };
   const regenerate = (transcribeMissing: boolean) => {
     if (!videoSummary || !summaryOwner || busy) return;
     setDialog(undefined);
     void session.startVideoSummary({ scopes: videoSummary.scopes, title: current?.title ?? videoSummary.title,
-      namespace: withSummaryModelIdentity(videoSummary.namespace, videoSummaryModelIdentity(config, state.canvasModelProfile)),
+      namespace: videoSummary.provider ? videoSummary.namespace
+        : withSummaryModelIdentity(videoSummary.namespace, videoSummaryModelIdentity(config, state.canvasModelProfile)),
+      provider: videoSummary.provider,
       canvasModelProfile: state.canvasModelProfile,
+      userPrompt: messages.find(({ role }) => role === "user")?.content,
+      sessionKey: !videoSummary.provider || !videoSummary.saved ? videoSummary.key : undefined,
       organization: videoSummary.organization, cleanUpPpt: config?.experimental_ppt_cleanup === true,
       summaryOptions: videoSummaryOptions(config ?? undefined), generateTopics: config?.experimental_video_topics === true,
-      force: true, transcribeMissing }, summaryOwner, { sidebar: embedded });
+      force: !videoSummary.provider || !!videoSummary.saved, transcribeMissing }, summaryOwner, { sidebar: embedded });
   };
   const changeInput = (event: React.ChangeEvent<HTMLTextAreaElement | HTMLInputElement>) => {
     const { value, selectionStart } = event.target;
     session.update({ input: value });
-    if (busy || selectionStart == null) return;
-    const mention = /(?:^|[^a-z0-9_@])@([^\s@]*)$/i.exec(value.slice(0, selectionStart));
+    if (busy || selectionStart == null || (event.nativeEvent instanceof InputEvent && event.nativeEvent.isComposing)) return;
+    const mention = /(?:^|[^a-z0-9_@\\])@([^\s@]*)$/i.exec(value.slice(0, selectionStart));
     if (!mention) return;
-    const start = selectionStart - mention[1].length - 1;
-    if (input[start] !== "@") setReferencePicker({ query: mention[1], range: [start, selectionStart] });
+    const [, query] = mention;
+    const start = selectionStart - query.length - 1;
+    if (input[start] !== "@") setReferencePicker({ query, range: [start, selectionStart] });
   };
   const attachReference = (reference: AgentReference) => {
     session.addDraftReference(reference, referencePicker?.range);
@@ -403,7 +482,7 @@ export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { em
       session.update({ input: failedPrompt.content, draftReferences: failedPrompt.references ?? [] });
     }
     if (provider === "canvas") canvasModelInputRef.current?.focus();
-    else modelInputRef.current?.focus();
+    else setModelAnchor(modelButtonRef.current);
   };
   const copyTerminal = async () => {
     if (!details?.terminalCommand) return;
@@ -416,6 +495,9 @@ export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { em
       message.error("复制失败，可以在对话框中手动复制命令。");
     }
   };
+  const referencePanel = !!workspace.windows.length && <AgentReferencePanel {...workspace} overlay={embedded}
+    conversationId={currentId} onClose={closeReference} onHide={() => setWorkspace((previous) => ({ ...previous, visible: false }))}
+    onSelect={(activeKey) => setWorkspace((previous) => ({ ...previous, activeKey }))} />;
 
   return (
     <>
@@ -424,16 +506,16 @@ export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { em
         flex: 1, minHeight: 0, minWidth: 0,
         gridTemplateColumns: embedded ? "minmax(0, 1fr)" : { xs: "minmax(0, 1fr)", md: "204px minmax(0, 1fr)",
           lg: workspace.visible ? "204px minmax(0, 1fr) minmax(320px, 34%)" : "228px minmax(0, 1fr)" },
-        gridTemplateRows: embedded ? (showHistory ? "minmax(0, 35%) minmax(0, 1fr)" : "minmax(0, 1fr)")
-          : { xs: showHistory ? "minmax(0, 35%) minmax(0, 1fr)" : "minmax(0, 1fr)", md: "minmax(0, 1fr)" },
+        gridTemplateRows: "minmax(0, 1fr)",
       }}>
-        <Stack component="aside" aria-label="会话历史" sx={{
-          display: embedded ? (showHistory ? "flex" : "none") : { xs: showHistory ? "flex" : "none", md: "flex" }, minHeight: 0,
-          borderStyle: "solid", borderWidth: embedded ? "0 0 1px" : { xs: "0 0 1px", md: "0 1px 0 0" },
+        {!embedded && <Stack component="aside" aria-label="会话历史" sx={{
+          display: { xs: showHistory ? "flex" : "none", md: "flex" }, minHeight: 0,
+          borderStyle: "solid", borderWidth: { xs: 0, md: "0 1px 0 0" },
           borderColor: "divider", pr: { md: 1.5 },
         }}>
-          <Stack direction="row" alignItems="center" justifyContent="space-between" sx={{ pl: 1, pb: 1 }}>
-            <Typography variant="subtitle2" color="text.secondary">会话</Typography>
+          <Stack direction="row" alignItems="center" gap={0.5} sx={{ pl: 1, pb: 1 }}>
+            <Typography variant="subtitle2" color="text.secondary" sx={{ flex: 1 }}>会话</Typography>
+            <Button size="small" color="inherit" onClick={() => setShowHistory(false)} sx={{ display: { md: "none" } }}>返回会话</Button>
             <Button size="small" startIcon={<AddRoundedIcon />} onClick={() => start()} disabled={navigationDisabled}
               sx={{ borderRadius: "6px" }}>{returningToDraft ? "继续草稿" : "新会话"}</Button>
           </Stack>
@@ -466,14 +548,17 @@ export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { em
                     const title = summaryTitleWithoutCourse(item.title, summaryKind ? courseName : undefined);
                     return <ListItemButton component="li"
                       key={item.id} selected={currentId === item.id} disabled={navigationDisabled}
-                      onClick={() => { setShowHistory(false); void session.selectConversation(item.id, { sidebar: embedded }); }}
+                      onClick={() => { setShowHistory(false); void session.selectConversation(item.id); }}
                       aria-label={`${title} · ${summaryKind ? SUMMARY_KIND_LABELS[summaryKind] : AGENT_NAMES[item.provider]}`}
                       aria-current={currentId === item.id ? "true" : undefined}
                       sx={{ gap: 0.75, mb: 0.25, px: 0.75, py: 0.5, minHeight: 30, borderRadius: "6px" }}
                     >
-                      <AgentConversationIcons provider={item.provider} agentLabel={AGENT_NAMES[item.provider]} summaryKind={summaryKind} />
-                      <ListItemText primary={title} sx={{ m: 0 }} slotProps={{
-                        primary: { noWrap: true, title, fontWeight: currentId === item.id ? 600 : 400 },
+                      <AgentConversationProvider provider={item.provider} agentLabel={AGENT_NAMES[item.provider]} />
+                      <ListItemText primary={<AgentConversationTitle title={title} summaryKind={summaryKind} />} sx={{ m: 0 }} slotProps={{
+                        primary: { title, fontWeight: currentId === item.id ? 600 : 400, sx: {
+                          lineHeight: 1.35, display: "-webkit-box", WebkitBoxOrient: "vertical", WebkitLineClamp: 2,
+                          overflow: "hidden", overflowWrap: "anywhere",
+                        } },
                       }} />
                       {state.runningIds.includes(item.id) && <CircularProgress size={13} aria-label="会话进行中" sx={{ flexShrink: 0 }} />}
                     </ListItemButton>;
@@ -482,21 +567,35 @@ export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { em
               </Box>;
             })}
           </List>
-        </Stack>
+        </Stack>}
 
-        <Box sx={{ display: "grid", gridTemplateRows: "auto auto minmax(0, 1fr) auto", minWidth: 0, minHeight: 0 }}>
-          <Stack direction="row" alignItems="center" spacing={0.75} sx={{ pl: { xs: 0, md: 2.5 }, pr: 0.5, pb: 1, minHeight: 40, minWidth: 0 }}>
-            <Tooltip title="会话历史">
-              <IconButton aria-label="会话历史" aria-expanded={showHistory} onClick={() => setShowHistory(!showHistory)} sx={{ display: embedded ? "inline-flex" : { md: "none" } }}>
-                <HistoryRoundedIcon fontSize="small" />
+        <Box sx={{ display: { xs: showHistory ? "none" : "grid", md: "grid" }, position: embedded ? "relative" : undefined,
+          gridTemplateRows: "auto auto minmax(0, 1fr) auto", minWidth: 0, minHeight: 0 }}>
+          <Stack component="header" direction="row" alignItems="center" spacing={0.75} sx={{ pl: embedded ? 0.5 : { xs: 0, md: 2.5 }, pr: 0.5,
+            pt: embedded ? 0.5 : 0, pb: embedded ? 0.25 : 1, minHeight: 40, minWidth: 0 }}>
+            <Tooltip title="返回会话列表">
+              <IconButton size="small" aria-label="返回会话列表"
+                onClick={onBackToConversations ?? (() => {
+                  setShowHistory(true);
+                  setWorkspace((previous) => ({ ...previous, visible: false }));
+                })} sx={{ display: embedded ? "inline-flex" : { md: "none" } }}>
+                <ArrowBackRoundedIcon fontSize="small" />
               </IconButton>
             </Tooltip>
             <Box sx={{ flex: 1, minWidth: 0 }}>
-              <Typography variant="subtitle1" component="h1" fontWeight={650} noWrap>{currentTitle ?? "新会话"}</Typography>
+              <Typography variant="subtitle1" component="h1" fontWeight={650} noWrap>
+                {currentTitle ?? (summaryDraft?.kind === "file" ? "文件总结" : summaryDraft?.kind === "video" ? "课堂总结" : "新会话")}
+              </Typography>
               {currentCourseLabel && <Typography variant="caption" color="text.secondary" display="block" title={currentCourseLabel} noWrap>
                 {currentCourseLabel}
               </Typography>}
             </Box>
+            {(currentId || videoSummary) && (
+              <Box sx={{ ...controlContentSx, color: "text.secondary", flexShrink: 0, px: 0.75 }}>
+                <AgentProviderIcon provider={provider} size={16} />
+                <Typography variant="caption" noWrap>{AGENT_NAMES[provider]}</Typography>
+              </Box>
+            )}
             {!!workspace.windows.length && <Tooltip title="引用窗口">
               <IconButton size="small" aria-label="引用窗口" aria-expanded={workspace.visible}
                 onClick={() => setWorkspace((previous) => ({ ...previous, visible: !previous.visible }))}>
@@ -511,13 +610,15 @@ export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { em
                     <MoreHorizRoundedIcon fontSize="small" />
                   </IconButton></span>
                 </Tooltip>
-                <Menu anchorEl={menuAnchor} open={!!menuAnchor} onClose={() => setMenuAnchor(null)}>
+                <Menu anchorEl={menuAnchor} open={!!menuAnchor} onClose={() => setMenuAnchor(null)} disableScrollLock={embedded}
+                  anchorOrigin={{ vertical: "bottom", horizontal: "right" }} transformOrigin={{ vertical: "top", horizontal: "right" }}>
                   {current.nativeSessionId && details?.terminalCommand && (
                     <MenuItem onClick={() => { setMenuAnchor(null); setDialog("terminal"); }}>
                       <ListItemIcon><TerminalRoundedIcon fontSize="small" /></ListItemIcon>在终端继续
                     </MenuItem>
                   )}
-                  {videoSummary && summaryOwner && <MenuItem onClick={() => { setMenuAnchor(null); setDialog("regenerate"); }}>
+                  {videoSummary && summaryOwner && <MenuItem disabled={providerDisabled}
+                    onClick={() => { setMenuAnchor(null); setDialog("regenerate"); }}>
                     重新生成总结
                   </MenuItem>}
                   <MenuItem onClick={() => { setMenuAnchor(null); setTitle(current.title); setDialog("rename"); }}>
@@ -532,6 +633,7 @@ export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { em
                 </Menu>
               </>
             )}
+            {headerAction}
           </Stack>
           <Box>
             {state.historyError && <Alert severity="warning">{state.historyError}</Alert>}
@@ -555,30 +657,29 @@ export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { em
               <ReferenceContext.Provider value={{ references: knownReferences, open: openReference }}>
                 <Stack spacing={3} sx={{ maxWidth: chatWidth, mx: "auto" }}>
                   {videoSummary && <Stack spacing={0.75} sx={{ pb: 1, borderBottom: 1, borderColor: "divider" }}>
-                    <Typography variant="caption" color="text.secondary">课堂总结 · 使用设置中的模型</Typography>
-                    <Box component="details" sx={{ fontSize: 13, "& summary": { cursor: "pointer" } }}>
-                      <summary>所选 {videoSummary.scopes.reduce((count, scope) => count + scope.videos.length, 0)} 小节</summary>
-                      <VideoSummaryScope scopes={videoSummary.scopes} />
-                    </Box>
+                    <Typography variant="caption" color="text.secondary">课堂总结 · {AGENT_NAMES[provider]}</Typography>
+                    {messages[0].role !== "user" && <MessageReferences references={summaryAttachments} onOpenReference={openReference} />}
                     <VideoSummarySources sources={videoSummary.sources} legacyCoverage={videoSummary.coverage} />
                     {videoSummary.cacheNotice && <Typography variant="caption" color="text.secondary">{videoSummary.cacheNotice}</Typography>}
                   </Stack>}
-                  {messages.map((item) => <Message key={item.id} message={item} progress={item.pending ? progress : undefined}
+                  {messages.map((item, index) => <Message key={item.id} message={item} progress={item.pending ? progress : undefined}
                     canStop={!!item.pending && state.canStop} onOpenReference={openReference} markdown={summaryMarkdown} fileSummary={!!fileSummary}
+                    references={index === 0 ? summaryAttachments : undefined}
                     proposedCourseName={knownCourses.get(String(item.conversationUpdate?.courseId))?.name}
                     changesDisabled={busy || connecting} onResolveUpdate={session.resolveConversationUpdate} />)}
-                  {videoSummary && lastReply?.error && !videoSummary.saved && summaryOwner && <Button size="small" disabled={busy}
+                  {videoSummary && (lastReply?.error || lastReply?.stopped) && !videoSummary.saved && summaryOwner && <Button size="small" disabled={busy || providerDisabled}
                     onClick={() => setDialog("regenerate")} sx={{ alignSelf: "flex-start" }}>重试总结</Button>}
-                  {fileSummary && failedPrompt?.content === fileSummaryOpening && <Button size="small" disabled={busy}
-                    onClick={() => void session.send(fileSummaryOpening)} sx={{ alignSelf: "flex-start" }}>重试总结</Button>}
-                  {failedPrompt && canChangeModel && !providerDisabled && (
+                  {fileSummary && failedPrompt && (failedPrompt === messages[0] || failedPrompt.content === fileSummaryOpening)
+                    && <Button size="small" disabled={busy || providerDisabled}
+                      onClick={() => void session.send(failedPrompt.content)} sx={{ alignSelf: "flex-start" }}>重试总结</Button>}
+                  {failedPrompt && canChangeModel && !providerDisabled && (!videoSummary || videoSummary.saved) && (
                     <Button size="small" disabled={busy} onClick={changeModelAndRetry} sx={{ alignSelf: "flex-start" }}>
                       换模型重试
                     </Button>
                   )}
                 </Stack>
               </ReferenceContext.Provider>
-            ) : (
+            ) : !summaryDraft && (
               <Stack justifyContent="center" sx={{ minHeight: "100%", mx: "auto", maxWidth: 460, px: { xs: 1, sm: 2 } }}>
                 <Typography component="h2" variant="h5" fontWeight={650} sx={{ mb: 2 }}>想了解哪些课程或作业？</Typography>
                 <Stack sx={{ "& > :first-of-type": { borderTop: 1, borderColor: "divider" } }}>
@@ -596,11 +697,39 @@ export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { em
           <Box component="form" onSubmit={(event) => { event.preventDefault(); send(); }} sx={{
             px: { xs: 0, md: 3 }, pt: 1,
           }}>
+            {!currentId && !videoSummary && <Box sx={{ maxWidth: chatWidth, mx: "auto", mb: 0.5 }}>
+              <Select input={<InputBase />} inputProps={{ "aria-label": "Agent" }} MenuProps={{ disableScrollLock: embedded }}
+                value={provider} disabled={busy || (connecting && !summaryDraft)} sx={draftAgentSelectSx}
+                renderValue={(value) => <Box component="span" sx={controlContentSx}>
+                  <AgentProviderIcon provider={value} size={16} />{AGENT_NAMES[value]}
+                </Box>}
+                onChange={(event) => {
+                  if (!event.target.value) return;
+                  void session.changeProvider(event.target.value, embedded);
+                  void session.prepare();
+                  setShowHistory(false);
+                }}>
+                {(Object.keys(AGENT_NAMES) as AgentProvider[]).filter((value) => value === "canvas" || value === provider
+                  || externalAgentEnabled(value, config)).map((value) => (
+                  <MenuItem key={value} value={value} dense sx={{ gap: 1 }}
+                    disabled={value !== "canvas" && value !== provider && !available?.includes(value)}>
+                    <AgentProviderIcon provider={value} size={16} />
+                    {AGENT_NAMES[value]}{value === provider && providerDisabled ? "（已停用）"
+                      : value !== "canvas" && available && !available.includes(value) ? "（未安装）" : ""}
+                  </MenuItem>
+                ))}
+                {inRouter && <MenuItem component={RouterLink} to="/settings?section=ai" dense
+                  sx={{ gap: 1, mt: 0.5, pt: 0.75, borderTop: 1, borderColor: "divider" }}>
+                  <SettingsOutlinedIcon sx={{ fontSize: 16 }} />配置更多 Agent
+                </MenuItem>}
+              </Select>
+            </Box>}
             <Stack spacing={0.75} sx={{
               maxWidth: chatWidth, mx: "auto", p: { xs: 0.75, sm: 1 }, border: 1, borderColor: "divider", borderRadius: "8px",
               "&:focus-within": { borderColor: "text.secondary" },
             }}>
-              {!!draftReferences.length && <Stack direction="row" flexWrap="wrap" gap={0.5}>
+              {!!draftReferences.length && <Stack direction="row" flexWrap="wrap" gap={0.5} aria-label="已添加的引用"
+                sx={{ maxHeight: 96, overflowY: "auto", alignContent: "flex-start", scrollbarWidth: "thin" }}>
                 {draftReferences.map((reference) => <Chip key={reference.id} size="small" variant="outlined"
                   label={reference.label} title={reference.label} sx={{ maxWidth: "100%", borderRadius: "4px", height: 22 }} onClick={() => openReference(reference)}
                   onDelete={() => session.removeDraftReference(reference.id)} />)}
@@ -614,9 +743,10 @@ export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { em
                   send();
                 }}
                 multiline minRows={2} maxRows={6} fullWidth disabled={changingAccount} sx={{ p: 0.5, typography: "body2" }}
-                placeholder="描述你的需求，输入 @ 添加引用"
+                placeholder={timedVideoDraft ? "想问这个时间点附近的什么？" : "描述你的需求，@ 引用资料"}
                 inputProps={{ "aria-label": "消息" }}
               />
+              {summaryDraft && <SummaryDraftControls draft={summaryDraft} provider={provider} onChange={session.setVideoSummaryDraftOptions} />}
               <Stack direction="row" flexWrap="wrap" alignItems="center" gap={0.5}>
                 {fileSummary && !busy && <Stack direction="row" flexWrap="wrap" gap={0.5} sx={{ width: "100%" }}>
                   {fileSummarySuggestions.map((suggestion) => (
@@ -629,111 +759,68 @@ export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { em
                     <AttachFileRoundedIcon fontSize="small" />
                   </IconButton></span>
                 </Tooltip>
-                <Button size="small" startIcon={<SchoolOutlinedIcon fontSize="small" />}
-                  aria-label={currentCourseId ? "修改或取消绑定课程" : "绑定课程"}
-                  title={currentCourseLabel || undefined} onClick={openCoursePicker}
-                  disabled={navigationDisabled || state.managingData}
-                  sx={{ minWidth: 0, maxWidth: { xs: 140, sm: 200 }, color: "text.secondary" }}>
-                  <Box component="span" sx={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {currentCourseOption?.name || currentCourseLabel || "绑定课程"}
-                  </Box>
-                </Button>
-                {!videoSummary && <Select input={<InputBase />} inputProps={{ "aria-label": "Agent" }}
-                  value={provider} renderValue={(value) => <Box component="span" sx={{ display: "inline-flex", alignItems: "center", gap: 0.75 }}>
-                    <AgentProviderIcon provider={value} size={15} />{AGENT_NAMES[value]}
-                  </Box>} disabled={busy || connecting} sx={pickerSx}
-                  onChange={(event) => {
-                    void session.changeProvider(event.target.value as AgentProvider, embedded);
-                    void session.prepare();
-                    setShowHistory(false);
-                  }}>
-                  {(Object.keys(AGENT_NAMES) as AgentProvider[]).filter((value) => value === "canvas" || value === provider
-                    || externalAgentEnabled(value, config)).map((value) => (
-                    <MenuItem key={value} value={value} sx={{ gap: 1 }}
-                      disabled={value !== "canvas" && value !== provider && !available?.includes(value)}>
-                      <AgentProviderIcon provider={value} size={16} />
-                      {AGENT_NAMES[value]}{value === provider && providerDisabled ? "（已停用）"
-                        : value !== "canvas" && available && !available.includes(value as ExternalAgentProvider) ? "（未安装）" : ""}
-                    </MenuItem>
-                  ))}
-                </Select>}
-                {provider === "canvas" && (canChangeModel || !!state.canvasModelProfile) && (
+                <Tooltip title={currentCourseLabel ? `已绑定：${currentCourseLabel}` : "绑定课程"} describeChild><span>
+                  <Button type="button" size="small" aria-label={currentCourseId ? "修改或取消绑定课程" : "绑定课程"}
+                    aria-description={currentCourseLabel || undefined} aria-haspopup="dialog"
+                    onClick={openCoursePicker} disabled={navigationDisabled || state.managingData}
+                    sx={{ ...(embedded ? iconButtonSx : { ...labelButtonSx, maxWidth: { xs: 140, sm: 200 } }),
+                      color: currentCourseId ? "primary.main" : "text.secondary" }}>
+                    <SchoolOutlinedIcon sx={controlIconSx} />
+                    {!embedded && <Box component="span" sx={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {currentCourseOption?.name || currentCourseLabel || "绑定课程"}
+                    </Box>}
+                  </Button>
+                </span></Tooltip>
+                {provider === "canvas" && (canChangeModel || !!state.canvasModelProfile) && <Tooltip
+                  title={canvasModelLabel ? `模型：${canvasModelLabel}` : "模型"} describeChild>
                   <Select input={<InputBase />} inputRef={canvasModelInputRef} inputProps={{ "aria-label": "模型" }}
-                    sx={{ ...pickerSx, maxWidth: "min(100%, 16rem)", "& .MuiSelect-select": {
-                      ...pickerSx["& .MuiSelect-select"], overflow: "hidden", textOverflow: "ellipsis",
-                    } }} displayEmpty value={state.canvasModelProfile ?? ""} disabled={busy}
-                    renderValue={(name) => name ? canvasModels.find((entry) => entry.name === name)?.model
-                      || "模型配置已不可用" : defaultCanvasModel}
+                    SelectDisplayProps={{ "aria-description": canvasModelLabel }} sx={embedded ? iconSelectSx : selectControlSx}
+                    displayEmpty autoWidth MenuProps={{ ...modelMenuProps, disableScrollLock: embedded }}
+                    value={state.canvasModelProfile ?? ""} disabled={busy}
+                    renderValue={() => <Box component="span" sx={controlContentSx}>
+                      <MemoryRoundedIcon sx={controlIconSx} />
+                      {!embedded && <Box component="span" sx={modelLabelSx}>{canvasModelLabel}</Box>}
+                    </Box>}
                     onChange={(event) => void session.setCanvasModelProfile(event.target.value || null)}>
-                    <MenuItem value=""><ListItemText primary="设置中的默认模型" secondary={defaultCanvasModel} /></MenuItem>
+                    <MenuItem value="" dense><ListItemText primary="设置中的默认模型" secondary={defaultCanvasModel}
+                      sx={{ m: 0, overflowWrap: "anywhere" }} slotProps={optionTextSlots} /></MenuItem>
                     {state.canvasModelProfile && !canvasModels.some(({ name }) => name === state.canvasModelProfile) && (
-                      <MenuItem value={state.canvasModelProfile} disabled>模型配置已不可用</MenuItem>
+                      <MenuItem value={state.canvasModelProfile} dense disabled>模型配置已不可用</MenuItem>
                     )}
                     {canvasModels.map(({ name, model }) => (
-                      <MenuItem key={name} value={name}><ListItemText primary={model} secondary={name} /></MenuItem>
+                      <MenuItem key={name} value={name} dense>
+                        <ListItemText primary={model} secondary={model === name ? undefined : name}
+                          sx={{ m: 0, overflowWrap: "anywhere", whiteSpace: "normal" }} slotProps={optionTextSlots} />
+                      </MenuItem>
                     ))}
                   </Select>
-                )}
-                {provider !== "canvas" && !providerDisabled && canChangeModel && details && (
-                  <Autocomplete
-                    size="small" openOnFocus disableClearable={!!details.model} disabled={busy || connecting}
-                    data-model-label={selectedModel?.label ?? defaultModelLabel}
-                    options={modelOptions} getOptionLabel={({ label }) => label}
-                    getOptionKey={({ value }) => value}
-                    isOptionEqualToValue={(a, b) => a.value === b.value}
-                    value={selectedModel}
-                    onChange={(_, option) => { if (option) void session.setOption("model", option.value); }}
-                    groupBy={modelGroupLabels.size ? (option) => option.group?.id ?? "" : undefined}
-                    filterOptions={(options, { inputValue }) => {
-                      const query = inputValue.trim().toLowerCase();
-                      return options.filter(({ value, label, group }) =>
-                        `${label} ${value} ${group?.label ?? ""}`.toLowerCase().includes(query));
-                    }}
-                    renderGroup={({ key, group, children }) => {
-                      const label = modelGroupLabels.get(group);
-                      return (
-                        <li key={key}>
-                          {label && <ListSubheader component="div" sx={{ lineHeight: "32px", bgcolor: "background.paper" }}>{label}</ListSubheader>}
-                          <Box component="ul" sx={{ p: 0 }}>{children}</Box>
-                        </li>
-                      );
-                    }}
-                    renderOption={(props, option) => {
-                      const { key, ...other } = props;
-                      return (
-                        <Box component="li" {...other} key={key} title={option.value}>
-                          <ListItemText primary={option.label}
-                            secondary={provider === "codex" && option.value !== option.label ? option.value : undefined} />
-                        </Box>
-                      );
-                    }}
-                    slotProps={{ popper: { sx: { minWidth: "min(320px, calc(100vw - 24px))" } } }}
-                    renderInput={(params) => <TextField {...params} variant="standard" inputRef={modelInputRef}
-                      InputProps={{ ...params.InputProps, disableUnderline: true }}
-                      inputProps={{ ...params.inputProps, "aria-label": "模型", title: selectedModel?.label }}
-                      placeholder={defaultModelLabel} />}
-                    sx={{
-                      display: "inline-grid", width: "fit-content", minWidth: 0, maxWidth: "min(100%, 16rem)",
-                      gridTemplateColumns: "minmax(0, 1fr)",
-                      // The selected label supplies the intrinsic width without resizing as search text changes.
-                      "&::before": {
-                        content: "attr(data-model-label)", gridArea: "1 / 1", visibility: "hidden",
-                        typography: "body2", whiteSpace: "nowrap", overflow: "hidden", pl: 0.75, pr: 4.25,
-                      },
-                      "& > .MuiFormControl-root": { gridArea: "1 / 1", minWidth: 0 },
-                      "& .MuiInput-root": { typography: "body2", pl: 0.75 },
-                    }}
-                  />
-                )}
-                {!providerDisabled && !!effortOptions.length && (
-                  <Select input={<InputBase />} inputProps={{ "aria-label": "推理档位" }} sx={pickerSx} disabled={busy || connecting}
-                    displayEmpty
+                </Tooltip>}
+                {provider !== "canvas" && !providerDisabled && canChangeModel && details && <>
+                  <Tooltip title={`模型：${modelLabel}`} describeChild><Box component="span" sx={{ minWidth: 0, maxWidth: "100%" }}>
+                    <Button type="button" size="small" ref={modelButtonRef} disabled={busy || connecting} aria-label="模型" aria-description={modelLabel}
+                      aria-haspopup="dialog" aria-expanded={!!modelAnchor} onClick={(event) => setModelAnchor(event.currentTarget)}
+                      sx={embedded ? iconButtonSx : labelButtonSx}>
+                      <MemoryRoundedIcon sx={controlIconSx} />
+                      {!embedded && <Box component="span" sx={modelLabelSx}>{modelLabel}</Box>}
+                    </Button>
+                  </Box></Tooltip>
+                  {modelAnchor && <AgentModelMenu anchor={modelAnchor} options={modelOptions} selected={details.model} disableScrollLock={embedded}
+                    showModelId={provider === "codex"} onClose={() => setModelAnchor(null)}
+                    onSelect={(model) => void session.setOption("model", model)} />}
+                </>}
+                {!providerDisabled && !!effortOptions.length && <Tooltip title={selectedEffort ? `推理档位：${effortLabel}` : effortLabel} describeChild>
+                  <Select input={<InputBase />} inputProps={{ "aria-label": "推理档位" }} SelectDisplayProps={{ "aria-description": effortLabel }}
+                    sx={embedded ? iconSelectSx : selectControlSx} disabled={busy || connecting}
+                    displayEmpty autoWidth MenuProps={{ ...effortMenuProps, disableScrollLock: embedded }}
                     value={selectedEffort?.value ?? ""}
-                    renderValue={() => selectedEffort?.label ?? "推理档位"}
+                    renderValue={() => <Box component="span" sx={controlContentSx}>
+                      <SpeedRoundedIcon sx={controlIconSx} />{!embedded && effortLabel}
+                    </Box>}
                     onChange={(event) => void session.setOption("effort", event.target.value)}>
-                    {effortOptions.map(({ value, label }) => <MenuItem key={value} value={value}>{label}</MenuItem>)}
+                    {effortOptions.map(({ value, label }) => <MenuItem key={value} value={value} dense
+                      sx={{ minHeight: 28, px: 1.25, py: 0.25 }}>{label}</MenuItem>)}
                   </Select>
-                )}
+                </Tooltip>}
                 {provider !== "canvas" && !providerDisabled && !details && !loading && (
                   <Button size="small" disabled={busy || connecting} onClick={() => void session.prepare()}>{connecting ? "正在连接…" : "连接 Agent"}</Button>
                 )}
@@ -741,20 +828,24 @@ export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { em
                 <Box sx={{ flex: 1 }} />
                 {state.canStop
                   ? <Button size="small" startIcon={<StopRoundedIcon />} onClick={() => void session.stop()}>停止</Button>
-                  : <Button type="submit" size="small" variant="contained" disableElevation endIcon={<ArrowUpwardRoundedIcon />}
-                    disabled={!canSend || busy || providerDisabled} sx={{ borderRadius: "6px" }}>发送</Button>}
+                  : <Tooltip title="发送" describeChild><span>
+                    <Button type="submit" size="small" variant="contained" disableElevation aria-label="发送"
+                      disabled={!canSend || busy || providerDisabled} endIcon={embedded ? undefined : <ArrowUpwardRoundedIcon />}
+                      sx={embedded ? { borderRadius: "6px", minWidth: 30, p: 0.5 } : { borderRadius: "6px" }}>
+                      {embedded ? <ArrowUpwardRoundedIcon fontSize="small" /> : "发送"}
+                    </Button>
+                  </span></Tooltip>}
               </Stack>
             </Stack>
           </Box>
+          {embedded && referencePanel}
         </Box>
-        {!!workspace.windows.length && <AgentReferencePanel {...workspace} overlay={embedded} onClose={closeReference}
-          onHide={() => setWorkspace((previous) => ({ ...previous, visible: false }))}
-          onSelect={(activeKey) => setWorkspace((previous) => ({ ...previous, activeKey }))} />}
+        {!embedded && referencePanel}
       </Box>
 
-      {referencePicker && <AgentReferencePicker initialQuery={referencePicker.query} courseId={currentCourseId} onSelect={attachReference}
-        onClose={() => setReferencePicker(undefined)} />}
-      <Dialog open={!!dialog} onClose={() => setDialog(undefined)} fullWidth maxWidth="sm">
+      {referencePicker && <AgentReferencePicker initialQuery={referencePicker.query} courseId={currentCourseId}
+        onSelect={attachReference} onClose={() => setReferencePicker(undefined)} disableScrollLock={embedded} />}
+      <Dialog open={!!dialog} onClose={() => setDialog(undefined)} disableScrollLock={embedded} fullWidth maxWidth="sm">
         {dialog === "rename" && current && (
           <Box component="form" onSubmit={(event) => { event.preventDefault(); void session.renameConversation(current.id, title); setDialog(undefined); }}>
             <DialogTitle>重命名会话</DialogTitle>
@@ -767,8 +858,7 @@ export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { em
             event.preventDefault();
             const binding = knownCourses.get(courseToBind)?.id
               ?? (courseToBind === courseSelection(currentCourseId) ? currentCourseId : null) ?? null;
-            if (current) void session.setConversationCourse(current.id, binding);
-            else session.setDraftCourse(binding);
+            bindCourse(binding);
             setDialog(undefined);
           }}>
             <DialogTitle>设置会话课程</DialogTitle>
@@ -780,7 +870,12 @@ export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { em
                   <MenuItem value={String(currentCourseId)}>{missingCourseLabel(currentCourseId)}</MenuItem>}
               </TextField>
             </DialogContent>
-            <DialogActions><Button onClick={() => setDialog(undefined)}>取消</Button><Button type="submit">保存</Button></DialogActions>
+            <DialogActions>
+              {currentCourseId && <Button type="button" color="inherit" sx={{ mr: "auto" }}
+                onClick={() => { bindCourse(null); setDialog(undefined); }}>解除课程绑定</Button>}
+              <Button onClick={() => setDialog(undefined)}>取消</Button>
+              <Button type="submit">保存</Button>
+            </DialogActions>
           </Box>
         )}
         {dialog === "remove" && current && (
@@ -798,7 +893,9 @@ export function CanvasAgentWorkspace({ embedded = false, onVideoCitation }: { em
         )}
         {dialog === "regenerate" && videoSummary && <>
           <DialogTitle>重新生成课堂总结</DialogTitle>
-          <DialogContent><Typography variant="body2">重新读取原来选择的小节，并使用当前模型和总结设置。相同设置下的总结与追问记录会被新结果替换。</Typography></DialogContent>
+          <DialogContent><Typography variant="body2">{videoSummary.provider
+            ? "使用当前 Agent 重新读取所选小节，生成一条独立的总结会话。"
+            : "重新读取原来选择的小节，并使用当前模型和总结设置。新结果会替换这条会话的总结与追问记录。"}</Typography></DialogContent>
           <DialogActions sx={{ flexWrap: "wrap" }}>
             <Button onClick={() => setDialog(undefined)}>取消</Button>
             <Button onClick={() => regenerate(false)}>仅用现有资料</Button>

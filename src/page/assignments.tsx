@@ -38,12 +38,14 @@ import {
 import dayjs from "dayjs";
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { useLocation, useSearchParams } from "react-router-dom";
-import { positiveReferenceId } from "../lib/agent_references";
+import { positiveReferenceId, type AgentReference } from "../lib/agent_references";
+import { useCanvasAgentDock } from "../lib/use_canvas_agent_dock";
 
 import CourseSelect from "../components/course_select";
 import { WorkspaceHero } from "../components/workspace_hero";
 import { GradeOverviewChart } from "../components/grade_overview";
 import BasicLayout from "../components/layout";
+import CanvasAgentDock, { CanvasAgentReferenceButton } from "../components/canvas_agent_dock";
 import { ListSkeleton } from "../components/skeleton";
 import ModifyDDLModal from "../components/modify_ddl_modal";
 import { SubmitModal } from "../components/submit_modal";
@@ -129,6 +131,7 @@ export default function AssignmentsPage() {
   >();
   const [searchParams, setSearchParams] = useSearchParams();
   const location = useLocation();
+  const agentDock = useCanvasAgentDock();
   const linkedCourseId = positiveReferenceId(searchParams.get("id"));
   const linkedAssignmentId = positiveReferenceId(searchParams.get("assignmentId"));
   const appliedLink = useRef<string>();
@@ -420,7 +423,7 @@ export default function AssignmentsPage() {
   );
 
   return (
-    <BasicLayout>
+    <BasicLayout><CanvasAgentDock {...agentDock} priorityCourseId={selectedCourseId > 0 ? selectedCourseId : undefined}>
       {contextHolder}
       <DownloadCourseContext.Provider value={selectedCourse ? downloadCourseContext(selectedCourse) : undefined}>{previewer}</DownloadCourseContext.Provider>
       {assignmentToModify ? (
@@ -528,15 +531,21 @@ export default function AssignmentsPage() {
             const points = assignment.points_possible;
             const pointsGrade = assignment.grading_type === "points";
             const allowSubmit = !staff && !!submission && needsSubmission && !closed && !overdue && !upcoming;
+            const reference: AgentReference = { id: `assignment:${selectedCourse.id}:${assignment.id}`, kind: "assignment",
+              courseId: selectedCourse.id, assignmentId: assignment.id, label: assignment.name };
 
             return (
               <Card key={assignment.id} id={`assignment-${assignment.id}`} sx={{ ...surfaceCardSx, scrollMarginTop: 12 }}>
                 <CardContent sx={{ px: { xs: 1.5, sm: 2 }, py: 1.5, "&:last-child": { pb: 1.5 } }}>
                   <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" gap={1}>
                     <Box sx={{ minWidth: 0 }}>
-                      <Typography component="h2" variant="subtitle1" fontWeight={700} sx={{ overflowWrap: "anywhere" }}>
-                        {assignment.name}
-                      </Typography>
+                      <Stack direction="row" alignItems="center" gap={0.5}>
+                        <Typography component="h2" variant="subtitle1" fontWeight={700} sx={{ overflowWrap: "anywhere" }}
+                          {...agentDock.referenceDragProps(reference)}>
+                          {assignment.name}
+                        </Typography>
+                        {agentDock.active && <CanvasAgentReferenceButton onClick={() => agentDock.show(reference)} />}
+                      </Stack>
                       <Stack direction="row" flexWrap="wrap" columnGap={2} rowGap={0.25} sx={{ mt: 0.5 }}>
                         {dateLabels.map(([label, value]) => (
                           <Typography key={label} variant="caption" color={label.startsWith("已") ? "warning.main" : "text.secondary"}>
@@ -761,6 +770,6 @@ export default function AssignmentsPage() {
           </Accordion>
         )}
       </Stack>
-    </BasicLayout>
+    </CanvasAgentDock></BasicLayout>
   );
 }

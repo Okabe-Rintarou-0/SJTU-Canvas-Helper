@@ -20,7 +20,7 @@ export function storedCanvasCourseId(
 export type AgentReferenceKind = "file" | "video" | "syllabus" | "assignment" | "discussion";
 export type VideoReferenceTarget = { scope: AgentReferenceScope; recordingKey: string };
 
-export type AgentReference = { id: string; label: string } & (
+export type CanvasResourceReference = { id: string; label: string } & (
   | { kind: "file"; courseId: number | null; fileId: number; moduleItem?: boolean }
   | ({ kind: "video"; timeMs?: number | null; canvasCourseId?: number } & VideoReferenceTarget)
   | { kind: "videoLesson"; scope: AgentReferenceScope; lessonId: string; recordings: VideoReferenceTarget[] }
@@ -29,7 +29,9 @@ export type AgentReference = { id: string; label: string } & (
   | { kind: "discussion"; courseId: number; topicId: number }
 );
 
-export const REFERENCE_KINDS: Record<AgentReference["kind"], string> = {
+export type AgentReference = CanvasResourceReference;
+
+export const REFERENCE_KINDS: Record<CanvasResourceReference["kind"], string> = {
   file: "文件", video: "课堂录像", videoLesson: "整堂课", syllabus: "教学大纲", assignment: "作业", discussion: "讨论",
 };
 
@@ -91,7 +93,7 @@ export function resolveReferenceLink(href: string, references: ReadonlyMap<strin
   return timeMs === undefined ? reference : { ...reference, timeMs };
 }
 
-export function referenceRoute(ref: AgentReference) {
+export function referenceRoute(ref: CanvasResourceReference) {
   switch (ref.kind) {
     case "file": {
       const query = new URLSearchParams({ fileId: String(ref.fileId) });

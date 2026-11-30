@@ -60,6 +60,7 @@ import {
   Suspense,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 
@@ -71,6 +72,7 @@ import CourseSelect from "../components/course_select";
 import FileDownloadTable from "../components/file_download_table";
 import FileOrderSelectModal from "../components/file_order_select_modal";
 import { useReferencedFile } from "../lib/agent_reference_resources";
+import { useReferenceLocation } from "../lib/agent_reference_location";
 import { positiveReferenceId } from "../lib/agent_references";
 import {
   useBaseURL,
@@ -166,17 +168,23 @@ const fileActionSx = {
 const fileActionLabelSx = { display: { xs: "none", xl: "inline" } };
 
 const PreviewModal = lazy(() => import("../components/preview_modal"));
+const FilePreviewContent = lazy(() => import("../components/preview_modal").then(({ FilePreviewContent }) => ({ default: FilePreviewContent })));
 
 function FileReferenceRoute() {
   const [params, setParams] = useSearchParams();
+  const { agentConversationId } = useReferenceLocation();
   const fileId = positiveReferenceId(params.get("fileId"));
   const courseId = positiveReferenceId(params.get("courseId"));
   const { setSelectedCourseId } = useSelectedCourse();
   const result = useReferencedFile(fileId, courseId, params.get("moduleItem") === "1");
   const files = useMemo(() => result?.data ? [result.data] : [], [result?.data]);
+  const inlinePreview = useRef<HTMLElement>(null);
   useEffect(() => {
     if (courseId && result?.data) setSelectedCourseId(courseId);
   }, [courseId, result?.data, setSelectedCourseId]);
+  useEffect(() => {
+    inlinePreview.current?.scrollIntoView?.({ block: "start" });
+  }, [agentConversationId, fileId, result?.data]);
   if (!fileId) return null;
   const close = () => {
     const next = new URLSearchParams(params);
@@ -187,6 +195,16 @@ function FileReferenceRoute() {
   };
   if (result?.error) return <Alert severity="error" onClose={close}>无法打开引用文件。{result.error}</Alert>;
   if (!files.length) return <Alert severity="info" onClose={close}>正在打开引用文件…</Alert>;
+  if (agentConversationId) return <Card component="section" ref={inlinePreview} aria-label="引用文件预览"
+    sx={{ ...surfaceCardSx, mb: 2, scrollMarginTop: 12 }}>
+    <Stack direction="row" alignItems="center" justifyContent="space-between" gap={1} sx={{ p: 1.5 }}>
+      <Typography variant="subtitle2" sx={{ overflowWrap: "anywhere" }}>{files[0].display_name}</Typography>
+      <Button size="small" aria-label="关闭引用文件预览" onClick={close} sx={{ flexShrink: 0 }}>关闭</Button>
+    </Stack>
+    <Suspense fallback={<Alert severity="info">正在加载文件预览…</Alert>}>
+      <FilePreviewContent files={files} bodyStyle={{ height: "clamp(300px, 65dvh, 720px)" }} />
+    </Suspense>
+  </Card>;
   return <Suspense fallback={<Alert severity="info">正在加载文件预览…</Alert>}>
     <PreviewModal open files={files} title={files[0].display_name} handleCancelPreview={close} />
   </Suspense>;
@@ -452,7 +470,7 @@ export default function FilesPage() {
   const transferableFiles = selectedFiles.filter((file) => file.url);
 
   return (
-    <BasicLayout><CanvasAgentDock {...agentDock}>
+    <BasicLayout><CanvasAgentDock {...agentDock} priorityCourseId={section === COURSE_FILES && selectedCourseId > 0 ? selectedCourseId : undefined}>
       <DownloadCourseContext.Provider value={downloadCourse}>
         {previewer}
         {inRouter && <FileReferenceRoute />}
@@ -760,16 +778,16 @@ export default function FilesPage() {
                                   </IconButton>
                                 )}
                                 {canReference && <CanvasAgentReferenceButton onClick={() => agentDock.show(fileReference(file))} />}
-                                {isExplainableFile(file) ? (
+                                {isExplainableFile(file) && (
                                   <Button
                                     size="small"
-                                    aria-label="AI 总结" title="AI 总结" sx={fileActionSx}
+                                    aria-label="AI 总结" title="准备总结草稿" sx={fileActionSx}
                                     startIcon={<AutoAwesomeRoundedIcon />}
-                                    onClick={() => agentDock.showFileSummary(fileReference(file))}
+                                    onClick={() => agentDock.showSummaryDraft({ kind: "file", file: fileReference(file) })}
                                   >
                                     <Box component="span" sx={fileActionLabelSx}>AI 总结</Box>
                                   </Button>
-                                ) : null}
+                                )}
                               </Stack>
                             </TableCell>
                           </TableRow>

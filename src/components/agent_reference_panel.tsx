@@ -2,20 +2,20 @@ import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
 import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
 import OpenInNewRoundedIcon from "@mui/icons-material/OpenInNewRounded";
 import { Alert, Box, Button, ButtonBase, CircularProgress, IconButton, Stack, Typography } from "@mui/material";
-import { lazy, Suspense, useId, useLayoutEffect, useMemo } from "react";
+import { lazy, Suspense, useId, useLayoutEffect, useMemo, useRef } from "react";
 import { Link as RouterLink } from "react-router-dom";
 
 import SyllabusContent from "./syllabus_content";
 import VideoLibraryPlayer from "./video_library_player";
-import { useReferencedFile, useReferencedLesson, useReferencedVideo } from "../lib/agent_reference_resources";
-import { canvasReferenceCourseId, REFERENCE_KINDS, referenceRoute, type AgentReference } from "../lib/agent_references";
+import { useReferencedAssignment, useReferencedFile, useReferencedLesson, useReferencedVideo } from "../lib/agent_reference_resources";
+import { canvasReferenceCourseId, REFERENCE_KINDS, referenceRoute, type AgentReference, type CanvasResourceReference } from "../lib/agent_references";
 import { useCourses } from "../lib/hooks";
 import { formatVideoTimestamp, recordingKey } from "../lib/video_library";
 
 const FilePreviewContent = lazy(() => import("./preview_modal").then(({ FilePreviewContent }) => ({ default: FilePreviewContent })));
 const fillWindow = { height: "100%" };
 
-export type ReferenceWindow = { key: string; reference: AgentReference; seekRequest?: string };
+export type ReferenceWindow = { key: string; reference: CanvasResourceReference; seekRequest?: string };
 
 function ReferencedFile({ fileId, courseId, moduleItem }: Extract<AgentReference, { kind: "file" }>) {
   const result = useReferencedFile(fileId, courseId ?? undefined, moduleItem);
@@ -24,6 +24,28 @@ function ReferencedFile({ fileId, courseId, moduleItem }: Extract<AgentReference
   const loading = <CircularProgress size={22} aria-label="正在读取文件" />;
   if (!files.length) return loading;
   return <Suspense fallback={loading}><FilePreviewContent files={files} bodyStyle={fillWindow} /></Suspense>;
+}
+
+function ReferencedAssignment({ courseId, assignmentId }: Extract<AgentReference, { kind: "assignment" }>) {
+  const result = useReferencedAssignment(courseId, assignmentId);
+  const assignment = result?.data;
+  const description = useMemo(() => {
+    if (!assignment?.description) return "";
+    const template = document.createElement("template");
+    template.innerHTML = assignment.description;
+    template.content.querySelectorAll("script, style").forEach((element) => element.remove());
+    template.content.querySelectorAll("p, li, br, h1, h2, h3, h4, h5, h6").forEach((element) => element.after("\n"));
+    return template.content.textContent?.trim();
+  }, [assignment?.description]);
+  if (result?.error) return <Alert severity="error">无法读取作业。{result.error}</Alert>;
+  if (!assignment) return <CircularProgress size={22} aria-label="正在读取作业" />;
+  return <Stack spacing={0.75}>
+    <Typography variant="subtitle2">{assignment.name}</Typography>
+    {assignment.due_at && <Typography variant="caption" color="text.secondary">
+      截止于 {new Date(assignment.due_at).toLocaleString("zh-CN")}
+    </Typography>}
+    <Typography variant="body2" sx={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{description || "暂无作业说明。"}</Typography>
+  </Stack>;
 }
 
 function ReferencedVideo({ reference, seekRequest, active, onClose }: {
@@ -55,9 +77,10 @@ function ReferencedLesson({ reference, active, onClose }: {
   </Stack>;
 }
 
-export default function AgentReferencePanel({ windows, activeKey, visible, onSelect, onClose, onHide, overlay }: {
+export default function AgentReferencePanel({ windows, activeKey, visible, onSelect, onClose, onHide, overlay, conversationId }: {
   windows: ReferenceWindow[]; activeKey: string; visible: boolean;
   onSelect: (key: string) => void; onClose: (key: string) => void; onHide: () => void; overlay?: boolean;
+  conversationId?: string;
 }) {
   const baseId = useId();
   const { data: courses } = useCourses();
@@ -65,23 +88,32 @@ export default function AgentReferencePanel({ windows, activeKey, visible, onSel
   const tabId = (key: string) => `${baseId}-tab-${encodeURIComponent(key)}`;
   const panelId = (key: string) => `${baseId}-window-${encodeURIComponent(key)}`;
   const activeTabId = tabId(activeKey);
+  const tabList = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
-    if (visible) document.getElementById(activeTabId)?.parentElement?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    const list = tabList.current;
+    const tab = document.getElementById(activeTabId)?.parentElement;
+    if (!visible || !list || !tab) return;
+    const { left, right } = tab.getBoundingClientRect();
+    const listLeft = list.getBoundingClientRect().left + list.clientLeft;
+    const listRight = listLeft + list.clientWidth;
+    if (left < listLeft) list.scrollLeft += left - listLeft;
+    else if (right > listRight) list.scrollLeft += right - listRight;
   }, [activeTabId, visible]);
   const closeTab = (key: string, index: number) => {
     const remaining = key === activeKey ? windows[index + 1] ?? windows[index - 1] : windows.find((window) => window.key === activeKey);
     onClose(key);
-    if (remaining) document.getElementById(tabId(remaining.key))?.focus();
+    if (remaining) document.getElementById(tabId(remaining.key))?.focus({ preventScroll: true });
   };
   return <Stack component="aside" aria-label="引用预览" hidden={!visible} sx={{
     position: overlay ? "absolute" : { xs: "absolute", lg: "relative" },
     inset: overlay ? "0" : { xs: "0 0 0 auto", lg: "auto" },
+    gridArea: overlay ? "2 / 1 / -1 / -1" : undefined,
     width: overlay ? "100%" : { xs: "min(100%, 430px)", lg: "auto" },
     minWidth: 0, minHeight: 0, zIndex: 2, bgcolor: "background.paper", borderLeft: 1, borderColor: "divider",
     "&[hidden]": { display: "none" },
   }}>
     <Stack direction="row" alignItems="center" sx={{ pr: 0.5, borderBottom: 1, borderColor: "divider" }}>
-      <Stack role="tablist" direction="row" aria-label="引用窗口"
+      <Stack ref={tabList} role="tablist" direction="row" aria-label="引用窗口"
         sx={{ flex: 1, minWidth: 0, minHeight: 38, overflowX: "auto", scrollbarWidth: "thin" }}>
         {windows.map(({ key, reference }, index) => {
           const courseId = canvasReferenceCourseId(reference);
@@ -107,7 +139,7 @@ export default function AgentReferencePanel({ windows, activeKey, visible, onSel
                 if (next === undefined) return;
                 event.preventDefault();
                 onSelect(windows[next].key);
-                document.getElementById(tabId(windows[next].key))?.focus();
+                document.getElementById(tabId(windows[next].key))?.focus({ preventScroll: true });
               }}
               sx={{ minHeight: 36, pl: 1.25, pr: 0.5, color: selected ? "primary.main" : "text.secondary" }}>
               <Typography variant="body2" noWrap sx={{ maxWidth: 140 }}>{label}</Typography>
@@ -129,12 +161,17 @@ export default function AgentReferencePanel({ windows, activeKey, visible, onSel
             {REFERENCE_KINDS[reference.kind]}
             {reference.kind === "video" && reference.timeMs != null && ` · ${formatVideoTimestamp(reference.timeMs / 1000)}`}
           </Typography>
-          <Button component={RouterLink} to={referenceRoute(reference)} endIcon={<OpenInNewRoundedIcon />} size="small">
+          <Button component={RouterLink} to={referenceRoute(reference)} state={conversationId ? { agentConversationId: conversationId } : undefined}
+            onClick={(event) => {
+              if (overlay && event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) onHide();
+            }}
+            endIcon={<OpenInNewRoundedIcon />} size="small">
             在原页面打开
           </Button>
         </Stack>
-        <Box sx={{ flex: 1, minHeight: 0, overflow: "auto", p: 1.5 }}>
+        <Box sx={{ flex: 1, minHeight: 0, overflow: "auto", overscrollBehaviorY: "contain", p: 1.5 }}>
           {reference.kind === "file" && <ReferencedFile {...reference} />}
+          {reference.kind === "assignment" && <ReferencedAssignment {...reference} />}
           {reference.kind === "video" && <ReferencedVideo reference={reference} seekRequest={seekRequest}
             active={visible && key === activeKey} onClose={() => onClose(key)} />}
           {reference.kind === "videoLesson" && <ReferencedLesson reference={reference}

@@ -75,6 +75,7 @@ describe("Canvas Agent lifetime", () => {
       expect(dataMock.records.get(`["Default","history","canvas-agent"]:${provider}`)?.value).toMatchObject({ provider });
     }
 
+    session.newConversation();
     await session.changeProvider("codex");
     expect(dataMock.records.get('["Default","state","canvas-agent"]:selection')?.value)
       .toEqual({ provider: "codex", options: { codex: codexOptions } });
@@ -559,6 +560,40 @@ describe("file stream lifetime", () => {
 
 describe("video summary lifetime", () => {
   const reply = (text: string) => ({ text, references: [] });
+  it("saves a classroom summary with its external Agent and resumes follow-ups in the native session", async () => {
+    let lastPrompt = "";
+    mocks.invoke.mockImplementation(async (command, args) => {
+      if (command === "start_external_agent") return "local-video";
+      if (command === "prepare_external_agent") return {
+        nativeSessionId: "native-video", models: [], efforts: [],
+        replay: lastPrompt ? [{ role: "user", content: lastPrompt }, { role: "assistant", content: "课堂笔记" }] : null,
+      };
+      if (command === "prompt_external_agent") {
+        lastPrompt = args.prompt;
+        return { ...reply("课堂笔记"), activities: [], stopped: false };
+      }
+      if (command === "close_external_agent") return;
+      throw new Error(command);
+    });
+    const session = new CanvasAgentSession();
+    await session.startVideoSummary({ ...request, provider: "codex", transcribeMissing: false }, "Default");
+    expect(lastPrompt).toContain('"recording_key":"canvas:a"');
+    expect(lastPrompt).toContain("本次未授权发起音频转录");
+    const [saved] = await readSummaryCache();
+    expect(saved).toMatchObject({ provider: "codex", nativeSessionId: "native-video", courseId: 10 });
+    expect(saved.key).not.toBe(summaryCacheKey(saved.namespace, scopes, request.organization, saved.summaryOptions, false));
+
+    const reopened = new CanvasAgentSession();
+    await reopened.openVideoSummary(saved, "Default");
+    expect(reopened.getSnapshot().messages).toHaveLength(2);
+    await reopened.send("举个例子");
+    expect(lastPrompt).toBe("举个例子");
+    expect(mocks.invoke).toHaveBeenCalledWith("start_external_agent", { provider: "codex", nativeSessionId: "native-video" });
+    expect((await readSummaryCache())[0].messages).toHaveLength(4);
+    session.reset();
+    reopened.reset();
+  });
+
   it("defaults topic generation off without losing summary scope or changing saved topics", async () => {
     const { videoTopicIndex, readVideoTopics } = await import("./video_topics");
     await videoTopicIndex.forAccount("Default").set("canvas:a", { topic: "已有主题", sourceHash: "old", policy: "v7" });
@@ -676,11 +711,16 @@ describe("video summary lifetime", () => {
   });
 
   it("uses previously saved untimed text even when new transcription is disabled", async () => {
+    let transcript = "";
     mocks.invoke.mockImplementation(async (command) => command === "prepare_video_material"
-      ? { ...material, srt: "", subtitleAvailable: false, transcriptAvailable: true, text: "本地保存的转录" } : reply("总结"));
+      ? { ...material, srt: "", subtitleAvailable: false, transcriptAvailable: !!transcript, ocrAvailable: true, text: `PPT 内容\n${transcript}` }
+      : reply("总结"));
     const session = new CanvasAgentSession();
     await session.startVideoSummary({ ...request, transcribeMissing: false }, "Default");
-    expect(session.getSnapshot().videoSummary?.text).toContain("本地保存的转录");
+    expect(session.getSnapshot().videoSummary?.text).toContain("PPT 内容");
+    transcript = "本地保存的转录";
+    await session.startVideoSummary({ ...request, transcribeMissing: false, sessionKey: "another-summary" }, "Default");
+    expect(session.getSnapshot().videoSummary?.text).toContain(transcript);
     expect(mocks.invoke.mock.calls.some(([command]) => command === "transcribe_video_material")).toBe(false);
     expect(mocks.invoke.mock.calls.some(([command]) => command === "canvas_agent_chat")).toBe(true);
   });

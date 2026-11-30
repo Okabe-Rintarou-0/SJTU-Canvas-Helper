@@ -1,10 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { useAccountTransitioning } from "./account_transition";
+import { useReferenceLocation } from "./agent_reference_location";
 import type { AgentReference } from "./agent_references";
-import type { FileSummaryReference } from "./agent_summaries";
-import { canvasAgentSession } from "./canvas_agent_session";
+import { canvasAgentSession, type SummaryDraft } from "./canvas_agent_session";
 import type { VideoSummaryCache } from "./video_summary_cache";
-import type { VideoSummaryRequest } from "./video_summary_task";
 
 function positionReferenceDragPreview(element: HTMLDivElement, { x, y }: { x: number; y: number }) {
   const horizontal = x + element.offsetWidth + 12 > window.innerWidth && x > window.innerWidth / 2
@@ -15,6 +14,8 @@ function positionReferenceDragPreview(element: HTMLDivElement, { x, y }: { x: nu
 
 export function useCanvasAgentDock(active = true) {
   const [open, setOpen] = useState(false);
+  const [showList, setShowList] = useState(false);
+  const [composerFocus, setComposerFocus] = useState(0);
   const [drag, setDrag] = useState<{ reference: AgentReference; target?: string }>();
   const cancelDrag = useRef<() => void>();
   const dragOrigin = useRef<HTMLElement>();
@@ -26,12 +27,33 @@ export function useCanvasAgentDock(active = true) {
   }, []);
   const changingAccount = useAccountTransitioning();
   const available = active && !changingAccount;
-  useEffect(() => { if (changingAccount) setOpen(false); }, [changingAccount]);
+  const { agentConversationId, locationKey } = useReferenceLocation();
+  useEffect(() => {
+    if (!available || !agentConversationId) return;
+    let cancelled = false;
+    void (async () => {
+      await canvasAgentSession.loadHistory();
+      if (cancelled || !canvasAgentSession.getSnapshot().conversations.some(({ id }) => id === agentConversationId)) return;
+      setShowList(false);
+      setOpen(true);
+      await canvasAgentSession.selectConversation(agentConversationId, { sidebar: true, preservePending: true });
+    })();
+    return () => { cancelled = true; };
+  }, [available, locationKey, agentConversationId]);
+  useEffect(() => {
+    if (!changingAccount) return;
+    setOpen(false);
+    setShowList(false);
+    setComposerFocus(0);
+  }, [changingAccount]);
   useEffect(() => {
     if (!available) cancelDrag.current?.();
     return () => cancelDrag.current?.();
   }, [available]);
-  const hide = useCallback(() => setOpen(false), []);
+  const hide = useCallback(() => {
+    setOpen(false);
+    setComposerFocus(0);
+  }, []);
 
   function beginReferenceDrag(event: ReactPointerEvent<HTMLElement>, reference: AgentReference) {
     if (!available || !event.isPrimary || event.button !== 0 || event.pointerType === "touch") return;
@@ -78,6 +100,7 @@ export function useCanvasAgentDock(active = true) {
       const selection = { sidebar: true, reference, preservePending: true };
       if (target === "draft") canvasAgentSession.newConversation(undefined, selection);
       else void canvasAgentSession.selectConversation(target, selection);
+      setShowList(false);
       setOpen(true);
     };
     const cancel = (next: PointerEvent) => { if (next.pointerId === pointerId) close(); };
@@ -97,6 +120,9 @@ export function useCanvasAgentDock(active = true) {
   return {
     active: available,
     open: available && open,
+    showList,
+    composerFocus,
+    showConversationList: () => setShowList(true),
     referenceDrag: available ? drag : undefined,
     setReferenceDragPreview,
     beginReferenceDrag,
@@ -112,27 +138,45 @@ export function useCanvasAgentDock(active = true) {
     show(reference?: AgentReference) {
       if (!available) return;
       canvasAgentSession.openSidebar(reference);
+      if (reference) setShowList(false);
       setOpen(true);
     },
-    showFileSummary(file: FileSummaryReference) {
-      if (!available) return;
+    askAboutVideo(reference: Extract<AgentReference, { kind: "video" }>) {
+      if (!available || canvasAgentSession.getSnapshot().managingData) return false;
       setOpen(true);
-      void canvasAgentSession.openFileSummary(file, { sidebar: true });
+      void canvasAgentSession.openVideoQuestion(reference).then((destination) => {
+        if (destination === "unavailable") return;
+        setShowList(destination === "list");
+        if (destination === "composer") setComposerFocus((value) => value + 1);
+      });
+      return true;
     },
-    showVideoSummary(request: VideoSummaryRequest, account: string) {
-      if (!available) return;
-      setOpen(true);
-      void canvasAgentSession.startVideoSummary(request, account, { sidebar: true });
+    showSummaryDraft(draft: SummaryDraft) {
+      if (!available || canvasAgentSession.getSnapshot().managingData) return;
+      void canvasAgentSession.openSummaryDraft(draft, { sidebar: true }).then((opened) => {
+        if (!opened) return;
+        setShowList(false);
+        setOpen(true);
+        setComposerFocus((value) => value + 1);
+      });
     },
     restoreVideoSummary(entry: VideoSummaryCache, account: string) {
       if (!available) return;
+      setShowList(false);
       setOpen(true);
       void canvasAgentSession.openVideoSummary(entry, account, { sidebar: true });
     },
     selectConversation(id: string) {
       if (!available) return;
+      setShowList(false);
       setOpen(true);
       void canvasAgentSession.selectConversation(id, { sidebar: true });
+    },
+    startConversation() {
+      if (!available) return;
+      canvasAgentSession.newConversation(undefined, { sidebar: true });
+      setShowList(false);
+      setOpen(true);
     },
     hide,
   };

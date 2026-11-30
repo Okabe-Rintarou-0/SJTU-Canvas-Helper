@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useMemo, useState } from "react";
 import { useAccountTransitioning } from "./account_transition";
 import type { AgentReferenceScope, VideoReferenceTarget } from "./agent_references";
-import type { CanvasVideo, File } from "./model";
+import type { Assignment, CanvasVideo, File } from "./model";
 
 function useReferenceResource<T>(load: (() => Promise<T>) | undefined) {
   const changing = useAccountTransitioning();
@@ -27,6 +27,15 @@ export function useReferencedFile(fileId?: number, courseId?: number, moduleItem
       return moduleItem ? { ...file, external_type: "File" as const } : file;
     }
     : undefined, [fileId, courseId, moduleItem]));
+}
+
+export function useReferencedAssignment(courseId: number, assignmentId: number) {
+  return useReferenceResource(useMemo(() => async () => {
+    const assignments = await invoke<Assignment[]>("list_course_assignments", { courseId });
+    const assignment = assignments.find(({ id }) => id === assignmentId);
+    if (!assignment) throw new Error("课程中找不到此作业。");
+    return assignment;
+  }, [courseId, assignmentId]));
 }
 
 function loadReferencedVideo({ scope, recordingKey }: VideoReferenceTarget) {

@@ -271,7 +271,12 @@ export default function SettingsPage() {
   const settingsParams = new URLSearchParams(location.search);
   const focusProxyPort = settingsParams.get("focus") === "proxy-port";
   const focusPptCleanup = settingsParams.get("focus") === "ppt-cleanup";
-  const [activeSection, setActiveSection] = useState<SettingsSection>(focusProxyPort || focusPptCleanup ? "advanced" : settingsParams.get("section") === "storage" ? "storage" : settingsParams.get("section") === "tools" ? "tools" : "account");
+  const requestedSection = settingsParams.get("section");
+  const [activeSection, setActiveSection] = useState<SettingsSection>(() => {
+    if (focusProxyPort || focusPptCleanup) return "advanced";
+    if (requestedSection === "ai" || requestedSection === "storage" || requestedSection === "tools") return requestedSection;
+    return "account";
+  });
   const dispatch = useConfigDispatch();
   const [messageApi, contextHolder] = useAppMessage();
   const tokenFieldRef = useRef<HTMLDivElement>(null);

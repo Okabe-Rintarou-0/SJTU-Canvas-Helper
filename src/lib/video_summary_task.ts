@@ -5,7 +5,8 @@ import { PPT_CLEANUP_POLICY, summaryCacheKey, type VideoSummaryCache } from "./v
 import { videoSummaryOptions, type VideoSummaryOptions } from "./video_summary_config";
 import { summaryTopics, videoTopicIndex } from "./video_topics";
 import { sourceCoverage, summarySource } from "./video_summary_sources";
-import { summaryScopeInstructions } from "./video_summary_prompt";
+import { summaryOrganizationInstruction, summaryScopeInstructions } from "./video_summary_prompt";
+import type { ExternalAgentProvider } from "./external_agents";
 
 export type VideoSummaryContext = Omit<VideoSummaryCache, "messages" | "savedAt"> & {
   saved?: boolean;
@@ -17,6 +18,9 @@ export interface VideoSummaryRequest {
   organization: string;
   namespace: string;
   title: string;
+  userPrompt?: string;
+  sessionKey?: string;
+  provider?: ExternalAgentProvider;
   canvasModelProfile?: string | null;
   cleanUpPpt: boolean;
   force?: boolean;
@@ -31,8 +35,11 @@ export function videoSummaryContext(request: VideoSummaryRequest): VideoSummaryC
   const options = request.summaryOptions ?? defaults;
   const summaryOptions = { ...options, prompt: options.prompt.trim() || defaults.prompt };
   const { scopes, organization, title, transcribeMissing = true, generateTopics = false } = request;
-  const key = summaryCacheKey(namespace, scopes, organization, summaryOptions, transcribeMissing);
-  return { key, namespace, title, scopes, organization, summaryOptions, transcribeMissing, generateTopics, text: "", coverage: "" };
+  const { provider } = request;
+  const selectionKey = summaryCacheKey(namespace, scopes, organization, summaryOptions, transcribeMissing, provider);
+  const key = request.sessionKey ?? (provider && request.force ? JSON.stringify([selectionKey, crypto.randomUUID()]) : selectionKey);
+  return { key, namespace, title, scopes, organization, summaryOptions, transcribeMissing, generateTopics, text: "", coverage: "",
+    ...(provider && { provider, selectionKey }) };
 }
 
 export function restoreVideoSummaryContext({ messages: _messages, savedAt, ...context }: VideoSummaryCache): VideoSummaryContext {
@@ -59,14 +66,16 @@ export async function prepareVideoSummary(context: VideoSummaryContext, cleanUpP
     const materialKey = `${namespace}:${recordingKey(entry.video)}:${PPT_CLEANUP_POLICY}=${cleanUpPpt}:transcribe=${transcribeMissing}`;
     let material = videoSummaryMaterials.get(materialKey);
     if (!material) {
-      try { material = await withTimeout(invoke<VideoMaterial>("prepare_video_material", { request: recordingRequest(entry.video, entry.title), cleanUpPpt })); }
+      const request = recordingRequest(entry.video, entry.title);
+      try { material = await withTimeout(invoke<VideoMaterial>("prepare_video_material", { request, cleanUpPpt })); }
       catch (error) { material = { key: recordingKey(entry.video), title: entry.title, text: "", srt: "", subtitleAvailable: false, warnings: [`${entry.title}：${error}`] }; }
       if (!alive()) return;
-      if (transcribeMissing && !material.subtitleAvailable && !material.transcriptAvailable && [entry.video, ...(entry.video.alternatives ?? [])].some((video) => video.playable)) {
+      if (transcribeMissing && !material.subtitleAvailable && !material.transcriptAvailable
+        && [entry.video, ...(entry.video.alternatives ?? [])].some((video) => video.playable)) {
         const onStatus = new Channel<string>();
         onStatus.onmessage = (status) => { if (alive()) report(`${status} ${index + 1}/${entries.length}`); };
         try {
-          const transcript = await withTimeout(invoke<VideoMaterial>("transcribe_video_material", { request: recordingRequest(entry.video, entry.title), onStatus }), 35 * 60_000);
+          const transcript = await withTimeout(invoke<VideoMaterial>("transcribe_video_material", { request, onStatus }), 35 * 60_000);
           if (!alive()) return;
           if (transcript.transcriptAvailable) material = { ...material, text: `${material.text}\n${transcript.text}`, transcriptAvailable: true, warnings: [...material.warnings, ...(transcript.warnings ?? [])] };
         } catch (error) {
@@ -74,7 +83,10 @@ export async function prepareVideoSummary(context: VideoSummaryContext, cleanUpP
           material.warnings.push(`${entry.title}：音频转录失败：${error}`);
         } finally { onStatus.onmessage = () => {}; }
       }
-      if (hasVideoMaterial(material) && !material.warnings.length) videoSummaryMaterials.set(materialKey, material);
+      // Recheck OCR-only recordings on later summaries in case a transcript has since been saved.
+      if (hasVideoMaterial(material) && !material.warnings.length && (material.subtitleAvailable || material.transcriptAvailable)) {
+        videoSummaryMaterials.set(materialKey, material);
+      }
     }
     materials.push({ ...material, key: recordingKey(entry.video), title: entry.title });
   }
@@ -83,8 +95,7 @@ export async function prepareVideoSummary(context: VideoSummaryContext, cleanUpP
   const sections = entries.map(({ video }, index) => ({ key: recordingKey(video), time: video.courseBeginTime, included: hasVideoMaterial(materials[index]) }));
   const topicKeys = new Set(generateTopics ? sections.filter(({ included }) => included).map(({ key }) => key) : []);
   const text = sections.some(({ included }) => included) ? `${coverage}\n\n${materials.map((item, index) => `## 小节 ${index + 1} · ${sections[index].time} · 标识 ${item.key}\n${sections[index].included ? item.text : "未获取到授课资料，未纳入本次总结；不得推测其内容或主题。"}`).join("\n\n")}` : "";
-  const organization = context.organization === "sessions" ? "逐堂总结，各堂课内综合所属小节" : "综合总结全部所选小节";
-  const instructions = `${organization}。\n课堂总结要求：\n${context.summaryOptions?.prompt ?? videoSummaryOptions().prompt}\n${summaryScopeInstructions(sections, topicKeys.size > 0)}`;
+  const instructions = `${summaryOrganizationInstruction(context.organization)}\n课堂总结要求：\n${context.summaryOptions?.prompt ?? videoSummaryOptions().prompt}\n${summaryScopeInstructions(sections, topicKeys.size > 0)}`;
   return { text, coverage, sources, instructions, topicKeys };
 }
 

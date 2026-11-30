@@ -4,6 +4,10 @@ export interface SummaryScopeSection {
   included: boolean;
 }
 
+export function summaryOrganizationInstruction(organization: string) {
+  return organization === "sessions" ? "逐堂总结，各堂课内综合所属小节。" : "综合总结全部所选小节。";
+}
+
 /** The summary always gets the full selection, regardless of existing topics. */
 export function summaryScopeInstructions(sections: SummaryScopeSection[], generateTopics: boolean): string {
   const instructions = [

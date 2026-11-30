@@ -58,6 +58,7 @@ import LogModal from "./log_modal";
 
 const drawerWidth = 248;
 const collapsedDrawerWidth = 76;
+const pagePadding = { xs: 1.5, md: 2.5 };
 const communityThreadUrl = "https://shuiyuan.sjtu.edu.cn/t/topic/245275";
 
 const utilityButtonSx = {
@@ -408,7 +409,7 @@ export function AppShell({ children }: PropsWithChildren) {
         sx={{
           flex: 1,
           minWidth: 0,
-          p: { xs: 1.5, md: 2.5 },
+          p: pagePadding,
           ...(fitViewport && { display: "flex", flexDirection: "column", minHeight: 0, overflow: "hidden" }),
         }}
       >
@@ -444,8 +445,9 @@ export default function BasicLayout({ children, contentKey, fillHeight }: PropsW
     <Box
       key={contentKey ?? pathname}
       className="page-enter"
-      sx={{
-        p: { xs: 1.5, md: 2.5 },
+      sx={(theme) => ({
+        p: pagePadding,
+        "--page-desktop-inset": `calc(${theme.spacing(2 * pagePadding.md)} + 1px)`,
         ...(fillHeight
           ? { display: "flex", flexDirection: "column", flex: 1, minHeight: 0, overflow: "hidden" }
           : { minHeight: "calc(100vh - 32px)" }),
@@ -453,7 +455,7 @@ export default function BasicLayout({ children, contentKey, fillHeight }: PropsW
         bgcolor: "background.paper",
         border: "1px solid",
         borderColor: "divider",
-      }}
+      })}
     >
       {children}
     </Box>

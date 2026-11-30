@@ -23,6 +23,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import CourseSelect from "../components/course_select";
 import { WorkspaceHero } from "../components/workspace_hero";
 import BasicLayout from "../components/layout";
+import { ReferencedConversationDock } from "../components/canvas_agent_dock";
 import { useReferenceLocation } from "../lib/agent_reference_location";
 import { positiveReferenceId } from "../lib/agent_references";
 import { useCourses, useMe, useSelectedCourse, useAutoLoadCourse } from "../lib/hooks";
@@ -212,7 +213,7 @@ export default function DiscussionsPage() {
   }, [fullDiscussion, linkedCourseId, linkedTopicId, selectedCourseId, selectedTopicId]);
 
   return (
-    <BasicLayout>
+    <BasicLayout><ReferencedConversationDock priorityCourseId={selectedCourseId > 0 ? selectedCourseId : undefined}>
       {contextHolder}
       <Stack spacing={2}>
         <WorkspaceHero
@@ -350,6 +351,6 @@ export default function DiscussionsPage() {
           </Card>
         </Box>
       </Stack>
-    </BasicLayout>
+    </ReferencedConversationDock></BasicLayout>
   );
 }

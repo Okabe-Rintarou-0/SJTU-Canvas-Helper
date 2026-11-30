@@ -5,6 +5,7 @@ import { videoSummaryOptions, videoSummaryOptionsError, type VideoSummaryOptions
 import { currentDataAccount, defineDataCollection } from "./app_data";
 import { validSummarySources, type VideoSummarySource } from "./video_summary_sources";
 import { isCourseScope, type AgentReferenceScope } from "./agent_references";
+import { isExternalAgentProvider, type ExternalAgentProvider } from "./external_agents";
 
 export interface VideoPreparedContext { sourceHash: string; text: string }
 
@@ -12,6 +13,9 @@ export interface VideoSummaryCache {
   key: string;
   namespace: string;
   title: string;
+  provider?: ExternalAgentProvider;
+  nativeSessionId?: string;
+  selectionKey?: string;
   scopes: VideoSession[];
   organization: string;
   messages: CanvasAgentChatMessage[];
@@ -40,10 +44,11 @@ function isRecording(value: unknown, depth = 0): value is CanvasVideo {
     && (v.alternatives === undefined || (depth < 2 && Array.isArray(v.alternatives) && v.alternatives.every((item) => isRecording(item, depth + 1))));
 }
 
-export function summaryCacheKey(namespace: string, scopes: VideoSession[], organization: string, options = videoSummaryOptions(), transcribeMissing = true) {
+export function summaryCacheKey(namespace: string, scopes: VideoSession[], organization: string, options = videoSummaryOptions(), transcribeMissing = true, provider?: ExternalAgentProvider) {
   const groups = scopes.map((scope) => scope.videos.map((v) => `${recordingKey(v)}:${v.courseBeginTime}:${v.courseEndTime}`).sort());
   return JSON.stringify([transcribeMissing ? "canvas-optimized-transcript-v1" : "canvas-existing-material-v1", namespace, organization, options.prompt.trim(), options.contextTokens, options.outputTokens,
-    organization === "combined" ? groups.flat().sort() : groups.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))]);
+    organization === "combined" ? groups.flat().sort() : groups.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
+    ...(provider ? [provider] : [])]);
 }
 
 /** Regeneration retains the original course/account scope while adopting the current model. */
@@ -62,6 +67,9 @@ export function isSummaryCache(value: unknown): value is VideoSummaryCache {
     if (!value || typeof value !== "object") return false;
     const item = value as VideoSummaryCache;
     return typeof item.key === "string" && typeof item.namespace === "string" && typeof item.text === "string" && typeof item.title === "string" && typeof item.coverage === "string" && typeof item.savedAt === "string" && ["combined", "sessions"].includes(item.organization)
+      && (item.provider === undefined || (typeof item.provider === "string" && isExternalAgentProvider(item.provider)))
+      && (item.nativeSessionId === undefined || typeof item.nativeSessionId === "string")
+      && (item.selectionKey === undefined || typeof item.selectionKey === "string")
       && (item.summaryOptions === undefined || (typeof item.summaryOptions?.prompt === "string" && !videoSummaryOptionsError(item.summaryOptions)))
       && (item.preparedContext === undefined || (typeof item.preparedContext?.sourceHash === "string" && typeof item.preparedContext?.text === "string"))
       && (item.canvasModelProfile == null || typeof item.canvasModelProfile === "string")
