@@ -1,4 +1,5 @@
 import WorkspaceSelect from "./workspace_select";
+import ChatBubbleOutlineRoundedIcon from "@mui/icons-material/ChatBubbleOutlineRounded";
 import { useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { Alert, Box, Button, Chip, CircularProgress, Collapse, Card, CardContent, FormControlLabel, MenuItem, Slider, Stack, Switch, Typography } from "@mui/material";
@@ -34,6 +35,7 @@ type PlayerProps = {
   session: VideoSession; initialKey: string; seconds?: number; seekRequest?: string; compact?: boolean; visible?: boolean;
   onMiniChange?: (mini: boolean) => void; onActiveChange?: (key: string) => void; topics?: Record<string, string>;
   onTopicChange?: (key: string, topic: string) => void; onClose: () => void; onSummarize?: (video: CanvasVideo) => void;
+  onAsk?: (video: CanvasVideo, timeMs: number) => boolean;
 };
 
 export default function VideoLibraryPlayer(props: PlayerProps) {
@@ -45,7 +47,7 @@ export default function VideoLibraryPlayer(props: PlayerProps) {
   return <PlayerSession key={JSON.stringify([course?.id, session.id, session.videos.map(recordingKey)])} {...props} />;
 }
 
-function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, compact, visible = true, onMiniChange, onActiveChange, topics = {}, onTopicChange, onClose, onSummarize }: PlayerProps) {
+function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, compact, visible = true, onMiniChange, onActiveChange, topics = {}, onTopicChange, onClose, onSummarize, onAsk }: PlayerProps) {
   const [mini, setMini] = useState(false);
   const [active, setActive] = useState(() => session.videos.some((v) => recordingKey(v) === initialKey) ? initialKey : recordingKey(session.videos.find((v) => v.playable || v.alternatives?.some((a) => a.playable)) ?? session.videos[0]));
   useEffect(() => { onActiveChange?.(active); }, [active, onActiveChange]);
@@ -84,6 +86,12 @@ function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, 
   const seek = useRef(seconds);
   const pendingSeeks = useRef(new WeakMap<HTMLVideoElement, { seconds: number; issued: boolean }>());
   const video = session.videos.find((v) => recordingKey(v) === active)!;
+  const askAtCurrentTime = () => {
+    const element = mainRef.current;
+    if (!element || !Number.isFinite(element.currentTime)) return;
+    const timeMs = Math.max(0, Math.round(element.currentTime * 1000));
+    if (onAsk?.(video, timeMs) && !element.paused) element.pause();
+  };
 
   useEffect(() => { onMiniChange?.(false); }, [onMiniChange]);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
@@ -276,15 +284,19 @@ function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, 
               </div>
             </Draggable>}
           </Box>
-          <Stack direction="row" flexWrap="wrap" gap={1} alignItems="center" sx={{ display: mini ? "none" : "flex" }}>
-            {urls.length > 0 && <WorkspaceSelect size="small" label="主机位" value={main} sx={{ minWidth: 120 }} onChange={(e) => changeMain(+e.target.value)}>{urls.map((_, i) => <MenuItem key={i} value={i}>机位 {i + 1}</MenuItem>)}</WorkspaceSelect>}
-            {urls.length > 1 && <WorkspaceSelect size="small" label="副屏" value={secondary} sx={{ minWidth: 120 }} onChange={(e) => { remember(); setSecondary(+e.target.value); }}>
-              <MenuItem value={-1}>关闭</MenuItem>{urls.map((_, i) => i !== main && <MenuItem key={i} value={i}>机位 {i + 1}</MenuItem>)}
-            </WorkspaceSelect>}
-            {secondary >= 0 && <Button onClick={() => changeMain(secondary)}>交换主副屏</Button>}
-            {!compact && tracks[main] && <Button onClick={() => { enqueueVideoTrack(video, tracks[main], main, course); setDownloadNotice(`机位 ${main + 1} 已加入下载任务`); }}>下载当前机位</Button>}
-            <Button onClick={() => setSettings(!settings)}>播放设置</Button>
-            {onSummarize && <Button variant="contained" disabled={!canSummarizeRecording(video)} onClick={() => onSummarize(video)}>总结当前小节</Button>}
+          <Stack direction="row" flexWrap="wrap" gap={1} alignItems="center" sx={{ display: mini && !onAsk ? "none" : "flex" }}>
+            {onAsk && <Button size="small" startIcon={<ChatBubbleOutlineRoundedIcon />} onClick={askAtCurrentTime}
+              disabled={loading || !urls[main] || !!error} title="引用当前位置并提问">问 Agents</Button>}
+            {!mini && <>
+              {urls.length > 0 && <WorkspaceSelect size="small" label="主机位" value={main} sx={{ minWidth: 120 }} onChange={(e) => changeMain(+e.target.value)}>{urls.map((_, i) => <MenuItem key={i} value={i}>机位 {i + 1}</MenuItem>)}</WorkspaceSelect>}
+              {urls.length > 1 && <WorkspaceSelect size="small" label="副屏" value={secondary} sx={{ minWidth: 120 }} onChange={(e) => { remember(); setSecondary(+e.target.value); }}>
+                <MenuItem value={-1}>关闭</MenuItem>{urls.map((_, i) => i !== main && <MenuItem key={i} value={i}>机位 {i + 1}</MenuItem>)}
+              </WorkspaceSelect>}
+              {secondary >= 0 && <Button onClick={() => changeMain(secondary)}>交换主副屏</Button>}
+              {!compact && tracks[main] && <Button onClick={() => { enqueueVideoTrack(video, tracks[main], main, course); setDownloadNotice(`机位 ${main + 1} 已加入下载任务`); }}>下载当前机位</Button>}
+              <Button onClick={() => setSettings(!settings)}>播放设置</Button>
+              {onSummarize && <Button variant="contained" disabled={!canSummarizeRecording(video)} onClick={() => onSummarize(video)}>总结当前小节</Button>}
+            </>}
           </Stack>
           {!mini && <Stack spacing={1} sx={{ p: 1.5, bgcolor: "action.hover", borderRadius: 1 }}>
             <Stack direction="row" flexWrap="wrap" gap={1} alignItems="center">

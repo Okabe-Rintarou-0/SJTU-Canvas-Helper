@@ -62,14 +62,22 @@ describe("video player compatibility", () => {
   it("reports the current section to the timeline when switching lessons", async () => {
     const onActiveChange = vi.fn();
     const onSummarize = vi.fn();
+    const onAsk = vi.fn(() => true);
     const next = { ...recording, videoId: "b", courseBeginTime: "2026-09-28 08:55" };
-    render(<VideoLibraryPlayer session={{ id: "day", title: "课堂", videos: [recording, next] }} initialKey="canvas:a" onActiveChange={onActiveChange} onClose={() => {}} onSummarize={onSummarize} />);
+    render(<VideoLibraryPlayer session={{ id: "day", title: "课堂", videos: [recording, next] }} initialKey="canvas:a"
+      onActiveChange={onActiveChange} onClose={() => {}} onSummarize={onSummarize} onAsk={onAsk} />);
     await screen.findByRole("button", { name: "下载当前机位" });
     expect(onActiveChange).toHaveBeenLastCalledWith("canvas:a");
     fireEvent.click(screen.getByRole("button", { name: "第 2 小节 · 08:55" }));
     await waitFor(() => expect(onActiveChange).toHaveBeenLastCalledWith("canvas:b"));
     fireEvent.click(screen.getByRole("button", { name: "总结当前小节" }));
     expect(onSummarize).toHaveBeenCalledWith(next);
+    const player = document.querySelector("video")!;
+    player.currentTime = 125.125;
+    await player.play();
+    fireEvent.click(screen.getByRole("button", { name: "问 Agents" }));
+    expect(onAsk).toHaveBeenCalledWith(next, 125125);
+    expect(player.paused).toBe(true);
   });
   it("switches day playlists without reading the previous selection from the new day", async () => {
     const props = { onClose: vi.fn(), onSummarize: vi.fn() };

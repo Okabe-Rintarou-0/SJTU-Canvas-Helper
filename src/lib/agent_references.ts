@@ -58,7 +58,10 @@ export function referencePrompt(content: string, references?: readonly AgentRefe
     }
   });
   const description = role === "user" ? "Canvas references attached by the user" : "Canvas sources cited in this reply";
-  return `${content ? content + "\n\n" : ""}${description} (cite by ref_id):\n${JSON.stringify(attachments)}`;
+  const timed = role === "user" && references.some((reference) => reference.kind === "video" && reference.timeMs != null);
+  const guidance = timed ? "\nA video attachment with time_ms marks a point in the recording. Read nearby subtitle cues and slide OCR with start_ms=max(0, time_ms−90000) and end_ms=time_ms+90000 initially. Widen the window when needed to understand what is being taught. Answer the user's question using that context. Do not start transcription unless the user explicitly asks." : "";
+  const canvas = attachments.length ? `${description} (cite by ref_id):\n${JSON.stringify(attachments)}${guidance}` : "";
+  return [content, canvas].filter(Boolean).join("\n\n");
 }
 
 export function referenceWindowKey(ref: AgentReference) {
@@ -70,6 +73,11 @@ export function referenceWindowKey(ref: AgentReference) {
     case "assignment": return `assignment:${ref.courseId}:${ref.assignmentId}`;
     case "discussion": return `discussion:${ref.courseId}:${ref.topicId}`;
   }
+}
+
+export function referenceAttachmentKey(ref: AgentReference) {
+  const key = referenceWindowKey(ref);
+  return ref.kind === "video" && ref.timeMs != null ? `${key}@${ref.timeMs}` : key;
 }
 
 export function resolveReferenceLink(href: string, references: ReadonlyMap<string, AgentReference>) {

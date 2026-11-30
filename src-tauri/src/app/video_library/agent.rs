@@ -5,6 +5,7 @@ use crate::{
     model::{CanvasVideo, VideoSource},
 };
 use serde_json::{json, Value};
+use std::ops::RangeInclusive;
 
 #[derive(Clone, Copy)]
 pub(crate) enum VideoCourseScope {
@@ -122,6 +123,7 @@ impl App {
         key: &str,
         offset: usize,
         request_transcription: bool,
+        window: Option<RangeInclusive<u64>>,
     ) -> Result<Value> {
         let request = self.agent_recording_request(scope, key).await?;
         let selected = self.recording_subtitle(&request, true).await?;
@@ -133,7 +135,9 @@ impl App {
             } else {
                 "canvas"
             };
-            let cues = selected.lines.iter().map(|cue| {
+            let cues = selected.lines.iter().filter(|cue| {
+                window.as_ref().is_none_or(|range| cue.ed >= *range.start() && cue.bg <= *range.end())
+            }).map(|cue| {
                 (
                     json!({"start_ms": cue.bg, "end_ms": cue.ed, "text": cue.res}),
                     cue.res.chars().count(),
@@ -188,10 +192,21 @@ impl App {
         scope: VideoCourseScope,
         key: &str,
         offset: usize,
+        window: Option<RangeInclusive<u64>>,
     ) -> Result<Value> {
         let request = self.agent_recording_request(scope, key).await?;
         let slides = self.recording_slides_raw(&request).await?;
-        let pages = slides.iter().filter_map(|slide| {
+        let slides = slides.iter().map(|slide| (slide, slide_seconds(&slide.create_sec)));
+        let preceding = window.as_ref().and_then(|range| {
+            slides.clone().filter_map(|(_, seconds)| seconds)
+                .filter(|seconds| seconds.saturating_mul(1000) < *range.start()).max()
+        });
+        let pages = slides.filter_map(|(slide, seconds)| {
+            if window.as_ref().is_some_and(|range| {
+                !seconds.is_some_and(|time| Some(time) == preceding || range.contains(&time.saturating_mul(1000)))
+            }) {
+                return None;
+            }
             let (text, keywords_only) = if slide.ocr_text.trim().is_empty() {
                 (ocr_words(slide).join(" · "), true)
             } else {
@@ -199,7 +214,7 @@ impl App {
             };
             let size = text.chars().count();
             (size > 0).then(|| (json!({
-                "time_seconds": slide_seconds(&slide.create_sec), "text": text, "keywords_only": keywords_only,
+                "time_seconds": seconds, "text": text, "keywords_only": keywords_only,
             }), size))
         });
         let (pages, next_offset) = material_page(pages, offset, 30);

@@ -174,7 +174,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Read the best available classroom video subtitles: AI+, locally proofread, then original captions. If none exist, return a saved untimed transcript or report whether transcription is available. Continue with next_offset until null. Cite timed cues in milliseconds and never invent timestamps for untimed text.",
+        description = "Read the best available classroom video subtitles: AI+, locally proofread, then original captions. Optionally pass start_ms and end_ms to read cues overlapping a playback window. If no captions exist, return a saved untimed transcript or report whether transcription is available. Continue with next_offset using the same window. Cite timed cues in milliseconds and never invent timestamps for untimed text.",
         annotations(read_only_hint = true)
     )]
     async fn get_course_video_subtitles(&self, Parameters(args): Parameters<VideoMaterialArgs>) -> Result<CallToolResult, ErrorData> {
@@ -182,11 +182,11 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Read classroom recording slide OCR with timestamps in seconds when available. Continue with next_offset until null.",
+        description = "Read classroom recording slide OCR with timestamps in seconds when available. Optionally pass start_ms and end_ms to read slides around a playback point, including the last slide before the window. Continue with next_offset using the same window.",
         annotations(read_only_hint = true)
     )]
     async fn get_course_video_ocr(&self, Parameters(args): Parameters<VideoMaterialArgs>) -> Result<CallToolResult, ErrorData> {
-        APP.agent_recording_ocr(args.course.scope()?, &args.recording_key, args.offset)
+        APP.agent_recording_ocr(args.course.scope()?, &args.recording_key, args.offset, args.time_window()?)
             .await.map(tool_json).map_err(internal)
     }
 

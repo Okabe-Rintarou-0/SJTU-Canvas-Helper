@@ -10,6 +10,7 @@ use rig::{
 };
 use serde::Deserialize;
 use serde_json::Value;
+use std::ops::RangeInclusive;
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -61,6 +62,24 @@ pub(super) struct VideoMaterialArgs {
     /// Omit on the first call. On later pages supply the previous response's next_offset.
     #[serde(default)]
     pub(super) offset: usize,
+    /// Optional lower bound on the recording timeline in milliseconds.
+    pub(super) start_ms: Option<u64>,
+    /// Optional upper bound on the recording timeline in milliseconds.
+    pub(super) end_ms: Option<u64>,
+}
+
+impl VideoMaterialArgs {
+    pub(super) fn time_window(&self) -> Result<Option<RangeInclusive<u64>>, ErrorData> {
+        if self.start_ms.is_none() && self.end_ms.is_none() {
+            return Ok(None);
+        }
+        let start = self.start_ms.unwrap_or(0);
+        let end = self.end_ms.unwrap_or(u64::MAX);
+        if start > end {
+            return Err(invalid("start_ms must be less than or equal to end_ms"));
+        }
+        Ok(Some(start..=end))
+    }
 }
 
 pub(super) async fn subtitles(
@@ -72,6 +91,7 @@ pub(super) async fn subtitles(
         &args.recording_key,
         args.offset,
         transcribe,
+        args.time_window()?,
     )
     .await
     .map(tool_json)
@@ -151,3 +171,26 @@ register_learning_tools!(
     get_course_video_ocr,
     transcribe_course_video,
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn video_time_window_is_optional_and_validated() {
+        let args = |start, end| {
+            serde_json::from_value::<VideoMaterialArgs>(json!({
+                "course_id": 10, "recording_key": "canvas:video", "start_ms": start, "end_ms": end
+            })).unwrap()
+        };
+        assert!(args(None, None).time_window().unwrap().is_none());
+        assert_eq!(args(Some(0), Some(90_000)).time_window().unwrap(), Some(0..=90_000));
+        assert!(args(Some(100), Some(50)).time_window().is_err());
+        for name in ["get_course_video_subtitles", "get_course_video_ocr"] {
+            let schema = McpServer.get_tool(name).unwrap().input_schema;
+            assert!(schema["properties"]["start_ms"].is_object());
+            assert!(schema["properties"]["end_ms"].is_object());
+        }
+    }
+}
