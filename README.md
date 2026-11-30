@@ -57,6 +57,28 @@ SJTU Canvas 小帮手基于 [Tauri](https://tauri.app/) 开发，助您更便捷
 
 ![系统设置中的账号与连接分类](./images/settings.png)
 
+### Agents 外部接入
+
+文件和课堂的 AI 总结会打开 Agents 会话，使用内置 Canvas Agent。会话列表按课程分组，点击课程名可展开或折叠。在文件管理和视频中心，可以将文件、课堂小节或整堂课拖到 Agents 侧栏，为新会话或已有会话添加引用。
+
+首次设置时可选择要启用的外部 Agent，也可稍后前往 **系统设置 → AI 与模型 → 外部 Agent** 修改。应用会查找本机命令，启用时检查连接协议。请先安装对应 CLI，再配置模型与凭据。
+
+| Agent | 本机启动命令 | 安装或登录说明 |
+| :--- | :--- | :--- |
+| OpenCode V1 / V2 | `opencode acp` | [OpenCode ACP](https://opencode.ai/docs/cli/acp/) |
+| Codex CLI | `codex app-server` | [Codex CLI](https://developers.openai.com/codex/cli) |
+| Pi | `openma-pi-acp` | [Pi ACP 适配器](https://github.com/openma-ai/pi-acp) |
+| Grok Build | `grok agent stdio` | [Grok Build ACP](https://docs.x.ai/build/cli/headless-scripting#ACP) |
+| Claude Agent | `claude-agent-acp` | [Claude Agent ACP 适配器](https://github.com/agentclientprotocol/claude-agent-acp) |
+
+**Claude Agent** 通过本机安装的 ACP 适配器运行。安装 `npm install -g @agentclientprotocol/claude-agent-acp` 会带入 Claude Agent SDK，也可使用适配器项目提供的独立发行包。本接入仅使用 API 凭据。使用 Claude Console 时，在启动本应用的环境中设置 `ANTHROPIC_API_KEY`。使用兼容的 HTTPS API 时，设置 `ANTHROPIC_BASE_URL` 与其 `ANTHROPIC_AUTH_TOKEN`。DeepSeek 的地址为 `https://api.deepseek.com/anthropic`，可按其说明将模型和默认模型别名配置为 `deepseek-flash`，然后从同一环境启动应用。[Anthropic 凭据条款](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) · [DeepSeek 接入说明](https://api-docs.deepseek.com/quick_start/agent_integrations/claude_code/)
+
+**Pi** 通过 `@openma/pi-acp` 接入，安装适配器时 npm 会安装它依赖的 Pi SDK。需要在终端独立使用 Pi 或通过 `pi` 的 `/login` 登录时，可另装 `@earendil-works/pi-coding-agent` CLI。使用 DeepSeek 时设置 `DEEPSEEK_API_KEY`，然后在 Pi 或 Agents 页面上 Pi 的模型菜单中选择 DeepSeek 模型。Pi 的原生工具由 Pi 自行执行。若要关闭文件和命令行等内置工具，可在 Pi 的 `settings.json` 中设置 `"defaultTools": []`，Canvas MCP 仍可使用。[Pi 的模型凭据说明](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/providers.md) · [Pi 的工具设置](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/settings.md#tools)
+
+若通过 npm 的自定义安装前缀安装 CLI，请把命令所在目录加入启动应用的环境的 `PATH`。Windows 上可在 PowerShell 中设置 `$env:Path = '<安装目录>;' + $env:Path` 后，从同一终端启动应用。
+
+SJTU Canvas Helper 沿用本机 OpenCode 的模型登录和会话数据库。应用按账号划分 OpenCode 的工作目录，并在应用内启动时接入 Canvas MCP。旧独立数据库中的会话仍可在应用内查看已保存的消息，继续对话时请新建会话。[OpenCode 登录与存储说明](https://opencode.ai/docs/cli/providers#storage)
+
 ## 致谢
 
 感谢以下用户为本仓库做出的贡献：

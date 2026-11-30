@@ -51,6 +51,7 @@ import { videoSummaryOptions, videoSummaryOptionsError } from "../lib/video_summ
 import SettingsShell, { SettingsPanel, type SettingsSection } from "../components/settings_shell";
 import AppDataSettings from "../components/app_data_settings";
 import DownloadedFilesSettings from "../components/downloaded_files_settings";
+import ExternalAgentSettings from "../components/external_agent_settings";
 import { LoginAlert } from "../components/login_alert";
 import { getConfig, saveConfig, updateConfig } from "../lib/config";
 import { useConfigDispatch, useQRCode } from "../lib/hooks";
@@ -63,9 +64,19 @@ import {
 } from "../lib/llm_config";
 import { useAppMessage } from "../lib/message";
 import { AccountInfo, AppConfig, LOG_LEVEL_INFO, User } from "../lib/model";
+import { setExternalAgentEnabled, type ExternalAgentProvider } from "../lib/external_agents";
 import { consoleLog, savePathValidator } from "../lib/utils";
 
 type AccountMode = "create" | "select";
+
+function settingsSnapshot(config: AppConfig) {
+  const { disabled_external_agents, enabled_additional_external_agents, ...settings } = config;
+  return JSON.stringify({
+    ...settings,
+    disabled_external_agents: [...new Set(disabled_external_agents)].sort(),
+    enabled_additional_external_agents: [...new Set(enabled_additional_external_agents)].sort(),
+  });
+}
 
 const DEFAULT_PROXY_PORT = 3030;
 const MIN_LLM_TEMPERATURE = 0;
@@ -342,7 +353,7 @@ export default function SettingsPage() {
     if (!formData || !initialSnapshot) {
       return false;
     }
-    return JSON.stringify(formData) !== initialSnapshot;
+    return settingsSnapshot(formData) !== initialSnapshot;
   }, [formData, initialSnapshot]);
 
   const loading = !formData;
@@ -403,6 +414,10 @@ export default function SettingsPage() {
     },
     [dispatch]
   );
+
+  const toggleExternalAgent = (provider: ExternalAgentProvider, enabled: boolean) => {
+    setFormData((previous) => previous && setExternalAgentEnabled(previous, provider, enabled));
+  };
 
   const handlePrimaryColorChange = useCallback(
     (value: string) => updateField("color_primary", value),
@@ -486,6 +501,8 @@ export default function SettingsPage() {
         ...config,
         theme: config.theme ?? "light",
         compact_mode: config.compact_mode ?? false,
+        file_preview_mode: config.file_preview_mode ?? "canvas",
+        video_workspace_v2: config.video_workspace_v2 ?? false,
         experimental_task_center_only: config.experimental_task_center_only ?? false,
         experimental_ppt_cleanup: config.experimental_ppt_cleanup ?? false,
         experimental_video_topics: config.experimental_video_topics ?? false,
@@ -501,8 +518,9 @@ export default function SettingsPage() {
 
       setCurrentAccount(accountInfo.current_account);
       setFormData(normalizedConfig);
-      setInitialSnapshot(JSON.stringify(normalizedConfig));
-      initialSnapshotRef.current = JSON.stringify(normalizedConfig);
+      const snapshot = settingsSnapshot(normalizedConfig);
+      setInitialSnapshot(snapshot);
+      initialSnapshotRef.current = snapshot;
       setTokenError("");
       setTokenTestResult(null);
       setSavePathError("");
@@ -617,7 +635,7 @@ export default function SettingsPage() {
 
     try {
       await saveConfig(formData);
-      setInitialSnapshot(JSON.stringify(formData));
+      setInitialSnapshot(settingsSnapshot(formData));
       messageApi.success("保存成功！");
       if (rawConfig) {
         await getRawConfig();
@@ -1120,7 +1138,7 @@ export default function SettingsPage() {
                     <Box>
                       <Typography variant="h5">界面偏好</Typography>
                       <Typography variant="body2" color="text.secondary">
-                        调整主题和主色调，让工作区更贴近你的使用习惯。
+                        调整主题、主色调和预览方式，让工作区更贴近你的使用习惯。
                       </Typography>
                     </Box>
                     <Box
@@ -1152,8 +1170,29 @@ export default function SettingsPage() {
                         value={formData?.color_primary ?? DEFAULT_PRIMARY}
                         onChange={handlePrimaryColorChange}
                       />
+                      <TextField size="small" fullWidth
+                        select
+                        label="文件预览方式"
+                        name="file_preview_mode"
+                        value={formData?.file_preview_mode ?? "canvas"}
+                        onChange={(event) =>
+                          updateField("file_preview_mode", event.target.value as AppConfig["file_preview_mode"])
+                        }
+                        helperText="保存后生效。Canvas 模式会在页面内使用 Canvas 在线服务预览 PDF、Word 和 PowerPoint，也可手动在独立窗口打开；其他类型及本地生成的文件使用内联预览。"
+                      >
+                        <MenuItem value="inline">全部内联预览</MenuItem>
+                        <MenuItem value="canvas">支持的类型使用 Canvas</MenuItem>
+                      </TextField>
                     </Box>
-
+                    <Box>
+                      <FormControlLabel
+                        control={<Switch size="small" checked={formData?.video_workspace_v2 ?? false} onChange={(event) => updateField("video_workspace_v2", event.target.checked)} />}
+                        label="使用新版视频工作台"
+                      />
+                      <Typography variant="body2" color="text.secondary">
+                        按课堂时间轴浏览录像，在同一工作区观看和复习。保存后生效；关闭可恢复原版视频页面。
+                      </Typography>
+                    </Box>
                   </Stack>
                 </CardContent>
               </Card>
@@ -1165,9 +1204,11 @@ export default function SettingsPage() {
                     <Box>
                       <Typography variant="h5">AI 与模型</Typography>
                       <Typography variant="body2" color="text.secondary">
-                        管理模型服务、API Key 和课堂 AI 总结的生成偏好。
+                        管理模型服务、API Key、外部 Agent 和课堂 AI 总结的生成偏好。
                       </Typography>
                     </Box>
+
+                    <ExternalAgentSettings key={currentAccount} config={formData} onToggle={toggleExternalAgent} />
 
                     <Box>
                       <Typography variant="subtitle1" sx={{ fontWeight: 700, mb: 1 }}>
@@ -1852,7 +1893,7 @@ export default function SettingsPage() {
                       >
                         日志与反馈
                       </Button>
-                      <Button component={Link} to="/setup" variant="outlined" startIcon={<AutoAwesomeRoundedIcon />}>
+                      <Button component={Link} to="/setup" variant="outlined" disabled={dirty} startIcon={<AutoAwesomeRoundedIcon />}>
                         预览配置向导
                       </Button>
                     </Box>
