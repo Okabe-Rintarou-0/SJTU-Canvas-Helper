@@ -37,7 +37,8 @@ import {
 } from "@mui/material";
 import dayjs from "dayjs";
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useLocation, useSearchParams } from "react-router-dom";
+import { positiveReferenceId } from "../lib/agent_references";
 
 import CourseSelect from "../components/course_select";
 import { WorkspaceHero } from "../components/workspace_hero";
@@ -71,14 +72,16 @@ function AssignmentDisclosure({
   secondaryActions,
   actions,
   onOpen,
+  initiallyExpanded,
   renderDetails,
 }: {
   secondaryActions: ReactNode;
   actions: ReactNode;
   onOpen: () => void;
+  initiallyExpanded: boolean;
   renderDetails: () => ReactNode;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(initiallyExpanded);
   const detailsId = useId();
 
   return (
@@ -125,17 +128,26 @@ export default function AssignmentsPage() {
     Assignment | undefined
   >();
   const [searchParams, setSearchParams] = useSearchParams();
+  const location = useLocation();
+  const linkedCourseId = positiveReferenceId(searchParams.get("id"));
+  const linkedAssignmentId = positiveReferenceId(searchParams.get("assignmentId"));
+  const appliedLink = useRef<string>();
+  const assignmentRequest = useRef(0);
+  const requestedCourse = useRef<number>();
+  const [focusedAssignmentId, setFocusedAssignmentId] = useState<number>();
   const courses = useCourses();
   const me = useMe();
   const baseURL = useBaseURL();
 
   useEffect(() => {
-    const courseId = Number.parseInt(searchParams.get("id") ?? "");
-    if (courseId > 0) {
-      setSearchParams({});
-      setSelectedCourseId(courseId);
-    }
-  }, [searchParams, setSearchParams, setSelectedCourseId]);
+    if (!linkedCourseId) return;
+    if (!linkedAssignmentId) setSearchParams({}, { replace: true });
+    setSelectedCourseId(linkedCourseId);
+  }, [linkedCourseId, linkedAssignmentId, location.key, setSearchParams, setSelectedCourseId]);
+
+  useEffect(() => {
+    if (focusedAssignmentId) document.getElementById(`assignment-${focusedAssignmentId}`)?.scrollIntoView?.({ block: "start" });
+  }, [assignments, focusedAssignmentId]);
 
   const gradeMap = useMemo(() => {
     const grades = new Map<number, GradeStatus>();
@@ -176,22 +188,33 @@ export default function AssignmentsPage() {
       )
     : assignments;
 
-  const handleGetAssignments = async (courseId: number) => {
+  const handleGetAssignments = async (courseId: number, focusId?: number) => {
     if (courseId === -1) return;
+    if (requestedCourse.current !== courseId) {
+      setAssignments([]);
+      setFocusedAssignmentId(undefined);
+      requestedCourse.current = courseId;
+    }
+    const request = ++assignmentRequest.current;
     setOperating(true);
     try {
       const nextLinksMap: Record<number, Attachment[]> = {};
       const nextAssignments = await invoke<Assignment[]>("list_course_assignments", { courseId });
+      if (request !== assignmentRequest.current) return;
       nextAssignments.forEach((assignment) =>
         dealWithDescription(assignment, nextLinksMap)
       );
       setLinksMap(nextLinksMap);
       setAssignments(nextAssignments);
       submissionRequests.current.clear();
+      const found = focusId && nextAssignments.some(({ id }) => id === focusId) ? focusId : undefined;
+      setFocusedAssignmentId(found);
+      if (found) void loadSubmissionDetails(found);
+      if (focusId && !found) messageApi.error("该课程中找不到引用的作业。");
     } catch (error) {
-      messageApi.error(error as string);
+      if (request === assignmentRequest.current) messageApi.error(error as string);
     } finally {
-      setOperating(false);
+      if (request === assignmentRequest.current) setOperating(false);
     }
   };
 
@@ -208,11 +231,21 @@ export default function AssignmentsPage() {
 
   useAutoLoadCourse(
     (courseId) => {
-      setAssignments([]);
+      if (courseId === linkedCourseId && linkedAssignmentId &&
+        (appliedLink.current !== location.key || requestedCourse.current === courseId)) return;
       void handleGetAssignments(courseId);
     },
-    courses.data.length > 0
+    courses.data.length > 0 && (!linkedAssignmentId || !linkedCourseId || selectedCourseId === linkedCourseId || appliedLink.current === location.key)
   );
+
+  useEffect(() => {
+    if (appliedLink.current === location.key || !linkedCourseId || !linkedAssignmentId || selectedCourseId !== linkedCourseId) return;
+    appliedLink.current = location.key;
+    setOnlyShowUnfinished(false);
+    void handleGetAssignments(linkedCourseId, linkedAssignmentId);
+    // The route is an initial selection, so later filter and course changes remain interactive.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [linkedCourseId, linkedAssignmentId, location.key, selectedCourseId]);
 
   const dealWithDescription = (
     assignment: Assignment,
@@ -497,7 +530,7 @@ export default function AssignmentsPage() {
             const allowSubmit = !staff && !!submission && needsSubmission && !closed && !overdue && !upcoming;
 
             return (
-              <Card key={assignment.id} sx={surfaceCardSx}>
+              <Card key={assignment.id} id={`assignment-${assignment.id}`} sx={{ ...surfaceCardSx, scrollMarginTop: 12 }}>
                 <CardContent sx={{ px: { xs: 1.5, sm: 2 }, py: 1.5, "&:last-child": { pb: 1.5 } }}>
                   <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" gap={1}>
                     <Box sx={{ minWidth: 0 }}>
@@ -537,6 +570,8 @@ export default function AssignmentsPage() {
                   </Stack>
 
                   <AssignmentDisclosure
+                    key={assignment.id === focusedAssignmentId ? location.key : undefined}
+                    initiallyExpanded={assignment.id === focusedAssignmentId}
                     onOpen={() => void loadSubmissionDetails(assignment.id)}
                     secondaryActions={
                       <Button

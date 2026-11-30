@@ -16,10 +16,10 @@ export class AISessionStore<T> {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
   };
-  update = (patch: Partial<T>) => {
+  update(patch: Partial<T>) {
     this.state = { ...this.state, ...patch };
     this.listeners.forEach((listener) => listener());
-  };
+  }
   reset() {
     this.generation++;
     this.state = this.initialState();

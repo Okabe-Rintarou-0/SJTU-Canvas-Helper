@@ -1,3 +1,5 @@
+import type { AgentReference } from "./agent_references";
+
 export const LOG_LEVEL_DEBUG = 0;
 export const LOG_LEVEL_INFO = 1;
 export const LOG_LEVEL_WARN = 2;
@@ -131,8 +133,44 @@ export interface CanvasAgentChatMessage {
     content: string;
     createdAt: string;
     pending?: boolean;
+    activities?: CanvasAgentActivity[];
+    references?: AgentReference[];
+    stopped?: boolean;
+    stopSource?: "app" | "agent";
+    conversationUpdate?: import("./agent_presentation").ConversationUpdate;
     error?: boolean;
 }
+
+export interface CanvasAgentToolCall {
+    id: string;
+    name: string;
+    label: string;
+    status: "running" | "completed" | "failed" | "interrupted";
+    input: Record<string, string | number>;
+    durationMs: number | null;
+    resultCount: number | null;
+    failure: string | null;
+}
+
+export type CanvasAgentPlanStep = { text: string; status: "pending" | "running" | "completed" };
+
+export interface CanvasAgentSubagent {
+    id: string;
+    label: string;
+    agent: string | null;
+    sessionId: string | null;
+    parentId: string | null;
+    status: "running" | "completed" | "failed" | "interrupted" | "delegated";
+    output: string;
+    reasoning: string;
+    tools: string[];
+}
+
+export type CanvasAgentActivity =
+    | { kind: "reasoning"; id: string; text: string }
+    | { kind: "plan"; id: string; steps: CanvasAgentPlanStep[] }
+    | ({ kind: "tool" } & CanvasAgentToolCall)
+    | ({ kind: "subagent" } & CanvasAgentSubagent);
 
 export interface FileChatStreamChunkPayload {
     request_id: string;
@@ -327,6 +365,10 @@ export interface AppConfig {
     video_summary_output_tokens?: number;
     theme: Theme;
     compact_mode: boolean;
+    file_preview_mode?: "canvas" | "inline";
+    video_workspace_v2?: boolean;
+    disabled_external_agents?: import("./external_agents").ExternalAgentProvider[];
+    enabled_additional_external_agents?: import("./external_agents").ExternalAgentProvider[];
     experimental_task_center_only?: boolean;
     experimental_ppt_cleanup?: boolean;
     color_primary: Option<string>;

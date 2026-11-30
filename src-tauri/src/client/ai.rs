@@ -13,7 +13,7 @@ impl Client {
             .await
     }
 
-    async fn read_file_content(&self, file: &File) -> Result<String> {
+    pub(crate) async fn read_file_content(&self, file: &File) -> Result<String> {
         let path = Path::new(&file.display_name);
         let ext = path
             .extension()
@@ -21,7 +21,7 @@ impl Client {
             .unwrap_or("");
         let resp = self.get_request(&file.url, None::<&str>).await?;
         let data = resp.bytes().await?;
-        let text = self.file_parser.parse(data, ext).await?;
+        let text = self.file_parser.parse(data, &ext.to_ascii_lowercase()).await?;
         Ok(text)
     }
 

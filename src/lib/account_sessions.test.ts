@@ -4,7 +4,6 @@ import { isAccountTransitioning } from "./account_transition";
 import { resetAISessions } from "./ai_sessions";
 import { canvasAgentSession } from "./canvas_agent_session";
 import { fileAISession } from "./file_ai_session";
-import { videoSummarySession } from "./video_summary_session";
 
 const mocks = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn(), releaseWorkspace: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke, Channel: class {} }));
@@ -15,7 +14,7 @@ afterEach(() => { resetAISessions(); vi.clearAllMocks(); });
 
 it("does not switch/delete accounts while any AI request is still active", async () => {
   const change = vi.fn();
-  for (const session of [canvasAgentSession, fileAISession, videoSummarySession]) {
+  for (const session of [canvasAgentSession, fileAISession]) {
     session.update({ loading: true });
     await expect(changeSessionAccount(change)).rejects.toThrow("AI 请求仍在处理中");
     session.reset();

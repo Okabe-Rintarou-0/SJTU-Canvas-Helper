@@ -1,6 +1,6 @@
 use crate::{
     error::{AppError, Result},
-    model::{AppConfig, LLMChatMessage},
+    model::{AppConfig, LLMChatMessage, LlmApiKeyEntry},
 };
 use futures::StreamExt;
 use rig::{
@@ -34,7 +34,10 @@ impl EffectiveLlmConfig {
                     .find(|entry| entry.name == config.llm_active_api_key)
             })
             .flatten();
+        Self::from_config_entry(config, active_entry)
+    }
 
+    fn from_config_entry(config: &AppConfig, active_entry: Option<&LlmApiKeyEntry>) -> Self {
         let api_key = active_entry
             .map(|entry| entry.key.trim())
             .filter(|value| !value.is_empty())
@@ -223,6 +226,17 @@ impl LlmRuntime {
 }
 
 impl LlmSnapshot {
+    pub(crate) fn for_profile(config: &AppConfig, name: &str) -> Result<Self> {
+        let entry = config
+            .llm_api_keys
+            .iter()
+            .find(|entry| entry.name == name && !entry.key.trim().is_empty())
+            .ok_or_else(|| AppError::LLMError("所选模型配置已不可用，请重新选择模型。".into()))?;
+        let effective = EffectiveLlmConfig::from_config_entry(config, Some(entry));
+        LlmRuntime::build_snapshot(effective)?
+            .ok_or_else(|| AppError::LLMError("所选模型未配置 API Key。".into()))
+    }
+
     // A snapshot keeps endpoint/model/temperature consistent across compression and the final answer.
     pub async fn chat_messages(
         &self,

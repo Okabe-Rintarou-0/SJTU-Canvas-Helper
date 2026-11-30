@@ -1,7 +1,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import PreviewModal from "../preview_modal";
-import type { File } from "../../lib/model";
+import PreviewModal, { FilePreviewContent } from "../preview_modal";
+import type { AppConfig, File } from "../../lib/model";
+import { configSlice, configStore } from "../../lib/store";
+
+const setPreviewMode = (mode?: AppConfig["file_preview_mode"]) => {
+  configStore.dispatch(configSlice.actions.updateConfig({ file_preview_mode: mode } as AppConfig));
+};
 
 const mocks = vi.hoisted(() => ({ loads: vi.fn(), invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
@@ -10,16 +15,36 @@ vi.mock("../renderers", () => ({ BasicRenderers: [{ fileTypes: ["pdf", "pptx"] }
 vi.mock("@cyntler/react-doc-viewer", async () => {
   const { useContext, useEffect } = await import("react");
   const { PreviewErrorContext } = await import("../preview_error");
-  return { default: function DocumentViewer({ documents }: { documents: { uri: string }[] }) {
+  return { default: function DocumentViewer({ documents, config }: { documents: { uri: string }[]; config: { header: { disableHeader: boolean } } }) {
     const onFailure = useContext(PreviewErrorContext);
     useEffect(() => { mocks.loads(documents); }, [documents]);
-    return <div data-testid="document-viewer">
+    return <div data-testid="document-viewer" data-header-hidden={config.header.disableHeader}>
       {documents.map((doc) => doc.uri).join(",")}
       <button onClick={onFailure}>模拟渲染失败</button>
     </div>;
   } };
 });
-afterEach(() => { cleanup(); vi.resetAllMocks(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); setPreviewMode(); vi.resetAllMocks(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+it("removes the empty document header for a single inline PDF and keeps navigation for multiple PDFs", async () => {
+  const files = [
+    { url: "blob:one", display_name: "第一份.pdf" } as File,
+    { url: "blob:two", display_name: "第二份.pdf" } as File,
+  ];
+  const view = render(<PreviewModal open files={files.slice(0, 1)} />);
+  expect(await screen.findByTestId("document-viewer")).toHaveAttribute("data-header-hidden", "true");
+  view.rerender(<PreviewModal open files={files} />);
+  expect(await screen.findByText("blob:one,blob:two")).toHaveAttribute("data-header-hidden", "false");
+});
+
+it("opens a separate window only when requested from the embedded preview", async () => {
+  setPreviewMode("canvas");
+  mocks.invoke.mockResolvedValue(undefined);
+  const file = { id: 71, url: "https://example.test/window.pdf", display_name: "课程.pdf" } as File;
+  render(<PreviewModal open files={[file]} />);
+  fireEvent.click(await screen.findByRole("button", { name: "在独立窗口打开" }));
+  await waitFor(() => expect(mocks.invoke).toHaveBeenLastCalledWith("open_file_preview_window", { fileId: 71, title: file.display_name }));
+});
 
 it("keeps a document loaded when a parent supplies a fresh close callback", async () => {
   const files = [{ url: "blob:stable-preview", display_name: "合并结果.pdf" } as File];
@@ -60,6 +85,15 @@ it("cleans up a Canvas preview when its webview opens after the dialog unmounts"
   view.unmount();
   await act(async () => { finish(); await pending; });
   expect(mocks.invoke).toHaveBeenLastCalledWith("close_embedded_file_preview", { previewId });
+});
+
+it("uses Canvas preview inside a file reference sidebar", async () => {
+  setPreviewMode("canvas");
+  mocks.invoke.mockResolvedValue("https://viewer.example.test/document");
+  const file = { id: 57, url: "https://example.test/course.pdf", display_name: "课程.pdf" } as File;
+  render(<FilePreviewContent files={[file]} />);
+  expect(await screen.findByTitle("Canvas 在线预览：课程.pdf")).toHaveAttribute("src", "https://viewer.example.test/document");
+  expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("get_file_preview_url", { fileId: 57 });
 });
 
 it("opens PDFs directly and offers the original file if both preview modes fail", async () => {

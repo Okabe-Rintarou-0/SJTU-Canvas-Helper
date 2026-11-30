@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { PropsWithChildren } from "react";
+import { MemoryRouter } from "react-router-dom";
 import SyllabusPage from "../../page/syllabus";
 import type { Course } from "../../lib/model";
 
@@ -28,6 +29,14 @@ beforeEach(() => {
   mocks.invoke.mockResolvedValue(course());
 });
 afterEach(cleanup);
+
+it("opens the course selected by a syllabus citation", async () => {
+  mocks.invoke.mockResolvedValue(course("<p>引用的教学大纲</p>"));
+  render(<MemoryRouter initialEntries={["/syllabus?courseId=2"]}><SyllabusPage /></MemoryRouter>);
+  expect(await screen.findByText("引用的教学大纲")).toBeVisible();
+  expect(screen.getByRole("combobox", { name: "课程" })).toHaveValue("2");
+  expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("get_course_syllabus", { courseId: 2 });
+});
 
 it("shows a helpful failure with retry, keeps diagnostics out of the page and clears errors after success", async () => {
   const technical = "Json deserialization error, object type: sjtu_canvas_helper::model::Course, reason: invalid_type";

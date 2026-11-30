@@ -10081,6 +10081,7 @@ dependencies = [
  "urlencoding",
  "uuid",
  "warp",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

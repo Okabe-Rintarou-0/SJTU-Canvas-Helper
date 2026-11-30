@@ -1,10 +1,7 @@
 use super::App;
 use crate::{
     error::{AppError, Result},
-    model::{
-        CanvasVideo, CanvasVideoPPT, LLMChatMessage, VideoChatResponse, VideoInfo,
-        VideoPreparedContext, VideoSource, VideoSummaryOptions,
-    },
+    model::{CanvasVideo, CanvasVideoPPT, VideoInfo, VideoSource},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -12,6 +9,9 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+mod agent;
+pub(crate) use agent::VideoCourseScope;
 
 fn preferred_subtitles(
     sub: crate::model::CanvasVideoSubTitleResponseBody,
@@ -495,10 +495,21 @@ impl App {
         request: RecordingRequest,
         on_status: &(dyn Fn(String) + Send + Sync),
     ) -> Result<VideoMaterial> {
+        let (text, warnings) = self.recording_transcript(&request, on_status).await?;
+        let mut material = untimed_transcript_material(&request, &text);
+        material.warnings = warnings;
+        Ok(material)
+    }
+
+    async fn recording_transcript(
+        &self,
+        request: &RecordingRequest,
+        on_status: &(dyn Fn(String) + Send + Sync),
+    ) -> Result<(String, Vec<String>)> {
         let account = self.video_data_account().await?;
-        if let Some(text) = self.saved_video_transcript(&account, &request).await? {
+        if let Some(text) = self.saved_video_transcript(&account, request).await? {
             on_status("已读取本地保存的音视频转录".into());
-            return Ok(untimed_transcript_material(&request, &text));
+            return Ok((text, Vec::new()));
         }
         // Camera angles share the same audio. Resolve only until one usable
         // angle is found, then extract it once; do not retry entire other angles.
@@ -529,13 +540,12 @@ impl App {
             .client
             .transcribe_recording_audio(&request.key, &audio_url, on_status)
             .await?;
-        let mut material = untimed_transcript_material(&request, &text);
-        if let Err(error) = self.save_video_transcript(&account, &request, text).await {
-            material
-                .warnings
-                .push(format!("转录已完成，但本地保存失败：{error}"));
-        }
-        Ok(material)
+        let warnings = self
+            .save_video_transcript(&account, request, text.clone())
+            .await
+            .err()
+            .map(|error| format!("转录已完成，但本地保存失败：{error}"));
+        Ok((text, warnings.into_iter().collect()))
     }
 
     pub async fn proofread_video_subtitles(
@@ -652,38 +662,6 @@ impl App {
                 "canvas"
             }),
         })
-    }
-
-    pub async fn chat_video_materials(
-        &self,
-        text: String,
-        messages: Vec<LLMChatMessage>,
-        options: Option<VideoSummaryOptions>,
-        prepared_context: Option<VideoPreparedContext>,
-        on_chunk: Option<&mut (dyn FnMut(String) + Send)>,
-        on_status: &mut (dyn FnMut(String) + Send),
-    ) -> Result<VideoChatResponse> {
-        let options = match options {
-            Some(options) => options,
-            None => {
-                let config = self.config.read().await;
-                VideoSummaryOptions {
-                    prompt: config.video_summary_prompt.clone(),
-                    context_tokens: config.video_summary_context_tokens,
-                    output_tokens: config.video_summary_output_tokens,
-                }
-            }
-        };
-        self.client
-            .chat_video_materials(
-                &text,
-                &messages,
-                &options,
-                prepared_context,
-                on_chunk,
-                on_status,
-            )
-            .await
     }
 
     pub async fn export_video_materials(

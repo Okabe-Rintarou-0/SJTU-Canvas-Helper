@@ -1,5 +1,6 @@
 import { Box } from "@mui/material";
-import type { Components } from "react-markdown";
+import type { ComponentProps } from "react";
+import InlineCitation from "./inline_citation";
 
 import { formatVideoTimestamp, parseVideoCitation, recordingKey, type VideoSession } from "../lib/video_library";
 
@@ -8,7 +9,7 @@ const timestampSx = { fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }
 export function videoSummaryMarkdownComponents(
   scopes: readonly VideoSession[],
   onSeek?: (session: VideoSession, key: string, seconds: number) => void,
-): Components {
+) {
   const targets = new Map<string, { session: VideoSession; section: number }>();
   for (const session of scopes) {
     for (const video of session.videos) {
@@ -18,7 +19,7 @@ export function videoSummaryMarkdownComponents(
   }
 
   return {
-    a({ href, children }) {
+    a({ href, children }: ComponentProps<"a">) {
       const citation = parseVideoCitation(href);
       if (!citation) return <span>{children}</span>;
 
@@ -31,16 +32,9 @@ export function videoSummaryMarkdownComponents(
 
       const label = `跳转到 ${title}`;
       return (
-        <Box component="button" type="button" title={label} aria-label={label}
-          onClick={() => onSeek(target.session, citation.key, citation.seconds)}
-          sx={{
-            display: "inline-block", font: "inherit", ...timestampSx, fontSize: "0.9em", lineHeight: 1.4,
-            px: 0.6, py: 0.1, border: "1px solid", borderColor: "divider", borderRadius: 1,
-            bgcolor: "transparent", color: "primary.main", cursor: "pointer",
-            "&:hover": { bgcolor: "action.hover", borderColor: "primary.main" },
-          }}>
+        <InlineCitation title={label} ariaLabel={label} nowrap onClick={() => onSeek(target.session, citation.key, citation.seconds)}>
           {text}
-        </Box>
+        </InlineCitation>
       );
     },
   };

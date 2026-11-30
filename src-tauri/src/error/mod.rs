@@ -19,7 +19,7 @@ pub enum AppError {
     ToStrError(#[from] reqwest::header::ToStrError),
     #[error("Login error")]
     LoginError,
-    #[error("JBox error: {0}")]
+    #[error("交大云盘错误: {0}")]
     JBoxError(String),
     #[error("Function unsupported")]
     #[allow(dead_code)]
@@ -28,6 +28,8 @@ pub enum AppError {
     DocumentConversion(String),
     #[error("File preview failed: {0}")]
     FilePreview(String),
+    #[error("Canvas 引用：{0}")]
+    AgentReference(String),
     #[error("Submission upload error: {0}")]
     SubmissionUpload(String),
     #[error("Join error: {0}")]

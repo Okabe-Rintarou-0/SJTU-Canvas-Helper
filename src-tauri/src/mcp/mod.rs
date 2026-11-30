@@ -1,8 +1,15 @@
 use axum::{Router, response::Json};
+use axum::{
+    extract::Request,
+    http::{header::AUTHORIZATION, HeaderValue, StatusCode},
+    middleware::{self, Next},
+    response::IntoResponse,
+};
 use rmcp::{
     ErrorData, ServerHandler,
     handler::server::wrapper::Parameters,
     model::*,
+    service::{RequestContext, RoleServer},
     tool, tool_handler, tool_router,
     transport::streamable_http_server::{
         StreamableHttpServerConfig, StreamableHttpService,
@@ -14,11 +21,64 @@ use tokio_util::sync::CancellationToken;
 
 use serde::Serialize;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
 
-use crate::{model::File, APP};
+use crate::{canvas_agent::activity::ToolActivity, model::File, APP};
+use crate::canvas_agent::presentation::{self, TurnTools};
+
+mod learning;
+pub(crate) use learning::built_in_tools;
+use learning::{VideoListArgs, VideoMaterialArgs};
 
 #[derive(Clone)]
 struct McpServer;
+
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct CourseArgs {
+    /// Numeric Canvas course ID returned by list_courses.
+    course_id: i64,
+}
+
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct FolderArgs {
+    folder_id: i64,
+}
+
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct CalendarArgs {
+    /// Canvas course context codes, such as ["course_123"].
+    context_codes: Vec<String>,
+    /// Start date in YYYY-MM-DD format.
+    start_date: String,
+    /// End date in YYYY-MM-DD format.
+    end_date: String,
+}
+
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct DiscussionArgs {
+    course_id: i64,
+    topic_id: i64,
+}
+
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct AssignmentArgs {
+    course_id: i64,
+    assignment_id: i64,
+}
+
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct SubmissionArgs {
+    course_id: i64,
+    assignment_id: i64,
+    student_id: i64,
+}
 
 fn internal(e: impl ToString) -> ErrorData {
     ErrorData::internal_error(e.to_string(), None)
@@ -67,6 +127,77 @@ impl McpServer {
         APP.list_courses().await.map(tool_json).map_err(internal)
     }
 
+    #[tool(
+        description = "Read the published syllabus HTML for a Canvas course. An empty syllabus means Canvas did not publish a body.",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_course_syllabus(&self, Parameters(CourseArgs { course_id }): Parameters<CourseArgs>) -> Result<CallToolResult, ErrorData> {
+        let course = APP.get_course_syllabus(course_id).await.map_err(internal)?;
+        Ok(tool_json(json!({"course_id": course.id, "course_name": course.name, "syllabus_html": course.syllabus_body})))
+    }
+
+    #[tool(
+        description = "Read extracted text from a referenced Canvas PDF or DOCX by its file_id, using course_id when supplied. For an attachment marked module_item, include module_item=true and its course_id. Continue with next_offset until null.",
+        annotations(read_only_hint = true)
+    )]
+    async fn read_course_file(
+        &self,
+        Parameters(learning::FileTextArgs { file_id, course_id, module_item, offset }): Parameters<learning::FileTextArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if file_id <= 0 || course_id.is_some_and(|id| id <= 0) {
+            return Err(invalid("File and course IDs must be positive"));
+        }
+        let (file, contents) = APP.read_reference_file(file_id, course_id, module_item).await.map_err(internal)?;
+        let mut chars = contents.chars().skip(offset);
+        let text: String = chars.by_ref().take(8000).collect();
+        let next_offset = chars.next().map(|_| offset + text.chars().count());
+        Ok(tool_json(json!({ "file_id": file.id, "display_name": file.display_name, "text": text, "next_offset": next_offset })))
+    }
+
+    #[tool(
+        description = "List the current user's Video Space courses and their teaching_class_id values for list_course_videos. Use this for courses missing from Canvas or its recording catalog.",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_video_space_courses(&self, _: Parameters<learning::EmptyArgs>) -> Result<CallToolResult, ErrorData> {
+        let courses = APP.list_video_space_courses().await.map_err(internal)?;
+        Ok(tool_json(courses.into_iter().map(|course| json!({
+            "teaching_class_id": course.id, "name": course.name, "course_code": course.course_code, "term": course.term.name,
+        })).collect::<Vec<_>>()))
+    }
+
+    #[tool(
+        description = "List classroom recordings for a Canvas course or Video Space teaching class. Each result includes a recording_key to use with subtitle and OCR tools.",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_course_videos(&self, Parameters(args): Parameters<VideoListArgs>) -> Result<CallToolResult, ErrorData> {
+        APP.list_agent_recordings(args.scope()?).await.map(tool_json).map_err(internal)
+    }
+
+    #[tool(
+        description = "Read the best available classroom video subtitles: AI+, locally proofread, then original captions. If none exist, return a saved untimed transcript or report whether transcription is available. Continue with next_offset until null. Cite timed cues in milliseconds and never invent timestamps for untimed text.",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_course_video_subtitles(&self, Parameters(args): Parameters<VideoMaterialArgs>) -> Result<CallToolResult, ErrorData> {
+        learning::subtitles(args, false).await
+    }
+
+    #[tool(
+        description = "Read classroom recording slide OCR with timestamps in seconds when available. Continue with next_offset until null.",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_course_video_ocr(&self, Parameters(args): Parameters<VideoMaterialArgs>) -> Result<CallToolResult, ErrorData> {
+        APP.agent_recording_ocr(args.course.scope()?, &args.recording_key, args.offset)
+            .await.map(tool_json).map_err(internal)
+    }
+
+    #[tool(
+        description = "Start SJTU AI transcription only when the user explicitly asks to transcribe or confirms an upload and no captions exist. Sends the recording's extracted audio to the campus transcription service and saves the result. Read further pages with get_course_video_subtitles.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn transcribe_course_video(&self, Parameters(args): Parameters<VideoMaterialArgs>) -> Result<CallToolResult, ErrorData> {
+        learning::subtitles(args, true).await
+    }
+
     #[tool(description = "Get the current user's profile information")]
     async fn get_me(&self) -> Result<CallToolResult, ErrorData> {
         APP.get_me().await.map(tool_json).map_err(internal)
@@ -75,9 +206,8 @@ impl McpServer {
     #[tool(description = "List all assignments for a specific course")]
     async fn list_course_assignments(
         &self,
-        Parameters(params): Parameters<Map<String, Value>>,
+        Parameters(CourseArgs { course_id }): Parameters<CourseArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let course_id = get_i64(&params, "course_id")?;
         APP.list_course_assignments(course_id)
             .await
             .map(tool_json)
@@ -87,9 +217,8 @@ impl McpServer {
     #[tool(description = "List all files in a course")]
     async fn list_course_files(
         &self,
-        Parameters(params): Parameters<Map<String, Value>>,
+        Parameters(CourseArgs { course_id }): Parameters<CourseArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let course_id = get_i64(&params, "course_id")?;
         APP.list_course_files(course_id)
             .await
             .map(tool_json)
@@ -99,9 +228,8 @@ impl McpServer {
     #[tool(description = "List all folders in a course")]
     async fn list_course_folders(
         &self,
-        Parameters(params): Parameters<Map<String, Value>>,
+        Parameters(CourseArgs { course_id }): Parameters<CourseArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let course_id = get_i64(&params, "course_id")?;
         APP.list_course_folders(course_id)
             .await
             .map(tool_json)
@@ -135,9 +263,8 @@ impl McpServer {
     #[tool(description = "List all files in a specific folder by folder ID")]
     async fn list_folder_files(
         &self,
-        Parameters(params): Parameters<Map<String, Value>>,
+        Parameters(FolderArgs { folder_id }): Parameters<FolderArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let folder_id = get_i64(&params, "folder_id")?;
         APP.list_folder_files(folder_id)
             .await
             .map(tool_json)
@@ -147,9 +274,8 @@ impl McpServer {
     #[tool(description = "List all subfolders in a specific folder")]
     async fn list_folder_folders(
         &self,
-        Parameters(params): Parameters<Map<String, Value>>,
+        Parameters(FolderArgs { folder_id }): Parameters<FolderArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let folder_id = get_i64(&params, "folder_id")?;
         APP.list_folder_folders(folder_id)
             .await
             .map(tool_json)
@@ -184,12 +310,9 @@ impl McpServer {
     #[tool(description = "List calendar events for specified courses within a date range")]
     async fn list_calendar_events(
         &self,
-        Parameters(params): Parameters<Map<String, Value>>,
+        Parameters(args): Parameters<CalendarArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let context_codes: Vec<String> = get_vec(&params, "context_codes")?;
-        let start_date = get_string(&params, "start_date")?;
-        let end_date = get_string(&params, "end_date")?;
-        APP.list_calendar_events(&context_codes, &start_date, &end_date)
+        APP.list_calendar_events(&args.context_codes, &args.start_date, &args.end_date)
             .await
             .map(tool_json)
             .map_err(internal)
@@ -198,9 +321,8 @@ impl McpServer {
     #[tool(description = "List all discussion topics for a course")]
     async fn list_discussion_topics(
         &self,
-        Parameters(params): Parameters<Map<String, Value>>,
+        Parameters(CourseArgs { course_id }): Parameters<CourseArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let course_id = get_i64(&params, "course_id")?;
         APP.list_discussion_topics(course_id)
             .await
             .map(tool_json)
@@ -210,11 +332,9 @@ impl McpServer {
     #[tool(description = "Get the full discussion including all replies for a topic")]
     async fn get_full_discussion(
         &self,
-        Parameters(params): Parameters<Map<String, Value>>,
+        Parameters(args): Parameters<DiscussionArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let course_id = get_i64(&params, "course_id")?;
-        let topic_id = get_i64(&params, "topic_id")?;
-        APP.get_full_discussion(course_id, topic_id)
+        APP.get_full_discussion(args.course_id, args.topic_id)
             .await
             .map(tool_json)
             .map_err(internal)
@@ -235,11 +355,9 @@ impl McpServer {
     #[tool(description = "Get the current user's submission for a specific assignment")]
     async fn get_my_single_submission(
         &self,
-        Parameters(params): Parameters<Map<String, Value>>,
+        Parameters(args): Parameters<AssignmentArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let course_id = get_i64(&params, "course_id")?;
-        let assignment_id = get_i64(&params, "assignment_id")?;
-        APP.get_my_single_submission(course_id, assignment_id)
+        APP.get_my_single_submission(args.course_id, args.assignment_id)
             .await
             .map(tool_json)
             .map_err(internal)
@@ -248,11 +366,9 @@ impl McpServer {
     #[tool(description = "List all submissions for a specific assignment in a course")]
     async fn list_course_assignment_submissions(
         &self,
-        Parameters(params): Parameters<Map<String, Value>>,
+        Parameters(args): Parameters<AssignmentArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let course_id = get_i64(&params, "course_id")?;
-        let assignment_id = get_i64(&params, "assignment_id")?;
-        APP.list_course_assignment_submissions(course_id, assignment_id)
+        APP.list_course_assignment_submissions(args.course_id, args.assignment_id)
             .await
             .map(tool_json)
             .map_err(internal)
@@ -261,12 +377,9 @@ impl McpServer {
     #[tool(description = "Get a specific student's submission for an assignment")]
     async fn get_single_course_assignment_submission(
         &self,
-        Parameters(params): Parameters<Map<String, Value>>,
+        Parameters(args): Parameters<SubmissionArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let course_id = get_i64(&params, "course_id")?;
-        let assignment_id = get_i64(&params, "assignment_id")?;
-        let student_id = get_i64(&params, "student_id")?;
-        APP.get_single_course_assignment_submission(course_id, assignment_id, student_id)
+        APP.get_single_course_assignment_submission(args.course_id, args.assignment_id, args.student_id)
             .await
             .map(tool_json)
             .map_err(internal)
@@ -384,4 +497,309 @@ pub fn start_mcp_server(port: u16) -> tokio::task::JoinHandle<()> {
             .await
             .expect("MCP server failed");
     })
+}
+
+#[derive(Clone)]
+struct AgentTools {
+    closed: CancellationToken,
+    activity: tokio::sync::broadcast::Sender<ToolActivity>,
+    presentation: AgentPresentation,
+}
+
+fn agent_tool_allowed(name: &str) -> bool {
+    learning::is_learning_tool(name) || matches!(name,
+        "list_courses" | "list_course_assignments" | "list_course_files" | "list_folder_files"
+        | "list_course_folders" | "list_folder_folders" | "list_calendar_events"
+        | "list_discussion_topics" | "get_full_discussion" | "get_my_single_submission"
+        | "list_course_assignment_submissions" | "get_single_course_assignment_submission"
+    )
+}
+
+impl ServerHandler for AgentTools {
+    fn get_info(&self) -> ServerInfo {
+        McpServer.get_info()
+            .with_protocol_version(ProtocolVersion::LATEST)
+            .with_instructions(format!(
+                "Canvas course, assignment, file, discussion, calendar, submission, syllabus and recording queries. Only call transcribe_course_video if the user explicitly requests transcription or confirms sending audio to the SJTU AI transcription service. {} {}",
+                crate::agent_reference::INSTRUCTIONS,
+                presentation::INSTRUCTIONS,
+            ))
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        if name == presentation::METADATA_TOOL {
+            return Some(presentation::definition());
+        }
+        if agent_tool_allowed(name) {
+            McpServer.get_tool(name)
+        } else {
+            None
+        }
+    }
+
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let mut result = McpServer.list_tools(request, context).await?;
+        result.tools.retain(|tool| agent_tool_allowed(&tool.name));
+        result.tools.push(presentation::definition());
+        Ok(result)
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let is_presentation = request.name == presentation::METADATA_TOOL;
+        if !is_presentation && !agent_tool_allowed(&request.name) {
+            return Err(invalid("This tool is unavailable in an external Agent session"));
+        }
+        let cancelled = context.ct.clone();
+        let name = request.name.clone();
+        let input = Value::Object(request.arguments.clone().unwrap_or_default());
+        let activity = ToolActivity::start(&name, input.as_object());
+        let _ = self.activity.send(activity.clone());
+        let turn = self.presentation.lock().expect("active presentation turn").clone();
+        let query = async {
+            if is_presentation {
+                let turn = turn.ok_or_else(|| invalid("This tool requires an active app reply"))?;
+                let text = turn.call(&input.to_string()).await.map_err(invalid)?;
+                return Ok(CallToolResult::success(vec![Content::text(text)]));
+            }
+            let _account = crate::external_agent::ACCOUNT_CHANGE.read().await;
+            if self.closed.is_cancelled() {
+                return Err(internal("External Agent session closed"));
+            }
+            McpServer.call_tool(request, context).await
+        };
+        let mut result = tokio::select! {
+            biased;
+            _ = self.closed.cancelled() => Err(internal("External Agent session closed")),
+            _ = cancelled.cancelled() => Err(internal("Canvas query cancelled")),
+            result = query => result,
+        };
+        let (output, failure) = match &result {
+            Ok(reply) if reply.is_error != Some(true) => (
+                reply.content
+                    .first()
+                    .and_then(|content| content.as_text())
+                    .map(|text| text.text.as_str()),
+                None,
+            ),
+            Err(error) if error.code == ErrorCode::INVALID_PARAMS => {
+                (None, Some("工具参数无效。"))
+            }
+            _ if cancelled.is_cancelled() || self.closed.is_cancelled() => {
+                (None, Some("Canvas 查询已取消。"))
+            }
+            _ => (None, Some("Canvas 查询失败。")),
+        };
+        let mut activity = activity.finish(output, failure);
+        if let Ok(reply) = &mut result {
+            if reply.is_error != Some(true) {
+                if let Some(content) = reply.content.first_mut() {
+                    if let Some(text) = content.as_text() {
+                        let mut output = text.text.clone();
+                        activity.references = crate::agent_reference::annotate_text(&name, &input, &mut output);
+                        if !activity.references.is_empty() {
+                            *content = Content::text(output);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = self.activity.send(activity);
+        result
+    }
+}
+
+pub(crate) struct AgentMcp {
+    pub(crate) url: String,
+    pub(crate) token: String,
+    closed: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+    activity: tokio::sync::broadcast::Sender<ToolActivity>,
+    presentation: AgentPresentation,
+}
+
+type AgentPresentation = Arc<Mutex<Option<TurnTools>>>;
+
+pub(crate) struct ActivePresentation(AgentPresentation);
+
+impl Drop for ActivePresentation {
+    fn drop(&mut self) {
+        *self.0.lock().expect("active presentation turn") = None;
+    }
+}
+
+impl AgentMcp {
+    pub(crate) fn subscribe(&self) -> tokio::sync::broadcast::Receiver<ToolActivity> {
+        self.activity.subscribe()
+    }
+
+    pub(crate) fn begin_turn(&self, turn: TurnTools) -> ActivePresentation {
+        *self.presentation.lock().expect("active presentation turn") = Some(turn);
+        ActivePresentation(self.presentation.clone())
+    }
+}
+
+impl Drop for AgentMcp {
+    fn drop(&mut self) {
+        self.closed.cancel();
+        self.task.abort();
+    }
+}
+
+pub(crate) async fn start_agent_mcp(closed: CancellationToken) -> std::io::Result<AgentMcp> {
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+    let url = format!("http://{}/mcp", listener.local_addr()?);
+    let token = Uuid::new_v4().simple().to_string();
+    let authorization = HeaderValue::from_str(&format!("Bearer {token}"))
+        .expect("UUID is valid in a header");
+    let (activity, _) = tokio::sync::broadcast::channel(32);
+    let presentation = AgentPresentation::default();
+    let tools = AgentTools {
+        closed: closed.clone(),
+        activity: activity.clone(),
+        presentation: presentation.clone(),
+    };
+    let service = StreamableHttpService::new(
+        move || Ok(tools.clone()),
+        LocalSessionManager::default().into(),
+        StreamableHttpServerConfig::default().with_cancellation_token(closed.child_token()),
+    );
+    let access = closed.clone();
+    let router = Router::new().route_service("/mcp", service).layer(middleware::from_fn(
+        move |request: Request, next: Next| {
+            let authorized = !access.is_cancelled() && request.headers().get(AUTHORIZATION) == Some(&authorization);
+            async move {
+                if authorized {
+                    next.run(request).await
+                } else {
+                    StatusCode::UNAUTHORIZED.into_response()
+                }
+            }
+        },
+    ));
+    let task = tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, router).await {
+            tracing::warn!(%error, "External Agent MCP listener failed");
+        }
+    });
+    Ok(AgentMcp {
+        url,
+        token,
+        closed,
+        task,
+        activity,
+        presentation,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn agent_mcp_requires_its_session_token_and_scopes_tools_to_agent_replies() {
+        let server = start_agent_mcp(CancellationToken::new()).await.unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build().unwrap();
+        let initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"},
+        }});
+        let post = || client.post(&server.url).header("accept", "application/json, text/event-stream");
+        let unauthorized = post().json(&initialize).send().await.unwrap();
+        assert_eq!(unauthorized.status().as_u16(), 401);
+        let initialized = post().bearer_auth(&server.token).json(&initialize).send().await.unwrap();
+        assert!(initialized.status().is_success());
+        let session_id = initialized.headers().get("mcp-session-id").unwrap().clone();
+        let post_session = || post().bearer_auth(&server.token)
+            .header("mcp-session-id", &session_id)
+            .header("mcp-protocol-version", "2025-11-25");
+        let acknowledged = post_session().json(&json!({
+            "jsonrpc": "2.0", "method": "notifications/initialized",
+        })).send().await.unwrap();
+        assert!(acknowledged.status().is_success());
+        let tools = post_session().json(&json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/list",
+        })).send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
+        let response = tools
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .find(|message| message["id"] == 2)
+            .unwrap();
+        let tools = response["result"]["tools"].as_array().unwrap();
+        let schema = |name: &str| {
+            tools.iter().find(|tool| tool["name"] == name)
+                .map(|tool| &tool["inputSchema"])
+        };
+        let assignments = schema("list_course_assignments").unwrap();
+        assert_eq!(assignments["required"], json!(["course_id"]));
+        assert_eq!(assignments["properties"]["course_id"]["type"], "integer");
+        let calendar = schema("list_calendar_events").unwrap();
+        assert_eq!(calendar["properties"]["context_codes"]["type"], "array");
+        assert_eq!(
+            calendar["properties"]["context_codes"]["items"]["type"],
+            "string"
+        );
+        assert!(schema("test_token").is_none());
+        assert!(schema("explain_file").is_none());
+        assert!(schema("read_course_file").is_some());
+        assert!(schema("get_course_syllabus").is_some());
+        assert!(schema("list_video_space_courses").is_some());
+        assert!(schema("list_course_videos").is_some());
+        assert!(schema("get_course_video_ocr").is_some());
+        assert_eq!(schema("get_course_video_subtitles").unwrap()["required"], json!(["recording_key"]));
+        assert_eq!(tools.iter().find(|tool| tool["name"] == "transcribe_course_video").unwrap()["annotations"]["readOnlyHint"], false);
+        assert_eq!(schema(presentation::METADATA_TOOL).unwrap()["additionalProperties"], false);
+        let suggest_title = || post_session().json(&json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": presentation::METADATA_TOOL, "arguments": {
+                "title": "Demo",
+            }},
+        }));
+        let inactive = suggest_title().send().await.unwrap().text().await.unwrap();
+        assert!(inactive.contains("This tool requires an active app reply"));
+        let turn = TurnTools::default();
+        let active = server.begin_turn(turn.clone());
+        let attached = suggest_title().send().await.unwrap().text().await.unwrap();
+        assert!(attached.contains("Proposal received for this reply."));
+        assert_eq!(serde_json::to_value(turn.artifacts()).unwrap()["update"]["title"], "Demo");
+        drop(active);
+        let inactive = suggest_title().send().await.unwrap().text().await.unwrap();
+        assert!(inactive.contains("This tool requires an active app reply"));
+
+        let mut activity = server.subscribe();
+        post_session()
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "list_calendar_events", "arguments": {}},
+            }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let started = serde_json::to_value(activity.try_recv().unwrap()).unwrap();
+        let finished = serde_json::to_value(activity.try_recv().unwrap()).unwrap();
+        assert_eq!(started["name"], "list_calendar_events");
+        assert_eq!(started["status"], "running");
+        assert_eq!(finished["id"], started["id"]);
+        assert_eq!(finished["status"], "failed");
+
+        server.closed.cancel();
+        let blocked = post_session().json(&json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "list_courses"},
+        })).send().await.unwrap();
+        assert_eq!(blocked.status().as_u16(), 401);
+    }
 }

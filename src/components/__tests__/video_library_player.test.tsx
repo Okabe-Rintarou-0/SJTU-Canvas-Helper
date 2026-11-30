@@ -30,6 +30,47 @@ async function load(onTopicChange?: (key: string, topic: string) => void) {
   await screen.findByRole("button", { name: "下载当前机位" });
 }
 describe("video player compatibility", () => {
+  it("retries a sidebar citation when the target becomes seekable without starting playback", async () => {
+    const props = { compact: true, session: { id: "a", title: "课堂", videos: [recording] },
+      initialKey: "canvas:a", onClose: vi.fn() };
+    const view = render(<VideoLibraryPlayer {...props} seconds={12.54} />);
+    const video = await waitFor(() => {
+      const element = document.querySelector("video");
+      expect(element).toBeInTheDocument();
+      return element!;
+    });
+    let bufferedEnd = 2;
+    Object.defineProperty(video, "seekable", {
+      configurable: true, get: () => ({ length: 1, start: () => 0, end: () => bufferedEnd }),
+    });
+    fireEvent.loadedMetadata(video);
+    expect(video.currentTime).toBe(0);
+    bufferedEnd = 80;
+    fireEvent.progress(video);
+    expect(video.currentTime).toBe(12.54);
+
+    let seeking = true;
+    Object.defineProperty(video, "seeking", { configurable: true, get: () => seeking });
+    view.rerender(<VideoLibraryPlayer {...props} seconds={37.8} />);
+    expect(video.currentTime).toBe(12.54);
+    seeking = false;
+    fireEvent.seeked(video);
+    expect(video.currentTime).toBe(37.8);
+    expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
+  });
+
+  it("reports the current section to the timeline when switching lessons", async () => {
+    const onActiveChange = vi.fn();
+    const onSummarize = vi.fn();
+    const next = { ...recording, videoId: "b", courseBeginTime: "2026-09-28 08:55" };
+    render(<VideoLibraryPlayer session={{ id: "day", title: "课堂", videos: [recording, next] }} initialKey="canvas:a" onActiveChange={onActiveChange} onClose={() => {}} onSummarize={onSummarize} />);
+    await screen.findByRole("button", { name: "下载当前机位" });
+    expect(onActiveChange).toHaveBeenLastCalledWith("canvas:a");
+    fireEvent.click(screen.getByRole("button", { name: "第 2 小节 · 08:55" }));
+    await waitFor(() => expect(onActiveChange).toHaveBeenLastCalledWith("canvas:b"));
+    fireEvent.click(screen.getByRole("button", { name: "总结当前小节" }));
+    expect(onSummarize).toHaveBeenCalledWith(next);
+  });
   it("switches day playlists without reading the previous selection from the new day", async () => {
     const props = { onClose: vi.fn(), onSummarize: vi.fn() };
     const first = { id: "date:2026-09-28", title: "第一天", videos: [recording] };

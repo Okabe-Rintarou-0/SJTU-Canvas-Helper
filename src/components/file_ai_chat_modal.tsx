@@ -182,12 +182,6 @@ function ChatBubble({
               "& li + li": {
                 mt: 0.5,
               },
-              "& code": {
-                px: 0.5,
-                py: 0.15,
-                borderRadius: 1,
-                bgcolor: mine ? alpha("#ffffff", 0.16) : alpha("#94a3b8", 0.18),
-              },
               "& pre": {
                 overflow: "auto",
                 p: 1.25,

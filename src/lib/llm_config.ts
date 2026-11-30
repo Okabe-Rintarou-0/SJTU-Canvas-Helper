@@ -10,7 +10,7 @@ function normalizeBaseUrl(baseUrl: string): string {
   return baseUrl.trim().replace(/\/+$/, "") || DEFAULT_LLM_BASE_URL;
 }
 
-function normalizeLegacyModel(model: string, baseUrl: string): string {
+export function normalizeLlmModel(model: string, baseUrl: string): string {
   const trimmed = model.trim();
   if (
     !trimmed ||
@@ -35,7 +35,7 @@ export function normalizeLlmConfigForSettings(config: AppConfig): AppConfig {
   }
 
   const baseUrl = normalizeBaseUrl(config.llm_base_url ?? "");
-  const model = normalizeLegacyModel(config.llm_model ?? "", baseUrl);
+  const model = normalizeLlmModel(config.llm_model ?? "", baseUrl);
   return {
     ...config,
     llm_api_key: legacyKey,

@@ -61,13 +61,6 @@ pub struct VideoPreparedContext {
     pub text: String,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VideoChatResponse {
-    pub content: String,
-    pub prepared_context: Option<VideoPreparedContext>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

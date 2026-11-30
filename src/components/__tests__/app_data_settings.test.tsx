@@ -1,16 +1,19 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { PropsWithChildren } from "react";
 import AppDataSettings from "../app_data_settings";
 import { createDataMock } from "../../test/app_data_mock";
 import { defineDataCollection } from "../../lib/app_data";
 import { writeSummaryCache, readSummaryCache, type VideoSummaryCache } from "../../lib/video_summary_cache";
 import type { CanvasVideo } from "../../lib/model";
+import { canvasAgentSession } from "../../lib/canvas_agent_session";
 
-const mocks = vi.hoisted(() => ({ invoke: vi.fn(), open: vi.fn(), update: vi.fn(), clear: vi.fn(), summary: { loading: false, cacheEntry: undefined as VideoSummaryCache | undefined } }));
+const mocks = vi.hoisted(() => ({ invoke: vi.fn(), open: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: mocks.open }));
-vi.mock("../../lib/video_summary_session", () => ({ videoSummarySession: { update: mocks.update, clearMaterials: mocks.clear } }));
-vi.mock("../../lib/ai_session_store", () => ({ useAISession: () => mocks.summary }));
+vi.mock("../layout", () => ({ default: ({ children }: PropsWithChildren) => <>{children}</> }));
+vi.mock("../../lib/hooks", () => ({ useConfigSelector: () => undefined, useCourses: () => ({ data: [] }) }));
+vi.mock("../../lib/message", () => ({ useAppMessage: () => [{ success: vi.fn(), error: vi.fn() }] }));
 const data = createDataMock();
 const whilePremise = "\\{P\\land e\\}\\,c\\,\\{P\\}";
 const entry: VideoSummaryCache = {
@@ -24,36 +27,34 @@ const entry: VideoSummaryCache = {
 const state = defineDataCollection({ category: "state", name: "positions", version: 1, validate: (v: unknown): v is number => typeof v === "number" }).forAccount("Default");
 
 beforeEach(async () => {
-  vi.clearAllMocks(); data.reset(); localStorage.clear(); mocks.summary.loading = false; mocks.summary.cacheEntry = undefined;
-  mocks.invoke.mockImplementation(async (command, args) => command === "read_account_info" ? { current_account: "Default" } : data.invoke(args));
+  vi.clearAllMocks(); canvasAgentSession.reset(); data.reset(); localStorage.clear();
+  mocks.invoke.mockImplementation(async (command, args) => command === "read_account_info" ? { current_account: "Default" }
+    : command === "list_external_agents" ? [] : data.invoke(args));
   await writeSummaryCache(entry); await state.set("video", 100);
 });
 afterEach(cleanup);
 
-it("previews and deletes a saved summary only after explicit confirmation", async () => {
-  mocks.summary.cacheEntry = entry;
+it("opens a saved summary in Canvas Agent and removes it from history only after confirmation", async () => {
   render(<AppDataSettings active />);
   await screen.findByText("测试总结");
   fireEvent.click(screen.getByRole("button", { name: "管理已保存的 AI 内容" }));
   expect(screen.getByText("第二小节录像")).toBeVisible();
   expect(screen.getByText("2026-09-28 08:55 — 2026-09-28 09:40")).toBeVisible();
-  fireEvent.click(screen.getByRole("button", { name: "查看" }));
+  fireEvent.click(screen.getByRole("button", { name: "在 Agents 查看" }));
   expect(await screen.findByText("完整总结正文")).toBeVisible();
-  const preview = screen.getByRole("dialog");
-  expect(preview.querySelector("math annotation")?.textContent).toBe("P");
-  expect(within(preview).getByText(`$${whilePremise}$`, { selector: "code" })).toBeVisible();
-  expect(within(preview).getByText("第二小节录像")).toBeVisible();
+  const preview = screen.getByRole("log", { name: "Agent 对话" });
+  expect([...preview.querySelectorAll("math annotation")].map((node) => node.textContent)).toContain("P");
   expect(within(preview).getByText("节2 · 00:00:12")).toBeVisible();
-  expect(within(preview).queryByRole("button", { name: /00:00:12/ })).not.toBeInTheDocument();
-  fireEvent.click(within(preview).getByRole("button", { name: "关闭" }));
-  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  fireEvent.click(screen.getByRole("button", { name: "收起 Agents 侧栏" }));
   fireEvent.click(screen.getByRole("button", { name: /^删除$/ }));
   expect(await readSummaryCache()).toHaveLength(1);
   fireEvent.click(screen.getByRole("button", { name: "确认操作" }));
   await screen.findByText("操作已完成。");
   expect(await readSummaryCache()).toEqual([]);
   expect(await state.get("video")).toBe(100);
-  expect(mocks.update).toHaveBeenCalledWith(expect.objectContaining({ cacheEntry: undefined }));
+  expect(canvasAgentSession.getSnapshot().conversations).toEqual([]);
+  await canvasAgentSession.openVideoSummary(entry, "Default");
+  expect(canvasAgentSession.getSnapshot().conversations).toEqual([]);
 });
 
 it("keeps saved history and playback-shaped state when clearing caches", async () => {
@@ -63,8 +64,24 @@ it("keeps saved history and playback-shaped state when clearing caches", async (
   await screen.findByText("操作已完成。");
   expect(await readSummaryCache()).toHaveLength(1);
   expect(await state.get("video")).toBe(100);
-  expect(mocks.clear).toHaveBeenCalledOnce();
   expect(data.calls.some(({ request }) => request.op === "clear" && request.category === "cache")).toBe(true);
+});
+
+it("clears saved summaries without clearing regular Canvas Agent conversations", async () => {
+  const normal = { id: "normal-chat", title: "普通会话", provider: "canvas", updatedAt: "2026-10-29T00:00:00Z", messages: [] };
+  const saved = { category: "history", collection: "canvas-agent", key: normal.id };
+  await data.invoke({ account: "Default", request: { ...saved, op: "put", value: normal, version: 1 } });
+  await canvasAgentSession.loadHistory();
+  render(<AppDataSettings active />);
+  fireEvent.click(await screen.findByRole("button", { name: "管理已保存的 AI 内容" }));
+  const clear = screen.getByRole("button", { name: "删除总结和课堂资料" });
+  await waitFor(() => expect(clear).toBeEnabled());
+  fireEvent.click(clear);
+  fireEvent.click(screen.getByRole("button", { name: "确认操作" }));
+  await screen.findByText("操作已完成。");
+  expect(await readSummaryCache()).toEqual([]);
+  expect(await data.invoke({ account: "Default", request: { ...saved, op: "get" } })).toMatchObject({ value: normal });
+  expect(canvasAgentSession.getSnapshot().conversations).toEqual([normal]);
 });
 
 it("confirms relocation, reports the retained source, and handles folder cancellation", async () => {
@@ -101,12 +118,12 @@ it("keeps the data folder accessible when legacy history is corrupt", async () =
 });
 
 it("blocks destructive management while a summary is generating", async () => {
-  mocks.summary.loading = true;
+  act(() => canvasAgentSession.update({ loading: true }));
   render(<AppDataSettings active />);
   expect(await screen.findByRole("button", { name: "应用并迁移" })).toBeDisabled();
   expect(screen.getByLabelText("应用数据保存目录")).toBeDisabled();
   expect(screen.getByRole("button", { name: "清理缓存" })).toBeDisabled();
   fireEvent.click(screen.getByRole("button", { name: "管理已保存的 AI 内容" }));
-  expect(screen.getByRole("button", { name: "删除全部 AI 内容" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "删除总结和课堂资料" })).toBeDisabled();
   expect(screen.queryByText("使用状态")).not.toBeInTheDocument();
 });

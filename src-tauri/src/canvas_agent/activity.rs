@@ -1,0 +1,109 @@
+use std::time::Instant;
+
+use serde::Serialize;
+use serde_json::{Map, Value};
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ToolActivity {
+    pub(crate) id: String,
+    name: String,
+    pub(crate) label: &'static str,
+    pub(crate) status: ToolStatus,
+    input: Map<String, Value>,
+    duration_ms: Option<u64>,
+    result_count: Option<usize>,
+    failure: Option<&'static str>,
+    #[serde(skip)]
+    pub(crate) references: Vec<crate::agent_reference::AgentReference>,
+    #[serde(skip)]
+    started: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ToolStatus {
+    Running,
+    Completed,
+    Failed,
+}
+
+impl ToolActivity {
+    pub(crate) fn start(name: &str, arguments: Option<&Map<String, Value>>) -> Self {
+        let mut input = Map::new();
+        if let Some(arguments) = arguments {
+            for key in ["course_id", "assignment_id", "file_id", "folder_id", "topic_id", "teaching_class_id"] {
+                if let Some(value) = arguments.get(key).and_then(Value::as_i64) {
+                    input.insert(key.to_owned(), Value::from(value));
+                }
+            }
+            for key in ["start_date", "end_date"] {
+                if let Some(date) = arguments
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .and_then(|date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok())
+                {
+                    input.insert(key.to_owned(), Value::from(date.to_string()));
+                }
+            }
+            if let Some(contexts) = arguments.get("context_codes").and_then(Value::as_array) {
+                input.insert("context_count".to_owned(), Value::from(contexts.len()));
+            }
+        }
+        let label = match name {
+            "list_courses" => "读取课程列表",
+            "propose_conversation_update" => "准备会话信息",
+            "get_course_syllabus" => "读取教学大纲",
+            "list_video_space_courses" => "列出视频空间课程",
+            "list_course_videos" => "列出课堂录像",
+            "get_course_video_subtitles" => "读取课堂录像字幕",
+            "get_course_video_ocr" => "读取课堂录像 OCR",
+            "transcribe_course_video" => "转录课堂录像音频",
+            "get_me" => "读取个人资料",
+            "list_course_assignments" => "读取课程作业",
+            "list_course_files" | "list_folder_files" => "列出文件",
+            "read_course_file" => "读取课程文件",
+            "list_course_folders" | "list_folder_folders" | "list_my_folders" => "列出文件夹",
+            "get_folder_by_id" => "读取文件夹",
+            "list_calendar_events" => "查询课程日历",
+            "list_discussion_topics" => "列出讨论主题",
+            "get_full_discussion" => "读取讨论和回复",
+            "get_my_single_submission" => "读取我的提交",
+            "list_course_assignment_submissions" => "列出作业提交",
+            "get_single_course_assignment_submission" => "读取学生提交",
+            "list_user_submissions" => "汇总学生提交",
+            "list_course_users" | "list_course_students" => "读取课程成员",
+            "get_colors" => "读取课程配色",
+            "list_course_images" => "列出课程图片",
+            "list_external_module_items" => "读取课程外链",
+            _ => "查询 Canvas",
+        };
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: name.to_owned(),
+            label,
+            status: ToolStatus::Running,
+            input,
+            duration_ms: None,
+            result_count: None,
+            failure: None,
+            references: Vec::new(),
+            started: Instant::now(),
+        }
+    }
+
+    pub(crate) fn finish(mut self, output: Option<&str>, failure: Option<&'static str>) -> Self {
+        self.duration_ms = Some(self.started.elapsed().as_millis() as u64);
+        self.failure = failure;
+        self.status = if failure.is_some() {
+            ToolStatus::Failed
+        } else {
+            ToolStatus::Completed
+        };
+        self.result_count = output
+            .filter(|text| text.trim_start().starts_with('['))
+            .and_then(|text| serde_json::from_str::<Vec<serde::de::IgnoredAny>>(text).ok())
+            .map(|items| items.len());
+        self
+    }
+}

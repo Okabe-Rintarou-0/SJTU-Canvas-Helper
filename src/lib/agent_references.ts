@@ -1,0 +1,126 @@
+export type AgentReferenceScope = { source: "canvas" | "videoSpace"; id: number };
+
+export const courseScopeKey = (scope: AgentReferenceScope) => `${scope.source}:${scope.id}`;
+
+export function isCourseScope(value: unknown): value is AgentReferenceScope {
+  if (!value || typeof value !== "object") return false;
+  const { source, id } = value as AgentReferenceScope;
+  return (source === "canvas" || source === "videoSpace") && Number.isSafeInteger(id) && id > 0;
+}
+
+export function storedCanvasCourseId(
+  { courseId, courseScope }: { courseId?: number | null; courseScope?: AgentReferenceScope | null },
+  fallback?: number | null,
+) {
+  if (courseId !== undefined) return courseId;
+  if (courseScope === null) return null;
+  return courseScope?.source === "canvas" ? courseScope.id : fallback;
+}
+
+export type AgentReferenceKind = "file" | "video" | "syllabus" | "assignment" | "discussion";
+export type VideoReferenceTarget = { scope: AgentReferenceScope; recordingKey: string };
+
+export type AgentReference = { id: string; label: string } & (
+  | { kind: "file"; courseId: number | null; fileId: number; moduleItem?: boolean }
+  | ({ kind: "video"; timeMs?: number | null; canvasCourseId?: number } & VideoReferenceTarget)
+  | { kind: "videoLesson"; scope: AgentReferenceScope; lessonId: string; recordings: VideoReferenceTarget[] }
+  | { kind: "syllabus"; courseId: number }
+  | { kind: "assignment"; courseId: number; assignmentId: number }
+  | { kind: "discussion"; courseId: number; topicId: number }
+);
+
+export const REFERENCE_KINDS: Record<AgentReference["kind"], string> = {
+  file: "文件", video: "课堂录像", videoLesson: "整堂课", syllabus: "教学大纲", assignment: "作业", discussion: "讨论",
+};
+
+export function canvasReferenceCourseId(reference: AgentReference) {
+  if (reference.kind === "video") return reference.scope.source === "canvas" ? reference.scope.id : reference.canvasCourseId;
+  if (reference.kind === "videoLesson") return reference.scope.source === "canvas" ? reference.scope.id : undefined;
+  return reference.courseId ?? undefined;
+}
+
+const recordingAttachment = ({ scope, recordingKey }: VideoReferenceTarget) => ({
+  [scope.source === "canvas" ? "course_id" : "teaching_class_id"]: scope.id, recording_key: recordingKey,
+});
+
+export function referencePrompt(content: string, references?: readonly AgentReference[], role: "user" | "assistant" = "user") {
+  if (!references?.length) return content;
+  const attachments = references.map(({ id, label, ...target }) => {
+    switch (target.kind) {
+      case "file": return { ref_id: id, label, kind: target.kind, course_id: target.courseId, file_id: target.fileId,
+        ...(target.moduleItem && { module_item: true }) };
+      case "video": return { ref_id: id, label, kind: target.kind,
+        ...recordingAttachment(target), ...(target.timeMs != null && { time_ms: target.timeMs }) };
+      case "videoLesson": return { ref_id: id, label, kind: target.kind, recordings: target.recordings.map(recordingAttachment) };
+      case "assignment": return { ref_id: id, label, kind: target.kind, course_id: target.courseId, assignment_id: target.assignmentId };
+      case "discussion": return { ref_id: id, label, kind: target.kind, course_id: target.courseId, topic_id: target.topicId };
+      case "syllabus": return { ref_id: id, label, kind: target.kind, course_id: target.courseId };
+    }
+  });
+  const description = role === "user" ? "Canvas references attached by the user" : "Canvas sources cited in this reply";
+  return `${content ? content + "\n\n" : ""}${description} (cite by ref_id):\n${JSON.stringify(attachments)}`;
+}
+
+export function referenceWindowKey(ref: AgentReference) {
+  switch (ref.kind) {
+    case "file": return ref.moduleItem ? `module-file:${ref.courseId}:${ref.fileId}` : `file:${ref.fileId}`;
+    case "video": return `video:${ref.recordingKey}`;
+    case "videoLesson": return `video-lesson:${courseScopeKey(ref.scope)}:${ref.lessonId}`;
+    case "syllabus": return `syllabus:${ref.courseId}`;
+    case "assignment": return `assignment:${ref.courseId}:${ref.assignmentId}`;
+    case "discussion": return `discussion:${ref.courseId}:${ref.topicId}`;
+  }
+}
+
+export function resolveReferenceLink(href: string, references: ReadonlyMap<string, AgentReference>) {
+  const query = new URLSearchParams(href.slice(1));
+  const id = query.get("ref");
+  const reference = id ? references.get(id) : undefined;
+  if (reference?.kind !== "video") return reference;
+  const time = query.get("timeMs");
+  if (time === "0") return { ...reference, timeMs: 0 };
+  const timeMs = positiveReferenceId(time);
+  return timeMs === undefined ? reference : { ...reference, timeMs };
+}
+
+export function referenceRoute(ref: AgentReference) {
+  switch (ref.kind) {
+    case "file": {
+      const query = new URLSearchParams({ fileId: String(ref.fileId) });
+      if (ref.courseId) query.set("courseId", String(ref.courseId));
+      if (ref.moduleItem) query.set("moduleItem", "1");
+      return "/files?" + query;
+    }
+    case "video": {
+      const query = new URLSearchParams({ [ref.scope.source === "canvas" ? "courseId" : "teachingClassId"]: String(ref.scope.id),
+        recording: ref.recordingKey });
+      if (ref.timeMs != null) query.set("timeMs", String(ref.timeMs));
+      return "/video?" + query;
+    }
+    case "videoLesson": {
+      const query = new URLSearchParams({ [ref.scope.source === "canvas" ? "courseId" : "teachingClassId"]: String(ref.scope.id),
+        lesson: JSON.stringify(ref.recordings), lessonTitle: ref.label });
+      return "/video?" + query;
+    }
+    case "syllabus": return `/syllabus?courseId=${ref.courseId}`;
+    case "assignment": return `/assignments?id=${ref.courseId}&assignmentId=${ref.assignmentId}`;
+    case "discussion": return `/discussions?courseId=${ref.courseId}&topicId=${ref.topicId}`;
+  }
+}
+
+export function parseLessonRecordings(value: string | null): VideoReferenceTarget[] | undefined {
+  if (!value) return;
+  try {
+    const recordings: unknown = JSON.parse(value);
+    if (Array.isArray(recordings) && recordings.length && recordings.every((item) => item
+      && isCourseScope(item.scope) && typeof item.recordingKey === "string" && item.recordingKey)) return recordings;
+  } catch {
+    return;
+  }
+}
+
+export function positiveReferenceId(value: string | null) {
+  if (!value || !/^\d+$/.test(value)) return undefined;
+  const id = Number(value);
+  return Number.isSafeInteger(id) && id > 0 ? id : undefined;
+}
