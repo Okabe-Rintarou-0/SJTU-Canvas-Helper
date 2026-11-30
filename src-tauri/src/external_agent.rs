@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::mcp::{self, AgentMcp};
+use crate::canvas_agent::conversation_history::HistoryAccess;
 use crate::canvas_agent::presentation::{self, InitialMetadata, TurnArtifacts, TurnTools};
 
 mod catalog;
@@ -444,6 +445,7 @@ pub(crate) async fn prompt_external_agent(
     id: String,
     prompt: String,
     initial_metadata: Option<InitialMetadata>,
+    history_access: Option<HistoryAccess>,
     on_event: Channel<Event>,
 ) -> Result<TurnResult, String> {
     let session = session(&id).await?;
@@ -477,7 +479,7 @@ pub(crate) async fn prompt_external_agent(
         } else {
             prompt
         };
-        let _presentation_turn = agent.mcp.begin_turn(presentation.clone());
+        let _active_turn = agent.mcp.begin_turn(presentation.clone(), history_access);
         agent.prompt(prompt, &stop, &on_event, &mut output).await
     };
     let result = tokio::select! {

@@ -58,6 +58,39 @@ it.each(["ctrlKey", "metaKey"])("supports the configured send shortcut with %s a
   } finally { send.mockRestore(); }
 });
 
+it("attaches a conversation with $ by ID, grants only the selected history, and opens the source", async () => {
+  const createdAt = "2026-11-29";
+  await data.invoke({ account: "Default", request: { op: "put", category: "history", collection: "canvas-agent", version: 1, key: "source",
+    value: { id: "source", provider: "canvas", title: "上次的复习", updatedAt: createdAt, messages: [
+      { id: "answer", role: "assistant", content: "示例会话选用了方案 B。", createdAt,
+        activities: [{ kind: "reasoning", id: "thought", text: "内部推理" }] },
+      { id: "failed", role: "assistant", content: "失败内容", error: true, createdAt },
+    ] } } });
+  mocks.invoke.mockImplementation(async (command, args) => command === "canvas_agent_chat" ? {
+    text: `可以从 [上次笔记](#ref=${args.historyAccess.references[0].refId}) 继续。`, references: [],
+  } : []);
+  render(<MemoryRouter initialEntries={["/agent"]}><CanvasAgentPage /></MemoryRouter>);
+  await screen.findByRole("button", { name: "上次的复习 · Canvas Agent" });
+  const input = screen.getByRole("textbox", { name: "消息" });
+  fireEvent.change(input, { target: { value: "接着讲 $上次" } });
+  await screen.findByRole("dialog", { name: "引用其他会话" });
+  fireEvent.click(await screen.findByRole("option", { name: /上次的复习/ }));
+  expect(input).toHaveValue("接着讲 ");
+  expect(screen.getByRole("button", { name: "上次的复习" })).toBeVisible();
+  expect(mocks.invoke).not.toHaveBeenCalledWith("canvas_agent_chat", expect.anything());
+  fireEvent.click(screen.getByRole("button", { name: "发送" }));
+  const citation = await screen.findByRole("button", { name: "上次笔记" });
+  const payload = mocks.invoke.mock.calls.find(([command]) => command === "canvas_agent_chat")![1];
+  expect(payload.historyAccess).toEqual({ account: "Default", references: [{
+    refId: expect.stringMatching(/^conversation:[0-9a-f-]+$/), collection: "canvas-agent", key: "source", throughMessageId: "answer",
+  }] });
+  expect(payload.messages[0].content).toContain("read_referenced_conversation");
+  expect(payload.messages[0].content).toContain(payload.historyAccess.references[0].refId);
+  expect(payload.messages[0].content).not.toMatch(/示例会话选用了方案 B|内部推理|失败内容/);
+  fireEvent.click(citation);
+  expect(await screen.findByRole("heading", { name: "上次的复习" })).toBeVisible();
+});
+
 it("does not force readers back to the bottom when a reply updates", async () => {
   const scrollTo = vi.fn();
   Object.defineProperty(HTMLElement.prototype, "scrollTo", { configurable: true, value: scrollTo });

@@ -9,6 +9,7 @@ import StopRoundedIcon from "@mui/icons-material/StopRounded";
 import TerminalRoundedIcon from "@mui/icons-material/TerminalRounded";
 import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
 import AttachFileRoundedIcon from "@mui/icons-material/AttachFileRounded";
+import ChatBubbleOutlineRoundedIcon from "@mui/icons-material/ChatBubbleOutlineRounded";
 import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
 import SchoolOutlinedIcon from "@mui/icons-material/SchoolOutlined";
 import MemoryRoundedIcon from "@mui/icons-material/MemoryRounded";
@@ -28,6 +29,7 @@ import BasicLayout from "../components/layout";
 import AgentTurnActivity from "../components/agent_turn_activity";
 import AgentReferencePanel, { type ReferenceWindow } from "../components/agent_reference_panel";
 import AgentReferencePicker from "../components/agent_reference_picker";
+import AgentConversationPicker from "../components/agent_conversation_picker";
 import AgentModelMenu from "../components/agent_model_menu";
 import MarkdownContent from "../components/markdown_content";
 import InlineCitation from "../components/inline_citation";
@@ -252,7 +254,7 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
   const [title, setTitle] = useState("");
   const [collapsedCourses, setCollapsedCourses] = useState(() => new Set<string>());
   const [courseToBind, setCourseToBind] = useState(UNBOUND_COURSE);
-  const [referencePicker, setReferencePicker] = useState<{ query: string; range?: [number, number] }>();
+  const [referencePicker, setReferencePicker] = useState<{ kind: "canvas" | "conversation"; query: string; range?: [number, number] }>();
   const [workspace, setWorkspace] = useState(emptyWorkspace);
   const bodyRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
@@ -359,6 +361,13 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
     return references;
   }, [messages, summaryAttachments]);
   const openReference = useCallback((reference: AgentReference) => {
+    if (reference.kind === "conversation") {
+      if (session.getSnapshot().conversations.some(({ id }) => id === reference.conversationId)) {
+        setShowHistory(false);
+        void session.selectConversation(reference.conversationId, { sidebar: embedded, preservePending: true });
+      } else message.info("该会话已从历史中移除。");
+      return;
+    }
     const timed = reference.kind === "video" && reference.timeMs != null;
     if (timed && onVideoCitation?.(reference)) return;
     const key = referenceWindowKey(reference);
@@ -371,7 +380,7 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
         : previous.windows;
       return { windows, activeKey: key, visible: true };
     });
-  }, [onVideoCitation]);
+  }, [embedded, message, onVideoCitation]);
   const summaryMarkdown = useMemo(() => {
     if (!summaryScopes?.length) return undefined;
     const markdown = videoSummaryMarkdownComponents(summaryScopes, summaryReferences?.size ? (_scope, key, seconds) => {
@@ -467,11 +476,11 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
     const { value, selectionStart } = event.target;
     session.update({ input: value });
     if (busy || selectionStart == null || (event.nativeEvent instanceof InputEvent && event.nativeEvent.isComposing)) return;
-    const mention = /(?:^|[^a-z0-9_@\\])@([^\s@]*)$/i.exec(value.slice(0, selectionStart));
+    const mention = /(?:^|[^a-z0-9_@$\\])([@$])([^\s@$]*)$/i.exec(value.slice(0, selectionStart));
     if (!mention) return;
-    const [, query] = mention;
+    const [, trigger, query] = mention;
     const start = selectionStart - query.length - 1;
-    if (input[start] !== "@") setReferencePicker({ query, range: [start, selectionStart] });
+    if (input[start] !== trigger) setReferencePicker({ kind: trigger === "$" ? "conversation" : "canvas", query, range: [start, selectionStart] });
   };
   const attachReference = (reference: AgentReference) => {
     session.addDraftReference(reference, referencePicker?.range);
@@ -731,6 +740,7 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
               {!!draftReferences.length && <Stack direction="row" flexWrap="wrap" gap={0.5} aria-label="已添加的引用"
                 sx={{ maxHeight: 96, overflowY: "auto", alignContent: "flex-start", scrollbarWidth: "thin" }}>
                 {draftReferences.map((reference) => <Chip key={reference.id} size="small" variant="outlined"
+                  icon={reference.kind === "conversation" ? <ChatBubbleOutlineRoundedIcon sx={{ fontSize: 14 }} /> : undefined}
                   label={reference.label} title={reference.label} sx={{ maxWidth: "100%", borderRadius: "4px", height: 22 }} onClick={() => openReference(reference)}
                   onDelete={() => session.removeDraftReference(reference.id)} />)}
               </Stack>}
@@ -756,7 +766,7 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
                   });
                 }}
                 multiline minRows={2} maxRows={6} fullWidth disabled={changingAccount} sx={{ p: 0.5, typography: "body2" }}
-                placeholder={timedVideoDraft ? "想问这个时间点附近的什么？" : "描述你的需求，@ 引用资料"}
+                placeholder={timedVideoDraft ? "想问这个时间点附近的什么？" : "描述你的需求，@ 引用资料，$ 引用会话"}
                 inputProps={{ "aria-label": "消息" }}
               />
               {summaryDraft && <SummaryDraftControls draft={summaryDraft} provider={provider} onChange={session.setVideoSummaryDraftOptions} />}
@@ -768,7 +778,7 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
                   ))}
                 </Stack>}
                 <Tooltip title="添加引用（@）">
-                  <span><IconButton size="small" aria-label="添加引用" disabled={busy} onClick={() => setReferencePicker({ query: "" })}>
+                  <span><IconButton size="small" aria-label="添加引用" disabled={busy} onClick={() => setReferencePicker({ kind: "canvas", query: "" })}>
                     <AttachFileRoundedIcon fontSize="small" />
                   </IconButton></span>
                 </Tooltip>
@@ -856,8 +866,11 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
         {!embedded && referencePanel}
       </Box>
 
-      {referencePicker && <AgentReferencePicker initialQuery={referencePicker.query} courseId={currentCourseId}
+      {referencePicker?.kind === "canvas" && <AgentReferencePicker initialQuery={referencePicker.query} courseId={currentCourseId}
         onSelect={attachReference} onClose={() => setReferencePicker(undefined)} disableScrollLock={embedded} />}
+      {referencePicker?.kind === "conversation" && <AgentConversationPicker initialQuery={referencePicker.query} conversations={conversations}
+        currentId={currentId} courseId={currentCourseId} courses={knownCourses} onSelect={attachReference}
+        onClose={() => setReferencePicker(undefined)} disableScrollLock={embedded} />}
       <Dialog open={!!dialog} onClose={() => setDialog(undefined)} disableScrollLock={embedded} fullWidth maxWidth="sm">
         {dialog === "rename" && current && (
           <Box component="form" onSubmit={(event) => { event.preventDefault(); void session.renameConversation(current.id, title); setDialog(undefined); }}>

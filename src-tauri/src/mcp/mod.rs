@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 use crate::{canvas_agent::activity::ToolActivity, model::File, APP};
+use crate::canvas_agent::conversation_history::{self, HistoryAccess};
 use crate::canvas_agent::presentation::{self, TurnTools};
 
 mod learning;
@@ -503,7 +504,7 @@ pub fn start_mcp_server(port: u16) -> tokio::task::JoinHandle<()> {
 struct AgentTools {
     closed: CancellationToken,
     activity: tokio::sync::broadcast::Sender<ToolActivity>,
-    presentation: AgentPresentation,
+    turn: AgentTurnState,
 }
 
 fn agent_tool_allowed(name: &str) -> bool {
@@ -530,6 +531,9 @@ impl ServerHandler for AgentTools {
         if name == presentation::METADATA_TOOL {
             return Some(presentation::definition());
         }
+        if name == conversation_history::NAME {
+            return Some(conversation_history::definition());
+        }
         if agent_tool_allowed(name) {
             McpServer.get_tool(name)
         } else {
@@ -545,6 +549,7 @@ impl ServerHandler for AgentTools {
         let mut result = McpServer.list_tools(request, context).await?;
         result.tools.retain(|tool| agent_tool_allowed(&tool.name));
         result.tools.push(presentation::definition());
+        result.tools.push(conversation_history::definition());
         Ok(result)
     }
 
@@ -554,7 +559,8 @@ impl ServerHandler for AgentTools {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let is_presentation = request.name == presentation::METADATA_TOOL;
-        if !is_presentation && !agent_tool_allowed(&request.name) {
+        let is_history = request.name == conversation_history::NAME;
+        if !is_presentation && !is_history && !agent_tool_allowed(&request.name) {
             return Err(invalid("This tool is unavailable in an external Agent session"));
         }
         let cancelled = context.ct.clone();
@@ -562,12 +568,22 @@ impl ServerHandler for AgentTools {
         let input = Value::Object(request.arguments.clone().unwrap_or_default());
         let activity = ToolActivity::start(&name, input.as_object());
         let _ = self.activity.send(activity.clone());
-        let turn = self.presentation.lock().expect("active presentation turn").clone();
+        let turn = self.turn.lock().expect("active Agent turn").clone();
         let query = async {
             if is_presentation {
                 let turn = turn.ok_or_else(|| invalid("This tool requires an active app reply"))?;
-                let text = turn.call(&input.to_string()).await.map_err(invalid)?;
+                let text = turn.presentation.call(&input.to_string()).await.map_err(invalid)?;
                 return Ok(CallToolResult::success(vec![Content::text(text)]));
+            }
+            if is_history {
+                let turn = turn.ok_or_else(|| invalid("This tool requires an active app reply"))?;
+                let history = turn.history.ok_or_else(|| invalid("No conversation was attached by the user"))?;
+                let arguments = input.to_string();
+                return tokio::select! {
+                    biased;
+                    _ = turn.closed.cancelled() => Err(invalid("This tool requires an active app reply")),
+                    result = history.read(&arguments) => result.map(tool_json).map_err(invalid),
+                };
             }
             let _account = crate::external_agent::ACCOUNT_CHANGE.read().await;
             if self.closed.is_cancelled() {
@@ -622,16 +638,25 @@ pub(crate) struct AgentMcp {
     closed: CancellationToken,
     task: tokio::task::JoinHandle<()>,
     activity: tokio::sync::broadcast::Sender<ToolActivity>,
-    presentation: AgentPresentation,
+    turn: AgentTurnState,
 }
 
-type AgentPresentation = Arc<Mutex<Option<TurnTools>>>;
+#[derive(Clone)]
+struct AgentTurn {
+    presentation: TurnTools,
+    history: Option<HistoryAccess>,
+    closed: CancellationToken,
+}
 
-pub(crate) struct ActivePresentation(AgentPresentation);
+type AgentTurnState = Arc<Mutex<Option<AgentTurn>>>;
 
-impl Drop for ActivePresentation {
+pub(crate) struct ActiveAgentTurn(AgentTurnState);
+
+impl Drop for ActiveAgentTurn {
     fn drop(&mut self) {
-        *self.0.lock().expect("active presentation turn") = None;
+        if let Some(turn) = self.0.lock().expect("active Agent turn").take() {
+            turn.closed.cancel();
+        }
     }
 }
 
@@ -640,9 +665,9 @@ impl AgentMcp {
         self.activity.subscribe()
     }
 
-    pub(crate) fn begin_turn(&self, turn: TurnTools) -> ActivePresentation {
-        *self.presentation.lock().expect("active presentation turn") = Some(turn);
-        ActivePresentation(self.presentation.clone())
+    pub(crate) fn begin_turn(&self, presentation: TurnTools, history: Option<HistoryAccess>) -> ActiveAgentTurn {
+        *self.turn.lock().expect("active Agent turn") = Some(AgentTurn { presentation, history, closed: self.closed.child_token() });
+        ActiveAgentTurn(self.turn.clone())
     }
 }
 
@@ -660,11 +685,11 @@ pub(crate) async fn start_agent_mcp(closed: CancellationToken) -> std::io::Resul
     let authorization = HeaderValue::from_str(&format!("Bearer {token}"))
         .expect("UUID is valid in a header");
     let (activity, _) = tokio::sync::broadcast::channel(32);
-    let presentation = AgentPresentation::default();
+    let turn = AgentTurnState::default();
     let tools = AgentTools {
         closed: closed.clone(),
         activity: activity.clone(),
-        presentation: presentation.clone(),
+        turn: turn.clone(),
     };
     let service = StreamableHttpService::new(
         move || Ok(tools.clone()),
@@ -695,7 +720,7 @@ pub(crate) async fn start_agent_mcp(closed: CancellationToken) -> std::io::Resul
         closed,
         task,
         activity,
-        presentation,
+        turn,
     })
 }
 
@@ -760,6 +785,11 @@ mod tests {
         assert_eq!(schema("get_course_video_subtitles").unwrap()["required"], json!(["recording_key"]));
         assert_eq!(tools.iter().find(|tool| tool["name"] == "transcribe_course_video").unwrap()["annotations"]["readOnlyHint"], false);
         assert_eq!(schema(presentation::METADATA_TOOL).unwrap()["additionalProperties"], false);
+        assert_eq!(schema(conversation_history::NAME).unwrap()["required"], json!(["ref_id"]));
+        let read_history = || post_session().json(&json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": {"name": conversation_history::NAME, "arguments": {"ref_id": "unattached"}},
+        }));
         let suggest_title = || post_session().json(&json!({
             "jsonrpc": "2.0", "id": 5, "method": "tools/call",
             "params": {"name": presentation::METADATA_TOOL, "arguments": {
@@ -769,12 +799,19 @@ mod tests {
         let inactive = suggest_title().send().await.unwrap().text().await.unwrap();
         assert!(inactive.contains("This tool requires an active app reply"));
         let turn = TurnTools::default();
-        let active = server.begin_turn(turn.clone());
+        let access = serde_json::from_value(json!({"account": "unused", "references": [{
+            "refId": "attached", "collection": "canvas-agent", "key": "source", "throughMessageId": "last",
+        }]})).unwrap();
+        let active = server.begin_turn(turn.clone(), Some(access));
         let attached = suggest_title().send().await.unwrap().text().await.unwrap();
         assert!(attached.contains("Proposal received for this reply."));
         assert_eq!(serde_json::to_value(turn.artifacts()).unwrap()["update"]["title"], "Demo");
+        let denied = read_history().send().await.unwrap().text().await.unwrap();
+        assert!(denied.contains("Use a ref_id from a conversation explicitly attached by the user"));
         drop(active);
         let inactive = suggest_title().send().await.unwrap().text().await.unwrap();
+        assert!(inactive.contains("This tool requires an active app reply"));
+        let inactive = read_history().send().await.unwrap().text().await.unwrap();
         assert!(inactive.contains("This tool requires an active app reply"));
 
         let mut activity = server.subscribe();

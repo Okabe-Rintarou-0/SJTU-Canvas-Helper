@@ -94,8 +94,8 @@ interface AgentState {
   videoSummary?: VideoSummaryContext;
 }
 
-function externalMessagePrompt(message: CanvasAgentChatMessage) {
-  return referencePrompt(message.externalPrompt ?? message.content, message.references);
+function externalMessagePrompt(message: CanvasAgentChatMessage, legacyReplay = false) {
+  return referencePrompt(message.externalPrompt ?? message.content, message.references, "user", legacyReplay);
 }
 
 function mergeReplay(
@@ -118,7 +118,8 @@ function mergeReplay(
     const { role, content } = native[index];
     const match = role === "user"
       ? local.findIndex((message, i) => i >= cursor && message.role === role
-          && (message.content === content || externalMessagePrompt(message) === content))
+          && (message.content === content || externalMessagePrompt(message) === content
+            || externalMessagePrompt(message, true) === content))
       : -1;
     if (match < 0) {
       messages.push(aiMessage(role, content));
@@ -198,7 +199,8 @@ function restoreConversation({ courseScope, ...conversation }: StoredCanvasConve
     && originalPrompt?.role === "user" && originalReply?.role === "assistant"
     && replayedPrompt.content.startsWith("You are assisting the user with SJTU Canvas. ")
     && replayedPrompt.content.includes(separator)
-    && replayedPrompt.content.endsWith(separator + externalMessagePrompt(originalPrompt))
+    && (replayedPrompt.content.endsWith(separator + externalMessagePrompt(originalPrompt))
+      || replayedPrompt.content.endsWith(separator + externalMessagePrompt(originalPrompt, true)))
     && replayedReply.content === originalReply.content
     && !replayedReply.activities?.length && !replayedReply.references?.length && !replayedReply.conversationUpdate) {
     return {
@@ -542,6 +544,33 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
     const latest = this.conversation(conversation.id);
     const metadata = latest && { title: latest.title, courseId: latest.courseId };
     return this.save({ ...conversation, ...metadata, ...update }, videoContext);
+  }
+
+  private async conversationHistoryAccess(messages: readonly CanvasAgentChatMessage[], currentId: string) {
+    const account = this.storage?.account;
+    if (!account) return;
+    const references = new Map<string, { refId: string; collection: string; key: string; throughMessageId: string }>();
+    const pendingWrites = new Set<Promise<void>>();
+    let hasConversationReference = false;
+    for (const message of messages) {
+      if (message.role !== "user") continue;
+      for (const ref of message.references ?? []) {
+        if (ref.kind !== "conversation" || !ref.throughMessageId || ref.conversationId === currentId || references.has(ref.id)) continue;
+        hasConversationReference = true;
+        const source = this.conversation(ref.conversationId);
+        if (!source) continue;
+        const write = this.writes.get(source.id);
+        if (write) pendingWrites.add(write);
+        references.set(ref.id, {
+          refId: ref.id, throughMessageId: ref.throughMessageId, key: source.videoSummaryKey ?? source.id,
+          collection: source.videoSummaryKey !== undefined ? "video-summaries" : source.fileSummary ? "file-summaries" : "canvas-agent",
+        });
+      }
+    }
+    if (hasConversationReference) {
+      await Promise.all(pendingWrites);
+      return { account, references: [...references.values()] };
+    }
   }
 
   private closeExternalSession(runtime: ConversationRuntime) {
@@ -1176,6 +1205,8 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
       const initialMetadata: InitialMetadata | undefined = previousMessages.length === 0 && messages.length === 1
         ? { title: !runtime.manualTitle, course: this.conversation(conversation.id)?.courseId === undefined } : undefined;
       try {
+        const historyAccess = await this.conversationHistoryAccess(messages, conversation.id);
+        if (!this.alive(runtime)) return;
         if (provider === "canvas") {
           const payload = aiPayload(messages.map((item, index) => {
             const sources = item.role === "user" ? item.references
@@ -1190,7 +1221,7 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
           } : source ? { kind: "fileSummary" } : undefined;
           const result = await invoke<AgentReply>("canvas_agent_chat", {
             messages: payload, options: source ? { max_turns: 12 } : null, onEvent, ...(task && { task }),
-            ...(canvasModelProfile && { modelProfile: canvasModelProfile }),
+            ...(canvasModelProfile && { modelProfile: canvasModelProfile }), ...(historyAccess && { historyAccess }),
           });
           response = result.text;
           artifacts = result.artifacts;
@@ -1199,6 +1230,7 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
         } else {
           const result = await invoke<AgentTurnResult>("prompt_external_agent", {
             id, prompt: externalMessagePrompt(user), onEvent, ...(initialMetadata && { initialMetadata }),
+            ...(historyAccess && { historyAccess }),
           });
           if (!this.alive(runtime)) return;
           response = result.text;

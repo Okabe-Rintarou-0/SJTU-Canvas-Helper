@@ -11,6 +11,7 @@ import type { CanvasVideo, File } from "./model";
 import type { VideoSession } from "./video_library";
 import { videoSummaryOptions } from "./video_summary_config";
 import { createDataMock } from "../test/app_data_mock";
+import { conversationReference } from "./agent_references";
 import type { AgentReference } from "./agent_references";
 
 const mocks = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
@@ -329,6 +330,11 @@ describe("Canvas Agent lifetime", () => {
 
   it("reopens the native session and reads terminal messages without requesting a title again", async () => {
     const session = new CanvasAgentSession();
+    const createdAt = "2025-01-01";
+    await dataMock.invoke({ account: "Default", request: { op: "put", category: "history", collection: "canvas-agent", key: "review", version: 1,
+      value: { id: "review", provider: "canvas", title: "上次复习", updatedAt: createdAt, messages: [
+        { id: "review-reply", role: "assistant", content: "上次复习的详细内容", createdAt },
+      ] } } });
     await session.loadHistory();
     const followUp = deferred<{ text: string; activities: CanvasAgentActivity[]; stopped: boolean; stopSource: "app"; sessionEnded: boolean; references: AgentReference[] }>();
     const ready = deferred<(event: AgentEvent) => void>();
@@ -350,10 +356,17 @@ describe("Canvas Agent lifetime", () => {
 
     session.newConversation("opencode");
     const reference: AgentReference = { id: "r-file", kind: "file", courseId: 4, fileId: 12, label: "作业.pdf" };
-    session.update({ draftReferences: [reference] });
+    const review = conversationReference("review", "上次复习", "review-reply");
+    const historyAccess = { account: "Default", references: [
+      { refId: review.id, collection: "canvas-agent", key: "review", throughMessageId: "review-reply" },
+    ] };
+    session.update({ draftReferences: [reference, review] });
     await session.send("第一问");
-    const attachedPrompt: string = mocks.invoke.mock.calls.find(([command]) => command === "prompt_external_agent")![1].prompt;
+    const { prompt: attachedPrompt, historyAccess: attachedAccess } = mocks.invoke.mock.calls.find(([command]) => command === "prompt_external_agent")![1];
     expect(attachedPrompt).toContain('"file_id":12');
+    expect(attachedPrompt).toContain(review.id);
+    expect(attachedPrompt).not.toContain("上次复习的详细内容");
+    expect(attachedAccess).toEqual(historyAccess);
     const running = session.send("接着说");
     const onEvent = await ready.promise;
     onEvent({ type: "ready" });
@@ -391,7 +404,7 @@ describe("Canvas Agent lifetime", () => {
     followUp.resolve({ text: "部分回复", activities, stopped: true, stopSource: "app", sessionEnded: true, references: [source] });
     await running;
     expect(mocks.invoke).toHaveBeenCalledWith("prompt_external_agent", expect.objectContaining({
-      id: "local-session", prompt: "接着说",
+      id: "local-session", prompt: "接着说", historyAccess,
     }));
     expect(mocks.invoke.mock.calls.filter(([command]) => command === "start_external_agent")).toHaveLength(1);
     expect(mocks.invoke).toHaveBeenCalledWith("close_external_agent", { id: "local-session" });
@@ -416,7 +429,7 @@ describe("Canvas Agent lifetime", () => {
     expect(mocks.invoke).not.toHaveBeenCalledWith("get_external_agent_title", expect.anything());
     expect(reopened.getSnapshot().conversations[0].title).toBe("第一问");
     expect(reopened.getSnapshot().messages.slice(-1)[0]?.content).toBe("终端回复");
-    expect(reopened.getSnapshot().messages[0]).toMatchObject({ content: "第一问", references: [reference] });
+    expect(reopened.getSnapshot().messages[0]).toMatchObject({ content: "第一问", references: [reference, review] });
     expect(reopened.getSnapshot().messages[3]).toMatchObject({
       content: "部分回复", stopped: true, stopSource: "app", references: [source],
       activities: [activities[0], { ...activities[1], status: "interrupted" }],
@@ -430,7 +443,7 @@ describe("Canvas Agent lifetime", () => {
     reopened.newConversation("canvas");
     expect(reopened.getSnapshot().conversations[0]).toMatchObject({ title: "期末复习", nativeSessionId: "ses_canvas" });
     await reopened.removeConversation(saved.id);
-    expect(reopened.getSnapshot().conversations).toEqual([]);
+    expect(reopened.getSnapshot().conversations.map(({ id }) => id)).toEqual(["review"]);
   });
 
   it("keeps external turns independent when switching and persists their native titles", async () => {

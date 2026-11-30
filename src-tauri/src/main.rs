@@ -658,9 +658,10 @@ async fn canvas_agent_chat(
     options: Option<canvas_agent::CanvasAgentOptions>,
     task: Option<canvas_agent::SummaryTask>,
     model_profile: Option<String>,
+    history_access: Option<canvas_agent::conversation_history::HistoryAccess>,
     on_event: tauri::ipc::Channel<external_agent::Event>,
 ) -> Result<canvas_agent::ChatReply> {
-    canvas_agent::chat(&messages, options, task, model_profile.as_deref(), on_event).await
+    canvas_agent::chat(&messages, options, task, model_profile.as_deref(), history_access, on_event).await
 }
 
 #[tauri::command]

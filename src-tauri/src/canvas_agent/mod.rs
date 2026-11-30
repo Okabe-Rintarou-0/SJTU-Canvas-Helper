@@ -24,6 +24,7 @@ use crate::{
 };
 
 pub(crate) mod activity;
+pub(crate) mod conversation_history;
 pub(crate) mod presentation;
 use activity::ToolActivity;
 
@@ -853,6 +854,7 @@ pub(crate) async fn chat(
     options: Option<CanvasAgentOptions>,
     task: Option<SummaryTask>,
     model_profile: Option<&str>,
+    history_access: Option<conversation_history::HistoryAccess>,
     events: Channel<Event>,
 ) -> Result<ChatReply> {
     if messages.is_empty() {
@@ -927,6 +929,7 @@ pub(crate) async fn chat(
         .chain(crate::mcp::built_in_tools())
         .filter(|tool| !video_task || (use_file_tool && tool.name() == "read_course_file"))
         .chain([presentation.built_in_tool()])
+        .chain(history_access.map(|access| Box::new(access) as Box<dyn ToolDyn>))
         .map(|tool| {
             Box::new(TrackedTool {
                 tool,
