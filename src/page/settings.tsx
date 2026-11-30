@@ -82,6 +82,7 @@ const DEFAULT_PROXY_PORT = 3030;
 const MIN_LLM_TEMPERATURE = 0;
 const MAX_LLM_TEMPERATURE = 2;
 const LLM_TEMPERATURE_STEP = 0.1;
+const agentSendModifier = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
 
 const URL_PROVIDER_MAP: [RegExp, string][] = [
   [/models\.sjtu\.edu\.cn/, "sjtu"],
@@ -1214,6 +1215,13 @@ export default function SettingsPage() {
                     </Box>
 
                     <ExternalAgentSettings key={currentAccount} config={formData} onToggle={toggleExternalAgent} />
+
+                    <TextField select size="small" label="Agents 发送快捷键" sx={{ alignSelf: "flex-start" }}
+                      value={formData?.agent_send_with_modifier ? "modifier" : "enter"}
+                      onChange={(event) => updateField("agent_send_with_modifier", event.target.value === "modifier")}>
+                      <MenuItem value="enter">Enter 发送，{agentSendModifier} + Enter 换行</MenuItem>
+                      <MenuItem value="modifier">{agentSendModifier} + Enter 发送，Enter 换行</MenuItem>
+                    </TextField>
 
                     <Box>
                       <Typography variant="subtitle1" sx={{ fontWeight: 700, mb: 1 }}>

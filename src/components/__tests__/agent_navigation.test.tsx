@@ -8,7 +8,7 @@ import { createDataMock } from "../../test/app_data_mock";
 import type { AgentReference } from "../../lib/agent_references";
 import type { LlmApiKeyEntry } from "../../lib/model";
 
-const mocks = vi.hoisted(() => ({ invoke: vi.fn(), renderMermaid: vi.fn(), disabledAgents: [] as string[], models: [] as LlmApiKeyEntry[],
+const mocks = vi.hoisted(() => ({ invoke: vi.fn(), renderMermaid: vi.fn(), modifierToSend: false, disabledAgents: [] as string[], models: [] as LlmApiKeyEntry[],
   courses: [] as { id: number; name: string; course_code?: string; term?: { id: number; name: string } }[] }));
 const data = createDataMock();
 vi.mock("@tauri-apps/api/core", () => ({
@@ -23,14 +23,40 @@ vi.mock("../../lib/hooks", () => ({
   useCourses: () => ({ data: mocks.courses }),
   useConfigSelector: (selector: (state: unknown) => unknown) => selector({ config: { data: {
     disabled_external_agents: mocks.disabledAgents, llm_api_keys: mocks.models, llm_active_api_key: mocks.models[0]?.name,
+    agent_send_with_modifier: mocks.modifierToSend,
   } } }),
 }));
 vi.mock("../../lib/utils", () => ({ formatDate: (value: string) => value }));
 vi.mock("../../lib/mermaid", () => ({ renderMermaid: mocks.renderMermaid }));
 vi.mock("../layout", () => ({ default: ({ children }: { children: ReactNode }) => <>{children}</> }));
 
-beforeEach(() => { canvasAgentSession.reset(); data.reset(); mocks.courses = []; mocks.models = []; mocks.disabledAgents = []; mocks.invoke.mockReset(); mocks.invoke.mockResolvedValue([]); });
+beforeEach(() => { canvasAgentSession.reset(); data.reset(); mocks.courses = []; mocks.models = []; mocks.disabledAgents = []; mocks.modifierToSend = false; mocks.invoke.mockReset(); mocks.invoke.mockResolvedValue([]); });
 afterEach(cleanup);
+
+it.each(["ctrlKey", "metaKey"])("supports the configured send shortcut with %s and keeps IME Enter in the editor", async (modifier) => {
+  const send = vi.spyOn(canvasAgentSession, "send").mockResolvedValue(undefined);
+  try {
+    let view!: ReturnType<typeof render>;
+    await act(async () => { view = render(<CanvasAgentPage />); });
+    const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "消息" });
+    fireEvent.change(input, { target: { value: "第一行续写" } });
+    input.setSelectionRange(3, 3);
+    fireEvent.keyDown(input, { key: "Enter", [modifier]: true });
+    expect(input).toHaveValue("第一行\n续写");
+    expect(send).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(send).toHaveBeenLastCalledWith("第一行\n续写", undefined);
+
+    send.mockClear();
+    mocks.modifierToSend = true;
+    view.rerender(<CanvasAgentPage />);
+    expect(fireEvent.keyDown(input, { key: "Enter" })).toBe(true);
+    fireEvent.keyDown(input, { key: "Enter", [modifier]: true, isComposing: true });
+    expect(send).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Enter", [modifier]: true });
+    expect(send).toHaveBeenCalledTimes(1);
+  } finally { send.mockRestore(); }
+});
 
 it("does not force readers back to the bottom when a reply updates", async () => {
   const scrollTo = vi.fn();

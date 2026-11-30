@@ -223,6 +223,8 @@ pub struct AppConfig {
     pub file_preview_mode: FilePreviewMode,
     #[serde(default)]
     pub video_workspace_v2: bool,
+    #[serde(default)]
+    pub agent_send_with_modifier: bool,
     #[serde(default, deserialize_with = "crate::external_agent::Provider::deserialize_config_list")]
     pub(crate) disabled_external_agents: Vec<crate::external_agent::Provider>,
     #[serde(default, deserialize_with = "crate::external_agent::Provider::deserialize_config_list")]
@@ -270,6 +272,7 @@ impl Default for AppConfig {
             compact_mode: Default::default(),
             file_preview_mode: Default::default(),
             video_workspace_v2: false,
+            agent_send_with_modifier: false,
             disabled_external_agents: vec![
                 crate::external_agent::Provider::OpenCode,
                 crate::external_agent::Provider::Codex,

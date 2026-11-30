@@ -738,9 +738,22 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
                 inputRef={composerRef}
                 value={input} onChange={changeInput}
                 onKeyDown={(event) => {
-                  if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+                  if (event.key !== "Enter" || event.shiftKey || event.altKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
+                  const modified = event.ctrlKey || event.metaKey;
+                  if (modified === !!config?.agent_send_with_modifier) {
+                    event.preventDefault();
+                    if (!event.repeat) send();
+                    return;
+                  }
+                  if (!modified || !composerRef.current) return;
                   event.preventDefault();
-                  send();
+                  const composer = composerRef.current;
+                  const { selectionStart, selectionEnd } = composer;
+                  const next = input.slice(0, selectionStart) + "\n" + input.slice(selectionEnd);
+                  session.update({ input: next });
+                  requestAnimationFrame(() => {
+                    if (document.activeElement === composer && composer.value === next) composer.setSelectionRange(selectionStart + 1, selectionStart + 1);
+                  });
                 }}
                 multiline minRows={2} maxRows={6} fullWidth disabled={changingAccount} sx={{ p: 0.5, typography: "body2" }}
                 placeholder={timedVideoDraft ? "想问这个时间点附近的什么？" : "描述你的需求，@ 引用资料"}
