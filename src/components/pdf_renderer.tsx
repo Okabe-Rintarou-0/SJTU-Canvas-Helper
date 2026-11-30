@@ -15,7 +15,6 @@ import { Document, Page, pdfjs } from "react-pdf";
 import pdfWorkerSrc from "pdfjs-dist/build/pdf.worker.min.js?url";
 import "react-pdf/dist/Page/AnnotationLayer.css";
 import "react-pdf/dist/Page/TextLayer.css";
-import { base64ToBuffer, getBase64Data } from "../lib/utils";
 import { PreviewErrorContext } from "./preview_error";
 import RendererShell from "./renderer_shell";
 import { getPdfAnchoredTop, getPdfPageLayout, getPdfPageWindow } from "../lib/pdf_page_window";
@@ -24,32 +23,37 @@ pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerSrc;
 
 export default function PdfRenderer(props: DocRendererProps) {
     const currentDocument = props.mainState.currentDocument;
-    const hasData = currentDocument?.fileData !== undefined;
-    const data = useMemo(
-        () => base64ToBuffer(getBase64Data(currentDocument?.fileData as string ?? "")),
-        [currentDocument?.fileData]
-    );
-    const [resource, setResource] = useState<{ data: ReturnType<typeof base64ToBuffer>; url: string } | null>(null);
+    const fileData = currentDocument?.fileData;
+    const uri = currentDocument?.uri;
+    const [source, setSource] = useState({ fileData, uri, revision: 0 });
 
-    useEffect(() => {
-        if (!hasData) return;
-        const url = URL.createObjectURL(new Blob([data], { type: "application/pdf" }));
-        setResource({ data, url });
-        return () => URL.revokeObjectURL(url);
-    }, [data, hasData]);
+    // Scope page geometry, pending links, and observers to one loaded document.
+    if (source.fileData !== fileData || source.uri !== uri) {
+        setSource({ fileData, uri, revision: source.revision + 1 });
+        return null;
+    }
+    const pdfSource = fileData ?? uri;
+    if (!currentDocument || pdfSource === undefined) return null;
 
-    // Use the original URL so PDF.js can stream or request byte ranges directly.
-    // Some callers also supply in-memory data, which takes precedence.
-    const url = hasData ? (resource?.data === data ? resource.url : undefined) : currentDocument?.uri;
-    if (!currentDocument || !url) return null;
-    return <PdfViewer key={url} currentDocument={currentDocument} url={url} />;
+    return <PdfViewer key={source.revision} currentDocument={currentDocument} fileData={pdfSource} />;
 }
 
-function PdfViewer({ currentDocument, url }: {
+function PdfViewer({ currentDocument, fileData }: {
     currentDocument: NonNullable<DocRendererProps["mainState"]["currentDocument"]>;
-    url: string;
+    fileData: string | ArrayBuffer;
 }) {
+    // Pass loaded data directly so PDF.js does not fetch a blob URL through CSP.
+    // Keep the caller's buffer intact when PDF.js transfers its copy to a worker.
+    const pdfFile = useMemo(
+        () => typeof fileData === "string" ? fileData : fileData.slice(0),
+        [fileData]
+    );
     const onError = useContext(PreviewErrorContext);
+    const [loadError, setLoadError] = useState<string | null>(null);
+    const handleLoadError = (error: Error) => {
+        setLoadError(error.message);
+        onError?.();
+    };
     const containerRef = useRef<HTMLDivElement>(null);
     const pagesRef = useRef<HTMLDivElement>(null);
     const [pdf, setPdf] = useState<PDFDocumentProxy | null>(null);
@@ -113,14 +117,14 @@ function PdfViewer({ currentDocument, url }: {
 
     const measure = useCallback(() => {
         const container = containerRef.current;
-        if (!container) return;
+        if (!container?.clientWidth || !container.clientHeight) return;
         const pagesTop = pagesRef.current
             ? pagesRef.current.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop
             : 0;
         const next = {
             top: container.scrollTop - pagesTop,
             height: container.clientHeight,
-            width: Math.max(320, Math.floor(container.clientWidth - 32)),
+            width: Math.max(1, Math.floor(container.clientWidth - 32)),
         };
         // A taller viewport can clamp scrollTop even without changing page sizes.
         // Record that browser adjustment before its queued scroll event arrives.
@@ -159,7 +163,7 @@ function PdfViewer({ currentDocument, url }: {
         }
         const container = containerRef.current;
         const pages = pagesRef.current;
-        if (previous !== layout && previous.offsets.length && container && pages) {
+        if (previous !== layout && previous.offsets.length && container?.clientWidth && pages) {
             const pagesTop = pages.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop;
             container.scrollTop = pagesTop + getPdfAnchoredTop(previous, layout, previousTop);
             // Geometry can clamp this assignment at the prefix boundary. Its actual
@@ -240,7 +244,7 @@ function PdfViewer({ currentDocument, url }: {
                     </Button>
                 </Stack>
             }
-            contentSx={{ p: 0, minHeight: 480, overflow: "hidden" }}
+            contentSx={{ p: 0, overflow: "hidden" }}
         >
             <Stack
                 ref={containerRef}
@@ -249,7 +253,6 @@ function PdfViewer({ currentDocument, url }: {
                 sx={{
                     width: "100%",
                     height: "100%",
-                    minHeight: 480,
                     overflow: "auto",
                     overflowAnchor: "none",
                     "& > .react-pdf__Document": { flexShrink: 0 },
@@ -270,9 +273,7 @@ function PdfViewer({ currentDocument, url }: {
                     为降低内存占用，仅加载附近页面；⌘F / Ctrl+F 和跨页文本选择仅覆盖已加载页面。
                 </Typography>
                 <Document
-                    file={url}
-                    onSourceError={onError}
-                    onLoadError={onError}
+                    file={pdfFile}
                     onItemClick={jumpToPage}
                     loading={
                         <Box sx={{ py: 8, display: "grid", placeItems: "center" }}>
@@ -280,10 +281,12 @@ function PdfViewer({ currentDocument, url }: {
                         </Box>
                     }
                     error={
-                        <Typography color="error" sx={{ py: 4 }}>
-                            PDF 载入失败，请稍后重试。
+                        <Typography role="alert" color="error" sx={{ py: 4, px: 2 }}>
+                            PDF 载入失败{loadError ? `：${loadError}` : "，请关闭预览后重试。"}
                         </Typography>
                     }
+                    onLoadError={handleLoadError}
+                    onSourceError={handleLoadError}
                     onLoadSuccess={setPdf}
                 >
                     {ratios.length === 0 ? (
