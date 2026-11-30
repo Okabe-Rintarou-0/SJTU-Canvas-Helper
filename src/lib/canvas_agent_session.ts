@@ -128,7 +128,8 @@ function mergeReplay(
   return messages;
 }
 
-type RetiredAgentProvider = "codex-acp" | "antigravity";
+const retiredAgentProviders = ["codex-acp", "antigravity", "pi"] as const;
+type RetiredAgentProvider = typeof retiredAgentProviders[number];
 type StoredCanvasConversation = AgentConversation & { courseScope?: AgentReferenceScope | null };
 type StoredConversation = StoredCanvasConversation | { provider: RetiredAgentProvider };
 type StoredAgentPreferences = {
@@ -138,7 +139,7 @@ type StoredAgentPreferences = {
 };
 
 function isRetiredAgentProvider(provider: unknown): provider is RetiredAgentProvider {
-  return provider === "codex-acp" || provider === "antigravity";
+  return retiredAgentProviders.some((id) => id === provider);
 }
 
 function isConversation(value: unknown): value is StoredConversation {
@@ -320,8 +321,7 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
         if (saved.status === "fulfilled" && saved.value) {
           const { provider, canvasModelProfile } = saved.value;
           const options = { ...saved.value.options };
-          delete options["codex-acp"];
-          delete options.antigravity;
+          for (const id of retiredAgentProviders) delete options[id];
           this.preferences = { provider: isRetiredAgentProvider(provider) ? "canvas" : provider, options, canvasModelProfile };
           if (this.draft?.view.provider === "canvas") this.patch(this.draft, { canvasModelProfile: this.preferredCanvasModelProfile() });
           if (this.active === this.draft && !this.hasUnsentDraft()) this.openDraft(this.preferences.provider);

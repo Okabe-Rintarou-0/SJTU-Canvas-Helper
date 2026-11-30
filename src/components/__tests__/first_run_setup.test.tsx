@@ -22,7 +22,7 @@ beforeEach(() => {
   mocks.saveConfig.mockImplementation(async (next: AppConfig) => { config = structuredClone(next); });
   mocks.invoke.mockImplementation(async (command: string) => {
     if (command === "test_token") return { name: "测试同学" };
-    if (command === "list_external_agents") return ["codex", "pi"];
+    if (command === "list_external_agents") return ["codex", "grok-build"];
     return false;
   });
   mocks.validatePath.mockResolvedValue(undefined);
@@ -60,7 +60,7 @@ it("gates unconfigured pages, saves basics, allows skipping login and completes 
   fireEvent.click(screen.getByRole("button", { name: "跳过 AI 配置" }));
   await screen.findByText("检测到 2 个外部 Agent");
   expect(screen.getByRole("switch", { name: "Codex CLI" })).toBeChecked();
-  expect(screen.getByRole("switch", { name: "Pi" })).not.toBeChecked();
+  expect(screen.getByRole("switch", { name: "Grok Build" })).not.toBeChecked();
   expect(screen.getByRole("switch", { name: "OpenCode" })).toBeDisabled();
   expect(mocks.invoke).not.toHaveBeenCalledWith("probe_external_agent", expect.anything());
   expect(config.disabled_external_agents).toEqual(["opencode", "codex"]);
@@ -219,7 +219,7 @@ it("only saves requested Agent preferences after compatible connections are conf
     disabled_external_agents: ["codex"] };
   const invoke = mocks.invoke.getMockImplementation()!;
   mocks.invoke.mockImplementation(async (command: string, args?: { provider: string }) => {
-    if (command === "probe_external_agent") return args?.provider === "pi"
+    if (command === "probe_external_agent") return args?.provider === "grok-build"
       ? { version: "0.9.0", protocolVersion: 2, error: "未协商到 ACP v1。" }
       : { version: "1.0.0", protocolVersion: null, error: null };
     return invoke(command);
@@ -229,15 +229,15 @@ it("only saves requested Agent preferences after compatible connections are conf
   fireEvent.click(screen.getByRole("button", { name: "跳过 AI 配置" }));
   await screen.findByText("检测到 2 个外部 Agent");
   const codex = screen.getByRole("switch", { name: "Codex CLI" });
-  const pi = screen.getByRole("switch", { name: "Pi" });
+  const grok = screen.getByRole("switch", { name: "Grok Build" });
   expect(codex).not.toBeChecked();
   fireEvent.click(codex);
-  fireEvent.click(pi);
+  fireEvent.click(grok);
   expect(mocks.saveConfig).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "确认并继续" }));
   expect(await screen.findByText(/0\.9\.0.*未协商到 ACP v1/)).toBeVisible();
   expect(mocks.saveConfig).not.toHaveBeenCalled();
-  fireEvent.click(pi);
+  fireEvent.click(grok);
   fireEvent.click(screen.getByRole("button", { name: "确认并继续" }));
   await screen.findByRole("heading", { name: "准备好了，开始探索吧" });
   expect(config.disabled_external_agents).toEqual([]);

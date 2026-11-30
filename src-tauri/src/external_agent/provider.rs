@@ -9,16 +9,14 @@ pub(crate) enum Provider {
     #[serde(rename = "opencode")]
     OpenCode,
     Codex,
-    Pi,
     GrokBuild,
     ClaudeCode,
 }
 
 impl Provider {
-    pub(super) const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 4] = [
         Self::OpenCode,
         Self::Codex,
-        Self::Pi,
         Self::GrokBuild,
         Self::ClaudeCode,
     ];
@@ -55,7 +53,6 @@ impl Provider {
         match self {
             Self::OpenCode => "OpenCode",
             Self::Codex => "Codex CLI",
-            Self::Pi => "Pi",
             Self::GrokBuild => "Grok Build",
             Self::ClaudeCode => "Claude Agent",
         }
@@ -65,7 +62,6 @@ impl Provider {
         match self {
             Self::OpenCode => &["opencode"],
             Self::Codex => &["codex"],
-            Self::Pi => &["openma-pi-acp"],
             Self::GrokBuild => &["grok"],
             Self::ClaudeCode => &["claude-agent-acp"],
         }
@@ -118,7 +114,7 @@ impl Provider {
 
     pub(super) fn install_hint(self) -> String {
         let executables = self.executables().join(" / ");
-        let executable_kind = if matches!(self, Self::Pi | Self::ClaudeCode) {
+        let executable_kind = if self == Self::ClaudeCode {
             "ACP 适配器"
         } else {
             "CLI"
@@ -136,7 +132,6 @@ impl Provider {
                 // The --log-level values have different casing in OpenCode 1 and 2.
                 command.args(["--print-logs", "acp"]);
             }
-            Self::Pi => {}
             Self::ClaudeCode => {
                 command.arg("--hide-claude-auth");
             }

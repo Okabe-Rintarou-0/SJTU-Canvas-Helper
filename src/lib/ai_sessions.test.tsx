@@ -54,15 +54,15 @@ describe("Canvas Agent lifetime", () => {
     const put = (category: "history" | "state", key: string, value: unknown) =>
       dataMock.invoke({ account: "Default", request: { op: "put", category, collection, key, version: 1, value } });
     const updatedAt = "2026-10-08T00:00:00Z";
-    const providers = ["canvas", "codex", "codex-acp", "antigravity"];
+    const providers = ["canvas", "codex", "codex-acp", "antigravity", "pi"];
     await Promise.all(providers.map((provider) => put("history", provider, {
       id: provider, title: provider, provider, updatedAt,
       messages: [{ role: "user", id: "question", content: "上节课学了什么？", createdAt: updatedAt }],
     })));
     const codexOptions = { model: "gpt-other", effort: "high" };
     await put("state", "selection", {
-      provider: "antigravity",
-      options: { codex: codexOptions, "codex-acp": { model: "old", effort: null }, antigravity: null },
+      provider: "pi",
+      options: { codex: codexOptions, "codex-acp": { model: "old", effort: null }, antigravity: null, pi: null },
     });
 
     const session = new CanvasAgentSession();

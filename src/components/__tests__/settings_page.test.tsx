@@ -45,7 +45,7 @@ beforeEach(() => {
     if (command === "list_accounts") return ["Default", "Study"];
     if (command === "read_account_info") return { current_account: "Default" };
     if (command === "check_extra_login_status") return true;
-    if (command === "list_external_agents") return ["opencode", "codex", "pi"];
+    if (command === "list_external_agents") return ["opencode", "codex", "grok-build"];
     if (command === "probe_external_agent") return { version: "1.0.0", protocolVersion: 1, error: null };
     if (command === "get_raw_config") return JSON.stringify({ theme: "light" });
     if (command === "test_token") return { name: "测试用户" };
@@ -66,24 +66,24 @@ it("saves external Agent availability independently for each provider", async ()
   section("AI 与模型");
   const opencode = screen.getByRole("switch", { name: "OpenCode" });
   const codex = screen.getByRole("switch", { name: "Codex CLI" });
-  const pi = screen.getByRole("switch", { name: "Pi" });
+  const grok = screen.getByRole("switch", { name: "Grok Build" });
   await waitFor(() => expect(opencode).toBeEnabled());
   expect(opencode).toBeChecked();
   expect(codex).toBeChecked();
-  expect(pi).not.toBeChecked();
-  expect(screen.getByRole("switch", { name: "Grok Build" })).toBeDisabled();
+  expect(grok).not.toBeChecked();
+  expect(screen.getByRole("switch", { name: "Claude Agent" })).toBeDisabled();
   expect(screen.getByText("所有设置已同步")).toBeVisible();
   fireEvent.click(codex);
   expect(screen.getByText("修改尚未保存")).toBeVisible();
   fireEvent.click(codex);
   await waitFor(() => expect(screen.getByText("所有设置已同步")).toBeVisible());
   fireEvent.click(opencode);
-  fireEvent.click(pi);
-  await waitFor(() => expect(pi).toBeChecked());
+  fireEvent.click(grok);
+  await waitFor(() => expect(grok).toBeChecked());
   save();
   await waitFor(() => expect(mocks.saveConfig).toHaveBeenCalledWith(expect.objectContaining({
     disabled_external_agents: ["opencode"],
-    enabled_additional_external_agents: ["pi"],
+    enabled_additional_external_agents: ["grok-build"],
   })));
   expect(codex).toBeChecked();
 });
@@ -91,12 +91,12 @@ it("saves external Agent availability independently for each provider", async ()
 it("shows the installed Agent version and leaves an incompatible Agent disabled", async () => {
   await openSettings();
   section("AI 与模型");
-  const pi = screen.getByRole("switch", { name: "Pi" });
-  await waitFor(() => expect(pi).toBeEnabled());
+  const grok = screen.getByRole("switch", { name: "Grok Build" });
+  await waitFor(() => expect(grok).toBeEnabled());
   mocks.invoke.mockResolvedValueOnce({ version: "0.9.0", protocolVersion: 2, error: "未协商到 ACP v1。" });
-  fireEvent.click(pi);
+  fireEvent.click(grok);
   expect(await screen.findByText(/0\.9\.0.*未协商到 ACP v1/)).toBeVisible();
-  expect(pi).not.toBeChecked();
+  expect(grok).not.toBeChecked();
   expect(screen.getByText("所有设置已同步")).toBeVisible();
 });
 

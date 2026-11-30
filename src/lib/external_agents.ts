@@ -3,7 +3,6 @@ import type { AppConfig } from "./model";
 export const EXTERNAL_AGENT_NAMES = {
   opencode: "OpenCode",
   codex: "Codex CLI",
-  pi: "Pi",
   "grok-build": "Grok Build",
   "claude-code": "Claude Agent",
 } as const;

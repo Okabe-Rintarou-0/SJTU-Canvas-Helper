@@ -67,13 +67,10 @@ SJTU Canvas 小帮手基于 [Tauri](https://tauri.app/) 开发，助您更便捷
 | :--- | :--- | :--- |
 | OpenCode V1 / V2 | `opencode acp` | [OpenCode ACP](https://opencode.ai/docs/cli/acp/) |
 | Codex CLI | `codex app-server` | [Codex CLI](https://developers.openai.com/codex/cli) |
-| Pi | `openma-pi-acp` | [Pi ACP 适配器](https://github.com/openma-ai/pi-acp) |
 | Grok Build | `grok agent stdio` | [Grok Build ACP](https://docs.x.ai/build/cli/headless-scripting#ACP) |
 | Claude Agent | `claude-agent-acp` | [Claude Agent ACP 适配器](https://github.com/agentclientprotocol/claude-agent-acp) |
 
 **Claude Agent** 通过本机安装的 ACP 适配器运行。安装 `npm install -g @agentclientprotocol/claude-agent-acp` 会带入 Claude Agent SDK，也可使用适配器项目提供的独立发行包。本接入仅使用 API 凭据。使用 Claude Console 时，在启动本应用的环境中设置 `ANTHROPIC_API_KEY`。使用兼容的 HTTPS API 时，设置 `ANTHROPIC_BASE_URL` 与其 `ANTHROPIC_AUTH_TOKEN`。DeepSeek 的地址为 `https://api.deepseek.com/anthropic`，可按其说明将模型和默认模型别名配置为 `deepseek-flash`，然后从同一环境启动应用。[Anthropic 凭据条款](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) · [DeepSeek 接入说明](https://api-docs.deepseek.com/quick_start/agent_integrations/claude_code/)
-
-**Pi** 通过 `@openma/pi-acp` 接入，安装适配器时 npm 会安装它依赖的 Pi SDK。需要在终端独立使用 Pi 或通过 `pi` 的 `/login` 登录时，可另装 `@earendil-works/pi-coding-agent` CLI。使用 DeepSeek 时设置 `DEEPSEEK_API_KEY`，然后在 Pi 或 Agents 页面上 Pi 的模型菜单中选择 DeepSeek 模型。Pi 的原生工具由 Pi 自行执行。若要关闭文件和命令行等内置工具，可在 Pi 的 `settings.json` 中设置 `"defaultTools": []`，Canvas MCP 仍可使用。[Pi 的模型凭据说明](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/providers.md) · [Pi 的工具设置](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/settings.md#tools)
 
 若通过 npm 的自定义安装前缀安装 CLI，请把命令所在目录加入启动应用的环境的 `PATH`。Windows 上可在 PowerShell 中设置 `$env:Path = '<安装目录>;' + $env:Path` 后，从同一终端启动应用。
 

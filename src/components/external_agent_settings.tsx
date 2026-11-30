@@ -5,11 +5,6 @@ import type { AppConfig } from "../lib/model";
 import { useExternalAgentDetection } from "../lib/use_external_agent_detection";
 import AgentProviderIcon from "./agent_provider_icon";
 
-const ACP_ADAPTERS: Partial<Record<ExternalAgentProvider, string>> = {
-  pi: "openma-pi-acp",
-  "claude-code": "claude-agent-acp",
-};
-
 export function ExternalAgentOptions({ detection, isSelected, onToggle, busy, individualChecks = false }: {
   detection: ReturnType<typeof useExternalAgentDetection>;
   isSelected: (provider: ExternalAgentProvider) => boolean;
@@ -39,10 +34,9 @@ export function ExternalAgentOptions({ detection, isSelected, onToggle, busy, in
           const enabled = isSelected(provider);
           const result = probes[provider];
           const pending = result === "pending";
-          const adapter = individualChecks ? ACP_ADAPTERS[provider] : undefined;
           const status = [
             !installed ? "正在检测…" : scanError ? "安装状态未知" : available ? "已检测到" : "未检测到",
-            installed && !scanError && !available && adapter && `需要 ACP 适配器 ${adapter}`,
+            individualChecks && installed && !scanError && !available && provider === "claude-code" && "需要 ACP 适配器 claude-agent-acp",
             result && !pending && result.version,
             pending ? "正在检查连接协议…" : result
               ? result.error ?? (result.protocolVersion ? `ACP v${result.protocolVersion} 握手通过` : "app-server 握手通过")

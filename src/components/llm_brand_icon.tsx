@@ -15,7 +15,6 @@ import ollama from "@lobehub/icons-static-svg/icons/ollama.svg?url";
 import opencode from "@lobehub/icons-static-svg/icons/opencode.svg?url";
 import openai from "@lobehub/icons-static-svg/icons/openai.svg?url";
 import perplexity from "@lobehub/icons-static-svg/icons/perplexity-color.svg?url";
-import pi from "@lobehub/icons-static-svg/icons/pi.svg?url";
 import qwen from "@lobehub/icons-static-svg/icons/qwen-color.svg?url";
 import tencent from "@lobehub/icons-static-svg/icons/tencent-color.svg?url";
 import togetherai from "@lobehub/icons-static-svg/icons/together-color.svg?url";
@@ -40,7 +39,6 @@ const providerIcons: Record<string, { url: string; monochrome?: boolean }> = {
   opencode: { url: opencode, monochrome: true },
   openai: { url: openai, monochrome: true },
   perplexity: { url: perplexity },
-  pi: { url: pi, monochrome: true },
   qwen: { url: qwen },
   tencent: { url: tencent },
   togetherai: { url: togetherai },
