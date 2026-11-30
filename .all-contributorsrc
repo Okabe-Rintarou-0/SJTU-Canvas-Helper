@@ -63,7 +63,8 @@
       "avatar_url": "https://avatars.githubusercontent.com/u/191231288?v=4",
       "profile": "https://github.com/yingyx",
       "contributions": [
-        "code"
+        "code",
+        "maintenance"
       ]
     },
     {
@@ -71,6 +72,15 @@
       "name": "LY",
       "avatar_url": "https://avatars.githubusercontent.com/u/51789698?v=4",
       "profile": "https://young-lord.github.io",
+      "contributions": [
+        "code"
+      ]
+    },
+    {
+      "login": "arietidsz",
+      "name": "Arietids",
+      "avatar_url": "https://avatars.githubusercontent.com/u/69024461?v=4",
+      "profile": "http://arietids.net",
       "contributions": [
         "code"
       ]

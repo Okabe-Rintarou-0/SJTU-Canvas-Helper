@@ -18,10 +18,9 @@ import {
 } from "@mui/material";
 import { alpha, useTheme } from "@mui/material/styles";
 import { useEffect, useMemo, useRef } from "react";
-import Markdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 
 import BasicLayout from "../components/layout";
+import MarkdownContent from "../components/markdown_content";
 import { WorkspaceHero } from "../components/workspace_hero";
 import { useCourses } from "../lib/hooks";
 import { useAISession } from "../lib/ai_session_store";
@@ -90,6 +89,7 @@ function ChatBubble(message: CanvasAgentChatMessage) {
       <Box
         sx={{
           maxWidth: { xs: "100%", md: "78%" },
+          minWidth: 0,
           px: 2,
           py: 1.5,
           borderRadius: mine ? "22px 8px 22px 22px" : "8px 22px 22px 22px",
@@ -154,7 +154,7 @@ function ChatBubble(message: CanvasAgentChatMessage) {
               },
             }}
           >
-            <Markdown remarkPlugins={[remarkGfm]}>{message.content}</Markdown>
+            <MarkdownContent recoverWrappedMath={!mine}>{message.content}</MarkdownContent>
           </Box>
         )}
       </Box>
@@ -176,6 +176,7 @@ export default function CanvasAgentPage() {
   const setMaxTurns = (maxTurns: string) => canvasAgentSession.update({ maxTurns });
   const setMaxTokens = (maxTokens: string) => canvasAgentSession.update({ maxTokens });
   const bodyRef = useRef<HTMLDivElement>(null);
+  const shouldStickToBottomRef = useRef(true);
 
   const stats = useMemo(
     () => [
@@ -197,7 +198,9 @@ export default function CanvasAgentPage() {
   const canSend = input.trim().length > 0 && !loading && !changingAccount;
 
   useEffect(() => {
-    bodyRef.current?.scrollTo?.({ top: bodyRef.current.scrollHeight, behavior: "smooth" });
+    if (shouldStickToBottomRef.current) {
+      bodyRef.current?.scrollTo?.({ top: bodyRef.current.scrollHeight, behavior: "smooth" });
+    }
   }, [messages]);
 
   const sendMessage = canvasAgentSession.send;
@@ -207,6 +210,7 @@ export default function CanvasAgentPage() {
     if (!nextInput || loading || isAccountTransitioning()) {
       return;
     }
+    shouldStickToBottomRef.current = true;
     setInput("");
     await sendMessage(nextInput);
   };
@@ -356,6 +360,12 @@ export default function CanvasAgentPage() {
 
               <Box
                 ref={bodyRef}
+                role="log"
+                aria-label="Agent 对话"
+                onScroll={() => {
+                  const body = bodyRef.current;
+                  if (body) shouldStickToBottomRef.current = body.scrollHeight - body.scrollTop - body.clientHeight < 80;
+                }}
                 sx={{
                   px: { xs: 2, md: 3 },
                   py: 2.5,

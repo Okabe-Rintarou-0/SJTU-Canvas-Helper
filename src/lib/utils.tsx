@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import AudioFileRoundedIcon from "@mui/icons-material/AudioFileRounded";
+import { Box, LinearProgress, Stack, Typography } from "@mui/material";
 import DescriptionRoundedIcon from "@mui/icons-material/DescriptionRounded";
 import FolderZipRoundedIcon from "@mui/icons-material/FolderZipRounded";
 import ImageRoundedIcon from "@mui/icons-material/ImageRounded";
@@ -11,7 +12,7 @@ import TableChartRoundedIcon from "@mui/icons-material/TableChartRounded";
 import { relaunch } from '@tauri-apps/plugin-process';
 import { check } from "@tauri-apps/plugin-updater";
 import dayjs, { Dayjs } from "dayjs";
-import { decode } from "js-base64";
+import { toUint8Array } from "js-base64";
 import { getConfig } from "./config";
 import {
   Assignment,
@@ -48,6 +49,13 @@ export function formatDate(inputDate: Option<string>): string {
   return `${year}/${month}/${day} ${hours}:${minutes}`;
 }
 
+export function formatCompactDate(inputDate: Option<string>): string {
+  if (!inputDate) return "";
+  const date = dayjs(inputDate);
+  if (!date.isValid()) return "";
+  return date.format(date.isSame(dayjs(), "year") ? "M月D日 HH:mm" : "YYYY年M月D日 HH:mm");
+}
+
 export function sleep(time: number) {
   return new Promise((resolve) => setTimeout(resolve, time));
 }
@@ -65,7 +73,6 @@ export function base64ToBuffer(base64: string) {
 }
 
 const aliasMap: Record<string, string> = {
-  pptx: "ppt",
   cjs: "js",
   gitignore: "txt",
   mp4: "video/mp4",
@@ -75,7 +82,8 @@ const aliasMap: Record<string, string> = {
 };
 
 export async function getFileType(filename: string) {
-  const extension = filename.split(".").pop()?.toLowerCase() ?? "";
+  const dockerfile = /^dockerfile(?:\..+)?$/i.test(filename);
+  const extension = dockerfile ? "dockerfile" : filename.split(".").pop()?.toLowerCase() ?? "";
   const serveAsPlaintext = (await getConfig()).serve_as_plaintext.split(",");
   if (extension && aliasMap[extension]) {
     return aliasMap[extension];
@@ -113,7 +121,10 @@ export function decodeBase64Data(raw: string) {
   const base64 = getBase64Data(raw);
   let data;
   try {
-    data = decode(base64);
+    const bytes = toUint8Array(base64);
+    const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le"
+      : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : "utf-8";
+    data = new TextDecoder(encoding).decode(bytes);
   } catch (_) {
     data = raw;
   }
@@ -303,6 +314,19 @@ export async function checkForUpdates(
   onAvailabilityChange?: (version: string | null) => void
 ) {
   const messageKey = "checking";
+  const renderProgress = (percent: number) => (
+    <Stack spacing={0.75} sx={{ width: "100%" }}>
+      <Box sx={{ display: "flex", justifyContent: "space-between" }}>
+        <Typography variant="body2">正在更新…</Typography>
+        <Typography variant="body2">{percent}%</Typography>
+      </Box>
+      <LinearProgress
+        variant="determinate"
+        value={percent}
+        sx={{ height: 6, borderRadius: 999 }}
+      />
+    </Stack>
+  );
   let update: Awaited<ReturnType<typeof check>> | null = null;
 
   try {
@@ -312,18 +336,25 @@ export async function checkForUpdates(
       content: "检查中🚀...",
     });
     update = await check();
-    messageApi.destroy(messageKey);
     if (!update) {
+      messageApi.destroy(messageKey);
       onAvailabilityChange?.(null);
       messageApi.warning("已经是最新版，无需更新😁");
       return;
     }
 
     onAvailabilityChange?.(update.version);
-    messageApi.info(`发现新版本 v${update.version}，正在下载并安装…`);
 
     let downloaded = 0;
     let contentLength: undefined | number = 0;
+    const report = (percent: number) =>
+      messageApi.open({
+        key: messageKey,
+        type: "loading",
+        content: renderProgress(percent),
+        duration: 0,
+      });
+    report(0);
     // alternatively we could also call update.download() and update.install() separately
     await update.downloadAndInstall((event) => {
       switch (event.event) {
@@ -334,12 +365,17 @@ export async function checkForUpdates(
         case 'Progress':
           downloaded += event.data.chunkLength;
           console.log(`downloaded ${downloaded} from ${contentLength}`);
+          if (contentLength) {
+            report(Math.min(100, Math.floor((downloaded / contentLength) * 100)));
+          }
           break;
         case 'Finished':
           console.log('download finished');
           break;
-        }
-      });
+      }
+    });
+    messageApi.destroy(messageKey);
+    messageApi.success("更新完成，即将重启🚀");
     await relaunch();
   } catch (error) {
     logDiagnostic(LOG_LEVEL_ERROR, "frontend.updater.check_or_install", error);
@@ -354,17 +390,7 @@ export async function checkForUpdates(
   }
 }
 
-export function srtToVtt(srt: string) {
-  return (
-    "WEBVTT\n\n" +
-    srt
-      .replace(
-        /(\d+)\n(\d{2}:\d{2}:\d{2}),(\d{3}) --> (\d{2}:\d{2}:\d{2}),(\d{3})/g,
-        "$1\n$2.$3 --> $4.$5"
-      )
-      .replace(/\r/g, "")
-  );
-}
+export { srtToVtt } from "./subtitle_format";
 
 function detectExternalType(item: ModuleItem) {
   const supportedExt = [".pdf", ".doc", ".docx", ".pptx", ".txt", ".zip", ".7z", ".tar"];
@@ -399,5 +425,6 @@ export function moduleItem2File(item: ModuleItem): FileModel {
     size: 0,
     external_type: externalType,
     external_title: item.title,
+    canvas_url: item.html_url,
   } as FileModel;
 }

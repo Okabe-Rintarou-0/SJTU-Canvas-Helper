@@ -8,11 +8,15 @@ use crate::{
 };
 pub mod annual;
 pub mod basic;
+pub mod data;
+pub mod downloads;
+mod qrcode;
 pub mod cache;
 mod constants;
 pub mod jbox;
 pub mod video;
 pub mod video_library;
+mod video_artifacts;
 pub(crate) mod ppt;
 #[cfg(test)]
 mod ppt_audit;
@@ -141,6 +145,7 @@ mod test {
         app.download_video(
             &video.video_play_response_vo_list[0],
             "download.mp4",
+            None,
             |_| {},
         )
         .await?;

@@ -2,6 +2,8 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashMap;
 mod video_summary;
 pub use video_summary::*;
+mod subtitle_proofread;
+pub use subtitle_proofread::*;
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Course {
@@ -20,8 +22,16 @@ pub struct Course {
     pub teachers: Vec<Teacher>,
     #[serde(default)]
     pub term: Term,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_syllabus_body")]
     pub syllabus_body: String,
+}
+
+// Canvas uses null as well as an omitted/empty string for an unpublished syllabus.
+fn deserialize_syllabus_body<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -69,6 +79,8 @@ pub struct File {
     pub content_type: String,
     #[serde(default)]
     pub preview_url: Option<String>,
+    pub modified_at: Option<String>,
+    pub updated_at: Option<String>,
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -89,6 +101,7 @@ pub struct Folder {
     pub files_url: String,
     pub files_count: i64,
     pub folders_count: i64,
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -151,6 +164,9 @@ pub struct LlmApiKeyEntry {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
+    // Accounts configured before the setup wizard lack this flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onboarding_completed: Option<bool>,
     #[serde(default)]
     pub token: String,
     #[serde(default)]
@@ -200,6 +216,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub experimental_ppt_cleanup: bool,
     #[serde(default)]
+    pub experimental_video_topics: bool,
+    #[serde(default)]
     pub color_primary: Option<String>,
     #[serde(default)]
     pub mcp_enabled: bool,
@@ -216,6 +234,7 @@ fn default_mcp_port() -> u16 {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            onboarding_completed: None,
             token: Default::default(),
             save_path: Default::default(),
             account_type: Default::default(),
@@ -235,6 +254,7 @@ impl Default for AppConfig {
             compact_mode: Default::default(),
             experimental_task_center_only: false,
             experimental_ppt_cleanup: false,
+            experimental_video_topics: false,
             color_primary: Default::default(),
             mcp_enabled: Default::default(),
             mcp_port: 3100,
@@ -272,6 +292,22 @@ pub struct User {
     pub email: Option<String>,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CourseMember {
+    #[serde(flatten)]
+    pub user: User,
+    #[serde(default)]
+    pub enrollments: Option<Vec<CourseMembership>>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CourseMembership {
+    #[serde(rename = "type")]
+    pub enrollment_type: Option<String>,
+    pub role: Option<String>,
+    pub created_at: Option<String>,
+}
+
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LLMChatMessage {
     pub role: String,
@@ -299,6 +335,12 @@ pub struct FileChatStreamErrorPayload {
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Colors {
     pub custom_colors: HashMap<String, String>,
+}
+
+#[derive(Default, Serialize)]
+pub struct CalendarLockDates {
+    pub events: Vec<CalendarEvent>,
+    pub incomplete: bool,
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -807,6 +849,15 @@ pub struct QRCodeScanResult {
     pub contents: Vec<String>,
 }
 
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
+pub struct QRCodeScanReport {
+    pub results: Vec<QRCodeScanResult>,
+    pub total_files: usize,
+    pub image_files: usize,
+    pub scanned_images: usize,
+    pub failed_images: usize,
+}
+
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiscussionTopic {
     pub id: i64,
@@ -1145,10 +1196,16 @@ pub struct AnnualReport {
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CanvasVideoSubTitleResponseBody {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_nullable_subtitles")]
     pub after_assembly_list: Vec<CanvasVideoSubTitle>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_nullable_subtitles")]
     pub before_assembly_list: Vec<CanvasVideoSubTitle>,
+}
+
+fn deserialize_nullable_subtitles<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<CanvasVideoSubTitle>, D::Error> {
+    Ok(Option::<Vec<CanvasVideoSubTitle>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
