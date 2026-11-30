@@ -4,17 +4,16 @@ import {
   Box,
   Chip,
   InputAdornment,
-  Paper,
   TextField,
   Typography,
 } from "@mui/material";
 import { alpha, useTheme } from "@mui/material/styles";
-import { useMemo } from "react";
+import { memo, useMemo } from "react";
 
 import { Course } from "../lib/model";
 import { useWorkspacePopup } from "../lib/workspace_activity";
 
-export default function CourseSelect({
+export default memo(function CourseSelect({
   courses,
   disabled,
   onChange,
@@ -61,26 +60,26 @@ export default function CourseSelect({
     <Autocomplete
       {...popup}
       fullWidth
+      disableClearable={Boolean(selectedCourse)}
       disabled={disabled || !hasCourses}
       options={formattedCourses}
       value={selectedCourse}
-      onChange={(_, nextValue) => onChange?.(nextValue?.id ?? -1)}
+      onChange={(_, nextValue) => { if (nextValue) onChange?.(nextValue.id); }}
       getOptionLabel={(option) => option.name}
       isOptionEqualToValue={(option, currentValue) => option.id === currentValue.id}
       noOptionsText="暂无可用课程"
-      PaperComponent={(props) => (
-        <Paper
-          {...props}
-          sx={{
+      slotProps={{
+        paper: {
+          sx: {
             mt: 1,
             borderRadius: "14px",
             border: "1px solid",
             borderColor: "divider",
             boxShadow: "0 12px 32px rgba(15, 23, 42, 0.1)",
             overflow: "hidden",
-          }}
-        />
-      )}
+          },
+        },
+      }}
       renderOption={(props, option) => {
         const isTA = option.enrollments?.some(
           (enrollment) => enrollment.role === "TaEnrollment"
@@ -167,11 +166,7 @@ export default function CourseSelect({
         <TextField
           {...params}
           placeholder={hasCourses ? "请选择或搜索课程…" : "暂无可用课程"}
-          helperText={
-            selectedCourse
-              ? `当前已选：${selectedCourse.name.split(" | ")[0]}`
-              : "优先展示最近学期课程，支持按课程、学期和教师搜索。"
-          }
+          inputProps={{ ...params.inputProps, "aria-label": "课程" }}
           sx={{
             "& .MuiOutlinedInput-root": {
               minHeight: 56,
@@ -194,4 +189,4 @@ export default function CourseSelect({
       )}
     />
   );
-}
+});

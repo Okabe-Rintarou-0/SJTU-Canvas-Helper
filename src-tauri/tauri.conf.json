@@ -19,7 +19,7 @@
   },
   "productName": "SJTU Canvas Helper",
   "mainBinaryName": "SJTU Canvas Helper",
-  "version": "3.0.13",
+  "version": "3.0.14",
   "identifier": "com.okabe.sjtu.canvas",
   "plugins": {
     "updater": {
@@ -33,7 +33,7 @@
   },
   "app": {
     "security": {
-      "csp": "default-src 'self' http: https: data: blob: 'unsafe-eval' 'unsafe-inline'; connect-src 'self' http: https: ws: wss: wss://jaccount.sjtu.edu.cn"
+      "csp": "default-src 'self' http: https: data: blob: 'unsafe-eval' 'unsafe-inline'; connect-src 'self' blob: http: https: ws: wss: wss://jaccount.sjtu.edu.cn"
     },
     "windows": [
       {
