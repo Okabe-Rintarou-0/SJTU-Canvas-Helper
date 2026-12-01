@@ -28,7 +28,7 @@ mod progress;
 mod provider;
 mod provider_errors;
 mod subagent;
-use catalog::{AgentDetails, Catalog, OptionKind, ReplayMessage};
+use catalog::{AcpTextBoundary, AgentDetails, Catalog, OptionKind, ReplayMessage};
 use progress::{Activity, PlanStep, TurnProgress};
 pub(crate) use provider::Provider;
 use provider_errors::{OpenCodeDiagnostic, Problem};
@@ -812,6 +812,7 @@ impl Connection {
         loop {
             let id = self.send_request("session/load", settings.clone()).await?;
             let mut replay = Vec::new();
+            let mut boundary = AcpTextBoundary::default();
             let response = loop {
                 let frame = Self::read(&mut self.agent.output).await?;
                 if self.handle_client_request(&frame, None).await? {
@@ -822,7 +823,7 @@ impl Connection {
                 }
                 if frame["method"] == "session/update" && frame["params"]["sessionId"] == session_id
                 {
-                    ReplayMessage::push_acp(&mut replay, &frame["params"]["update"]);
+                    ReplayMessage::push_acp(&mut replay, &mut boundary, &frame["params"]["update"]);
                 }
             };
             // OpenCode 2 can answer ACP requests while it still imports V1 sessions.
@@ -1019,6 +1020,7 @@ impl Connection {
         let mut turn_id = None;
         let mut stopping = false;
         let mut last_item = None;
+        let mut acp_boundary = AcpTextBoundary::default();
         let mut interrupt_id = None;
         let output = &mut result.text;
         let mut progress =
@@ -1118,6 +1120,11 @@ impl Connection {
             match frame["method"].as_str() {
                 Some("session/update") if params["sessionId"] == self.conversation => {
                     let update = &params["update"];
+                    if update["sessionUpdate"] == "tool_call"
+                        && update.pointer("/_meta/opencode~1child-session").is_none()
+                    {
+                        acp_boundary.tool_started();
+                    }
                     if update["sessionUpdate"] == "config_option_update" {
                         self.catalog.read_acp(update);
                     }
@@ -1149,7 +1156,14 @@ impl Connection {
                     {
                         stream_error = None;
                         progress.writing();
-                        emit_text(events, output, update["content"]["text"].as_str());
+                        if let Some(text) = update["content"]["text"]
+                            .as_str()
+                            .filter(|text| !text.is_empty())
+                        {
+                            let separator = acp_boundary.separator(update, output, text);
+                            emit_text(events, output, Some(separator));
+                            emit_text(events, output, Some(text));
+                        }
                     } else if update["sessionUpdate"] == "agent_thought_chunk" {
                         stream_error = None;
                         let text = (update["content"]["type"] == "text")

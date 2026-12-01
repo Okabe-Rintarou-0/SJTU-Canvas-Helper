@@ -263,6 +263,34 @@ mod tests {
         );
         assert!(catalog.contains(OptionKind::Effort, "high"));
     }
+
+    #[test]
+    fn preserves_acp_text_blocks_after_tools_and_between_messages_on_replay() {
+        let update = |kind, id, text| json!({
+            "sessionUpdate": kind,
+            "messageId": id,
+            "content": {"type": "text", "text": text},
+        });
+        let mut messages = Vec::new();
+        let mut boundary = AcpTextBoundary::default();
+        for frame in [
+            update("user_message_chunk", "question", "Explain"),
+            update("agent_message_chunk", "one", "I'll "),
+            update("agent_message_chunk", "one", "look that up."),
+            json!({"sessionUpdate": "tool_call"}),
+            update("agent_message_chunk", "one", "## Overview\n"),
+            update("agent_message_chunk", "two", "\nDetails"),
+            update("user_message_chunk", "next", "Follow-up"),
+            update("agent_message_chunk", "three", "A new reply."),
+        ] {
+            ReplayMessage::push_acp(&mut messages, &mut boundary, &frame);
+        }
+        assert_eq!(
+            messages[1].content,
+            "I'll look that up.\n\n## Overview\n\nDetails"
+        );
+        assert_eq!(messages[3].content, "A new reply.");
+    }
 }
 
 #[derive(Serialize)]
@@ -284,6 +312,50 @@ pub(super) struct ReplayMessage {
     pub(super) content: String,
 }
 
+fn acp_message_id(update: &Value) -> Option<&str> {
+    update
+        .pointer("/_meta/opencode/message-id")
+        .or_else(|| update.get("messageId"))
+        .and_then(Value::as_str)
+}
+
+#[derive(Default)]
+pub(super) struct AcpTextBoundary {
+    message_id: Option<String>,
+    after_tool: bool,
+}
+
+impl AcpTextBoundary {
+    pub(super) fn tool_started(&mut self) {
+        self.after_tool = true;
+    }
+
+    pub(super) fn separator(&mut self, update: &Value, previous: &str, text: &str) -> &'static str {
+        let mut new_block = std::mem::take(&mut self.after_tool);
+        if let Some(id) = acp_message_id(update) {
+            if self.message_id.as_deref() != Some(id) {
+                new_block |= self.message_id.is_some();
+                self.message_id = Some(id.to_owned());
+            }
+        }
+        if previous.is_empty() || !new_block {
+            return "";
+        }
+        let line_breaks = previous
+            .bytes()
+            .rev()
+            .take(2)
+            .take_while(|&ch| ch == b'\n')
+            .count()
+            + text.bytes().take(2).take_while(|&ch| ch == b'\n').count();
+        match line_breaks {
+            0 => "\n\n",
+            1 => "\n",
+            _ => "",
+        }
+    }
+}
+
 impl ReplayMessage {
     pub(super) fn strip_canvas_prompt(messages: &mut [Self]) {
         for message in messages.iter_mut().filter(|message| message.role == "user") {
@@ -297,10 +369,17 @@ impl ReplayMessage {
         }
     }
 
-    pub(super) fn push_acp(messages: &mut Vec<Self>, update: &Value) {
+    pub(super) fn push_acp(messages: &mut Vec<Self>, boundary: &mut AcpTextBoundary, update: &Value) {
+        if update.pointer("/_meta/opencode~1child-session").is_some() {
+            return;
+        }
         let role = match update["sessionUpdate"].as_str() {
             Some("user_message_chunk") => "user",
             Some("agent_message_chunk") => "assistant",
+            Some("tool_call") => {
+                boundary.tool_started();
+                return;
+            }
             _ => return,
         };
         if update["content"]["type"] != "text" {
@@ -312,16 +391,23 @@ impl ReplayMessage {
         else {
             return;
         };
-        let native_id = update
-            .pointer("/_meta/opencode/message-id")
-            .or_else(|| update.get("messageId"))
-            .and_then(Value::as_str);
-        if let Some(previous) = messages
-            .last_mut()
-            .filter(|previous| previous.role == role && previous.native_id.as_deref() == native_id)
-        {
+        let native_id = acp_message_id(update);
+        if role == "user" {
+            *boundary = AcpTextBoundary::default();
+        }
+        if let Some(previous) = messages.last_mut().filter(|previous| {
+            previous.role == role
+                && (role == "assistant" || previous.native_id.as_deref() == native_id)
+        }) {
+            if role == "assistant" {
+                let separator = boundary.separator(update, &previous.content, content);
+                previous.content.push_str(separator);
+            }
             previous.content.push_str(content);
         } else {
+            if role == "assistant" {
+                boundary.separator(update, "", content);
+            }
             messages.push(Self {
                 native_id: native_id.map(str::to_owned),
                 role,
