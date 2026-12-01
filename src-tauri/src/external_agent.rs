@@ -399,12 +399,16 @@ pub(crate) async fn start_external_agent(
 pub(crate) async fn prepare_external_agent(id: String) -> Result<AgentDetails, String> {
     let session = session(&id).await?;
     session.provider.ensure_enabled().await?;
+    prepare_session(&session).await
+}
+
+async fn prepare_session(session: &Session) -> Result<AgentDetails, String> {
     let mut slot = session.connection.lock().await;
     if slot.is_none() {
         let connection = tokio::select! {
             biased;
             _ = session.closed.cancelled() => return Err("外部 Agent 会话已关闭。".to_owned()),
-            opened = time::timeout(START_TIMEOUT, Connection::open(&session)) => {
+            opened = time::timeout(START_TIMEOUT, Connection::open(session)) => {
                 opened.map_err(|_| "启动外部 Agent 超时。".to_owned())??
             }
         };
@@ -426,6 +430,14 @@ pub(crate) async fn set_external_agent_option(
 ) -> Result<AgentDetails, String> {
     let session = session(&id).await?;
     session.provider.ensure_enabled().await?;
+    set_session_option(&session, kind, value).await
+}
+
+async fn set_session_option(
+    session: &Session,
+    kind: OptionKind,
+    value: String,
+) -> Result<AgentDetails, String> {
     let _turn = session
         .turn
         .try_lock()
@@ -453,6 +465,25 @@ pub(crate) async fn prompt_external_agent(
 ) -> Result<TurnResult, String> {
     let session = session(&id).await?;
     session.provider.ensure_enabled().await?;
+    prompt_session(
+        &session,
+        prompt,
+        initial_metadata,
+        history_access,
+        recording_topic_keys,
+        on_event,
+    )
+    .await
+}
+
+async fn prompt_session(
+    session: &Session,
+    prompt: String,
+    initial_metadata: Option<InitialMetadata>,
+    history_access: Option<HistoryAccess>,
+    recording_topic_keys: Option<Vec<String>>,
+    on_event: Channel<Event>,
+) -> Result<TurnResult, String> {
     let _turn = session
         .turn
         .try_lock()
@@ -469,7 +500,7 @@ pub(crate) async fn prompt_external_agent(
             let opened = tokio::select! {
                 biased;
                 _ = stop.cancelled() => return Ok(true),
-                opened = time::timeout(START_TIMEOUT, Connection::open(&session)) => {
+                opened = time::timeout(START_TIMEOUT, Connection::open(session)) => {
                     opened.map_err(|_| "启动外部 Agent 超时。".to_owned())??
                 }
             };

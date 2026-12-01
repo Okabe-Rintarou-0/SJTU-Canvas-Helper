@@ -560,10 +560,13 @@ async fn connection(
     (workspace, session, connection)
 }
 
-async fn register(session: Arc<Session>, connection: Connection) -> String {
+async fn register(session: &Arc<Session>, connection: Connection) -> String {
     *session.connection.lock().await = Some(connection);
     let id = Uuid::new_v4().to_string();
-    SESSIONS.lock().await.insert(id.clone(), session);
+    SESSIONS
+        .lock()
+        .await
+        .insert(id.clone(), Arc::clone(session));
     id
 }
 
@@ -579,11 +582,11 @@ fn events() -> (Channel<Event>, Arc<StdMutex<Vec<Value>>>) {
     )
 }
 
-async fn prompt(id: &str, events: Channel<Event>) -> Result<TurnResult, String> {
+async fn prompt(session: &Session, events: Channel<Event>) -> Result<TurnResult, String> {
     time::timeout(
         Duration::from_secs(10),
-        prompt_external_agent(
-            id.to_owned(),
+        prompt_session(
+            session,
             "Read the example".to_owned(),
             None,
             None,
@@ -598,22 +601,22 @@ async fn prompt(id: &str, events: Channel<Event>) -> Result<TurnResult, String> 
 #[tokio::test]
 async fn acp_turns_keep_stream_sections_and_reject_unsolicited_permissions() {
     let (_directory, session, connection) = connection(Provider::OpenCode, "acp-new", false).await;
-    let id = register(session, connection.unwrap()).await;
-    let agent = prepare_external_agent(id.clone()).await.unwrap();
+    let id = register(&session, connection.unwrap()).await;
+    let agent = prepare_session(&session).await.unwrap();
     assert_eq!(agent.native_session_id, CONVERSATION);
     assert!(agent.terminal_command.contains("--session"));
     assert!(
-        set_external_agent_option(id.clone(), OptionKind::Model, "unsupported".into())
+        set_session_option(&session, OptionKind::Model, "unsupported".into())
             .await
             .is_err()
     );
-    let agent = set_external_agent_option(id.clone(), OptionKind::Effort, "high".into())
+    let agent = set_session_option(&session, OptionKind::Effort, "high".into())
         .await
         .unwrap();
     assert_eq!(agent.catalog.effort.as_deref(), Some("high"));
 
     let (channel, timeline) = events();
-    let result = prompt(&id, channel).await.unwrap();
+    let result = prompt(&session, channel).await.unwrap();
     assert_eq!(result.text, "Let me look.\n\n## Result");
     let activity = serde_json::to_value(result.activities).unwrap();
     assert!(activity
@@ -632,7 +635,7 @@ async fn acp_turns_keep_stream_sections_and_reject_unsolicited_permissions() {
         .iter()
         .any(|event| event["type"] == "subagent"));
     assert_eq!(
-        prepare_external_agent(id.clone())
+        prepare_session(&session)
             .await
             .unwrap()
             .catalog
@@ -641,12 +644,12 @@ async fn acp_turns_keep_stream_sections_and_reject_unsolicited_permissions() {
         Some("low")
     );
 
-    let stopped = serde_json::to_value(prompt(&id, events().0).await.unwrap()).unwrap();
+    let stopped = serde_json::to_value(prompt(&session, events().0).await.unwrap()).unwrap();
     assert_eq!(stopped["stopSource"], "agent");
     assert_eq!(stopped["sessionEnded"], false);
-    let error = prompt(&id, events().0).await.err().unwrap();
+    let error = prompt(&session, events().0).await.err().unwrap();
     assert_eq!(error, "Fixture rejected [redacted]");
-    assert!(prepare_external_agent(id.clone()).await.is_err());
+    assert!(prepare_session(&session).await.is_err());
     close_external_agent(id).await;
 }
 
@@ -654,17 +657,13 @@ async fn acp_turns_keep_stream_sections_and_reject_unsolicited_permissions() {
 async fn opencode_resume_retries_migration_and_replays_messages_once() {
     let (_directory, session, connection) =
         connection(Provider::OpenCode, "acp-resume", true).await;
-    let id = register(session, connection.unwrap()).await;
-    let opened = prepare_external_agent(id.clone()).await.unwrap();
+    let id = register(&session, connection.unwrap()).await;
+    let opened = prepare_session(&session).await.unwrap();
     let replay = serde_json::to_value(opened.replay).unwrap();
     assert_eq!(replay[0]["content"], "Show the first example");
     assert_eq!(replay[1]["content"], "First example");
-    assert!(prepare_external_agent(id.clone())
-        .await
-        .unwrap()
-        .replay
-        .is_none());
-    let selected = set_external_agent_option(id.clone(), OptionKind::Model, "demo/second".into())
+    assert!(prepare_session(&session).await.unwrap().replay.is_none());
+    let selected = set_session_option(&session, OptionKind::Model, "demo/second".into())
         .await
         .unwrap();
     assert_eq!(selected.catalog.model.as_deref(), Some("demo/second"));
@@ -674,15 +673,15 @@ async fn opencode_resume_retries_migration_and_replays_messages_once() {
 #[tokio::test]
 async fn codex_turns_keep_reasoning_summaries_and_interrupt_the_active_turn() {
     let (_directory, session, connection) = connection(Provider::Codex, "codex-new", false).await;
-    let id = register(session, connection.unwrap()).await;
-    let model = set_external_agent_option(id.clone(), OptionKind::Model, "other".into())
+    let id = register(&session, connection.unwrap()).await;
+    let model = set_session_option(&session, OptionKind::Model, "other".into())
         .await
         .unwrap();
     assert_eq!(model.catalog.model.as_deref(), Some("other"));
-    set_external_agent_option(id.clone(), OptionKind::Effort, "high".into())
+    set_session_option(&session, OptionKind::Effort, "high".into())
         .await
         .unwrap();
-    let answer = prompt(&id, events().0).await.unwrap();
+    let answer = prompt(&session, events().0).await.unwrap();
     assert_eq!(answer.text, "First chunk.\n\nSecond chunk.");
     let reasoning: Vec<_> = answer
         .activities
@@ -703,7 +702,7 @@ async fn codex_turns_keep_reasoning_summaries_and_interrupt_the_active_turn() {
         }
         Ok(())
     });
-    let (stopped, ()) = tokio::join!(prompt(&id, channel), async {
+    let (stopped, ()) = tokio::join!(prompt(&session, channel), async {
         time::timeout(Duration::from_secs(10), first_output.cancelled())
             .await
             .unwrap();
@@ -713,7 +712,7 @@ async fn codex_turns_keep_reasoning_summaries_and_interrupt_the_active_turn() {
     assert_eq!(stopped["text"], "Partial.");
     assert_eq!(stopped["stopSource"], "app");
     assert_eq!(stopped["sessionEnded"], true);
-    assert!(prepare_external_agent(id.clone()).await.is_err());
+    assert!(prepare_session(&session).await.is_err());
     close_external_agent(id).await;
 }
 
@@ -823,9 +822,9 @@ async fn claude_gateway_uses_only_api_credentials_and_canvas_permissions() {
 #[tokio::test]
 async fn external_turn_reports_mcp_activity_and_applies_only_authorized_artifacts() {
     let (_directory, session, connection) = connection(Provider::OpenCode, "acp-mcp", false).await;
-    let id = register(session, connection.unwrap()).await;
+    let id = register(&session, connection.unwrap()).await;
     let (channel, timeline) = events();
-    let reply = prompt(&id, channel).await.unwrap();
+    let reply = prompt(&session, channel).await.unwrap();
     assert_eq!(reply.text, "Sources checked.");
     let reply = serde_json::to_value(reply).unwrap();
     assert_eq!(reply["artifacts"]["update"]["title"], "Example comparison");
