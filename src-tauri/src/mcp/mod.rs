@@ -167,7 +167,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "List classroom recordings for a Canvas course or Video Space teaching class. Each result includes a recording_key to use with subtitle and OCR tools.",
+        description = "List classroom recordings for a Canvas course or Video Space teaching class. Each result includes a recording_key to use with the timeline, subtitle, and OCR tools.",
         annotations(read_only_hint = true)
     )]
     async fn list_course_videos(&self, Parameters(args): Parameters<VideoListArgs>) -> Result<CallToolResult, ErrorData> {
@@ -188,6 +188,15 @@ impl McpServer {
     )]
     async fn get_course_video_ocr(&self, Parameters(args): Parameters<VideoMaterialArgs>) -> Result<CallToolResult, ErrorData> {
         APP.agent_recording_ocr(args.course.scope()?, &args.recording_key, args.offset, args.time_window()?)
+            .await.map(tool_json).map_err(internal)
+    }
+
+    #[tool(
+        description = "Read the best available subtitles and slide OCR interleaved by time for one classroom recording. Prefer this when using both sources. Optionally pass start_ms and end_ms to read a window, including the preceding slide, and continue with next_offset using the same window. Cite entries with time_ms and never invent timestamps for untimed OCR. If subtitle_source is null, use get_course_video_subtitles to check for a saved untimed transcript or transcription availability.",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_course_video_timeline(&self, Parameters(args): Parameters<VideoMaterialArgs>) -> Result<CallToolResult, ErrorData> {
+        APP.agent_recording_timeline(args.course.scope()?, &args.recording_key, args.offset, args.time_window()?)
             .await.map(tool_json).map_err(internal)
     }
 
@@ -782,6 +791,7 @@ mod tests {
         assert!(schema("list_video_space_courses").is_some());
         assert!(schema("list_course_videos").is_some());
         assert!(schema("get_course_video_ocr").is_some());
+        assert_eq!(tools.iter().find(|tool| tool["name"] == "get_course_video_timeline").unwrap()["annotations"]["readOnlyHint"], true);
         assert_eq!(schema("get_course_video_subtitles").unwrap()["required"], json!(["recording_key"]));
         assert_eq!(tools.iter().find(|tool| tool["name"] == "transcribe_course_video").unwrap()["annotations"]["readOnlyHint"], false);
         assert_eq!(schema(presentation::METADATA_TOOL).unwrap()["additionalProperties"], false);

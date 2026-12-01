@@ -169,6 +169,7 @@ register_learning_tools!(
     list_course_videos,
     get_course_video_subtitles,
     get_course_video_ocr,
+    get_course_video_timeline,
     transcribe_course_video,
 );
 
@@ -187,7 +188,7 @@ mod tests {
         assert!(args(None, None).time_window().unwrap().is_none());
         assert_eq!(args(Some(0), Some(90_000)).time_window().unwrap(), Some(0..=90_000));
         assert!(args(Some(100), Some(50)).time_window().is_err());
-        for name in ["get_course_video_subtitles", "get_course_video_ocr"] {
+        for name in ["get_course_video_subtitles", "get_course_video_ocr", "get_course_video_timeline"] {
             let schema = McpServer.get_tool(name).unwrap().input_schema;
             assert!(schema["properties"]["start_ms"].is_object());
             assert!(schema["properties"]["end_ms"].is_object());

@@ -197,7 +197,7 @@ pub(crate) fn annotate(name: &str, input: &Value, output: &mut Value) -> Vec<Age
                 );
             }
         }
-        "get_course_video_subtitles" | "transcribe_course_video" | "get_course_video_ocr" => {
+        "get_course_video_subtitles" | "transcribe_course_video" | "get_course_video_ocr" | "get_course_video_timeline" => {
             let Some((scope, key)) = Scope::from_input(input).zip(output["recording_key"].as_str())
             else {
                 return refs;
@@ -205,7 +205,7 @@ pub(crate) fn annotate(name: &str, input: &Value, output: &mut Value) -> Vec<Age
             let key = key.to_owned();
             let title = output["title"].as_str().unwrap_or("课堂录像").to_owned();
             let ocr = name == "get_course_video_ocr";
-            if let Some(entries) = output[if ocr { "slides" } else { "cues" }].as_array_mut() {
+            if let Some(entries) = output.get_mut(if ocr { "slides" } else { "cues" }).and_then(Value::as_array_mut) {
                 for entry in entries {
                     let time_ms = if ocr {
                         entry["time_seconds"]
@@ -246,6 +246,7 @@ pub(crate) fn annotate_text(name: &str, input: &Value, text: &mut String) -> Vec
             | "get_course_video_subtitles"
             | "transcribe_course_video"
             | "get_course_video_ocr"
+            | "get_course_video_timeline"
     ) {
         return Vec::new();
     }
@@ -335,6 +336,12 @@ mod tests {
                 json!({"slides": [{"time_seconds": 16, "text": "幻灯片"}]}),
                 Some(16000),
                 "slides",
+            ),
+            (
+                "get_course_video_timeline",
+                json!({"entries": [{"kind": "subtitle", "time_ms": 1456, "text": "字幕"}]}),
+                Some(1456),
+                "entries",
             ),
             (
                 "transcribe_course_video",

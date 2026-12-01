@@ -59,6 +59,7 @@ impl ToolActivity {
             "list_course_videos" => "列出课堂录像",
             "get_course_video_subtitles" => "读取课堂录像字幕",
             "get_course_video_ocr" => "读取课堂录像 OCR",
+            "get_course_video_timeline" => "读取课堂字幕与 OCR 时间线",
             "transcribe_course_video" => "转录课堂录像音频",
             "get_me" => "读取个人资料",
             "list_course_assignments" => "读取课程作业",
