@@ -91,11 +91,6 @@ export function summaryCourseKey(namespace: string): string | undefined {
   return videoCourseKey(canvasId, teachingClassId);
 }
 
-export function summaryCourseName(namespace: string) {
-  const value = summaryNamespaceParts(namespace)?.[3];
-  return typeof value === "string" ? value : undefined;
-}
-
 const migrations = new Map<string, Promise<void>>();
 /** Import only this account, without replacing newer disk records. Remove each
  * legacy entry only after its complete context has been durably acknowledged.

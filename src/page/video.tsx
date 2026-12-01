@@ -26,6 +26,7 @@ import VideoLearningWorkspace from "../components/video_learning_workspace";
 import VideoSummaryScope from "../components/video_summary_scope";
 import { useCourses, useConfigSelector } from "../lib/hooks";
 import { useAISession } from "../lib/ai_session_store";
+import { VIDEO_SUMMARY_REQUEST } from "../lib/agent_summaries";
 import { canvasAgentSession } from "../lib/canvas_agent_session";
 import { useAppMessage } from "../lib/message";
 import { compareVideoCourses, loadVideoCourse, mergeVideoCourses, videoCourseKey } from "../lib/video_courses";
@@ -459,8 +460,8 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
       });
     });
     if (!references.length) { messageApi.info("当前选择没有可引用的录像"); return; }
-    agentDock.showPrefilledDraft("总结所附课堂录像。", references, selectedCourse?.canvasId, {
-      draftInstruction: summaryPrompt.trim() || undefined, draftGenerateVideoTopics: generateTopics,
+    agentDock.showPrefilledDraft(VIDEO_SUMMARY_REQUEST, references, selectedCourse?.canvasId, {
+      summaryKind: "videoSummary", draftInstruction: summaryPrompt.trim() || undefined, draftGenerateVideoTopics: generateTopics,
     });
   };
   const videoAction = (label: string, icon: ReactNode, onClick: () => void, disabled = false) => (

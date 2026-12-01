@@ -172,12 +172,12 @@ it("resumes a legacy saved classroom summary from Canvas Agent with its original
     courseScope: { source: "videoSpace", id: 89 },
   }]));
   render(<MemoryRouter><CanvasAgentPage /></MemoryRouter>);
-  const summary = await screen.findByRole("button", { name: /08:55.*课堂总结/ });
+  const summary = await screen.findByRole("button", { name: "原来的第二小节 · 课堂总结" });
   const canvasGroup = screen.getByRole("button", { name: /测试课程 · 2026-2027 秋/ });
   const unbound = screen.getByRole("button", { name: "未绑定课程" });
   expect(document.getElementById(canvasGroup.getAttribute("aria-controls")!)).toContainElement(summary);
   expect(document.getElementById(canvasGroup.getAttribute("aria-controls")!))
-    .toContainElement(screen.getByRole("button", { name: /08:00–10:35.*课堂总结/ }));
+    .toContainElement(screen.getByRole("button", { name: "3 小节 · 课堂总结" }));
   expect(document.getElementById(unbound.getAttribute("aria-controls")!))
     .toContainElement(screen.getByRole("button", { name: "仅视频空间的总结 · 课堂总结" }));
   fireEvent.click(summary);
@@ -565,6 +565,8 @@ describe("video library workflows", () => {
     await beginSummary();
     await screen.findByText(/整堂课总结/);
     expect(screen.getByRole("log", { name: "Agent 对话" })).toHaveTextContent("整堂课总结");
+    const history = canvasAgentSession.getSnapshot();
+    expect(history.conversations.find(({ id }) => id === history.currentId)).toMatchObject({ summaryKind: "videoSummary" });
     const initial = mocks.invoke.mock.calls.find(([command]) => command === "canvas_agent_chat")![1];
     expect(initial).not.toHaveProperty("task");
     expect(initial).not.toHaveProperty("options");

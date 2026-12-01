@@ -6,9 +6,9 @@ import { isAccountTransitioning } from "./account_transition";
 import { canvasReferenceCourseId, isCourseScope, referenceAttachmentKey, referencePrompt,
   storedCanvasCourseId, type AgentReference, type AgentReferenceScope } from "./agent_references";
 import { EXTERNAL_AGENT_NAMES, isExternalAgentProvider, type ExternalAgentProvider } from "./external_agents";
-import { isVideoSummaryPlaceholder, videoSummaryFallbackTitle, videoSummaryId, videoSummaryReferences, type FileSummaryReference } from "./agent_summaries";
+import { videoSummaryId, videoSummaryReferences, type FileSummaryReference } from "./agent_summaries";
 import { validConversationUpdate, type AgentArtifacts, type InitialMetadata } from "./agent_presentation";
-import { deleteSummaryCache, readSummaryCache, summaryAccount, summaryCourseIds, summaryCourseName, videoSummaryHistory, writeSummaryCache, type VideoSummaryCache } from "./video_summary_cache";
+import { deleteSummaryCache, readSummaryCache, summaryAccount, summaryCourseIds, videoSummaryHistory, writeSummaryCache, type VideoSummaryCache } from "./video_summary_cache";
 import { RECORDING_TOPIC_PROMPT } from "./video_summary_prompt";
 import { validVideoTopic, videoTopicIndex } from "./video_topics";
 
@@ -31,7 +31,7 @@ type Choice = { value: string; label: string; group?: { id: string; label: strin
 type AgentOptions = { model: string | null; effort: string | null };
 type AgentPreferences = { provider: AgentProvider; options: Partial<Record<ExternalAgentProvider, AgentOptions>>;
   canvasModelProfile?: string | null };
-export type PrefilledDraftOptions = { draftInstruction?: string; draftGenerateVideoTopics?: boolean };
+export type PrefilledDraftOptions = { draftInstruction?: string; draftGenerateVideoTopics?: boolean; summaryKind?: "videoSummary" };
 
 export interface ReplyProgress {
   startedAt: number;
@@ -58,6 +58,7 @@ export interface AgentConversation {
   nativeSessionId?: string;
   canvasModelProfile?: string | null;
   fileSummary?: FileSummaryReference;
+  summaryKind?: "videoSummary";
   videoSummaryKey?: string;
   videoSummaryNamespace?: string;
   messages: CanvasAgentChatMessage[];
@@ -253,6 +254,7 @@ function createConversationView(provider: AgentProvider, conversation?: AgentCon
 interface ConversationRuntime {
   view: ConversationView;
   epoch: number;
+  summaryKind?: "videoSummary";
   disposed?: boolean;
   externalId?: string;
   connectionTask?: Promise<{ id: string; replay?: CanvasAgentChatMessage[] } | undefined>;
@@ -659,7 +661,8 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
     }
     const view = createConversationView(provider);
     if (provider === "canvas") view.canvasModelProfile = this.preferredCanvasModelProfile();
-    if (!previous && initial) Object.assign(view, initial);
+    const { summaryKind, ...draft } = initial ?? {};
+    if (!previous && initial) Object.assign(view, draft);
     if (previous) {
       view.input = previous.view.input;
       view.draftReferences = previous.view.draftReferences;
@@ -669,7 +672,7 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
       previous.disposed = true;
       this.closeExternalSession(previous);
     }
-    const runtime = { view, epoch: this.generation, draftKey };
+    const runtime = { view, epoch: this.generation, draftKey, summaryKind: previous?.summaryKind ?? summaryKind };
     if (draftKey) this.prefilledDrafts.set(draftKey, runtime);
     else this.draft = runtime;
     if (previous && this.sidebarRuntime === previous) this.sidebarRuntime = runtime;
@@ -977,6 +980,7 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
       provider, updatedAt: user.createdAt, messages: [],
       courseId: runtime.view.draftCourseId,
       ...(provider === "canvas" && { canvasModelProfile }),
+      ...(runtime.summaryKind && { summaryKind: runtime.summaryKind }),
     };
     this.runtimes.set(conversation.id, runtime);
     if (runtime === this.draft) this.draft = undefined;
@@ -1180,13 +1184,7 @@ function restoreSourceReferences(messages: CanvasAgentChatMessage[], references:
 
 function videoConversation(entry: VideoSummaryCache): AgentConversation {
   const courseId = storedCanvasCourseId(entry, summaryCourseIds(entry.namespace).canvasId ?? null);
-  const courseName = summaryCourseName(entry.namespace) ?? "课程";
-  const firstScope = entry.scopes[0];
-  const sections = entry.scopes.reduce((count, scope) => count + scope.videos.length, 0);
-  const oldLabel = entry.scopes.length === 1 ? firstScope.title : firstScope && `${firstScope.title} 等 ${sections} 小节`;
-  const title = isVideoSummaryPlaceholder(entry.title, courseName) || (oldLabel && entry.title === `${courseName} · ${oldLabel}`)
-    ? videoSummaryFallbackTitle(entry.scopes) : entry.title;
-  return { id: videoSummaryId(entry.key), videoSummaryKey: entry.key, title, provider: entry.provider ?? "canvas",
+  return { id: videoSummaryId(entry.key), videoSummaryKey: entry.key, title: entry.title, provider: entry.provider ?? "canvas",
     nativeSessionId: entry.nativeSessionId,
     videoSummaryNamespace: entry.namespace, courseId, canvasModelProfile: entry.canvasModelProfile,
     updatedAt: entry.savedAt, messages: restoreSourceReferences(entry.messages,
