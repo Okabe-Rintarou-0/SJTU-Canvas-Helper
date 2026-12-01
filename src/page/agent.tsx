@@ -11,6 +11,7 @@ import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
 import AttachFileRoundedIcon from "@mui/icons-material/AttachFileRounded";
 import ChatBubbleOutlineRoundedIcon from "@mui/icons-material/ChatBubbleOutlineRounded";
 import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
+import ContentCopyOutlinedIcon from "@mui/icons-material/ContentCopyOutlined";
 import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
 import SchoolOutlinedIcon from "@mui/icons-material/SchoolOutlined";
 import MemoryRoundedIcon from "@mui/icons-material/MemoryRounded";
@@ -174,6 +175,24 @@ function MessageReferences({ references, onOpenReference, afterText = false }: {
   </Stack>;
 }
 
+function CopyReplyButton({ content }: { content: string }) {
+  const [notify] = useAppMessage();
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(content);
+      notify.success("回复已复制");
+    } catch {
+      notify.error("无法复制回复");
+    }
+  };
+  return <Tooltip title="复制回复">
+    <IconButton size="small" aria-label="复制回复" onClick={() => void copy()} sx={{ mt: 0.5, color: "text.secondary" }}>
+      <ContentCopyOutlinedIcon sx={{ fontSize: 16 }} />
+    </IconButton>
+  </Tooltip>;
+}
+
 const Message = memo(function Message({ message, progress, canStop, onOpenReference,
   proposedCourseName, changesDisabled, onResolveUpdate }: {
   message: CanvasAgentChatMessage; progress?: ReplyProgress; canStop: boolean;
@@ -221,6 +240,7 @@ const Message = memo(function Message({ message, progress, canStop, onOpenRefere
             : message.stopSource === "agent" ? "Agent 中断了本次回复。" : "已停止回答。"}
         </Typography>
       )}
+      {!message.pending && message.content.trim() && <CopyReplyButton content={message.content} />}
       {message.pending && progress && <ReplyActivity progress={progress} canStop={canStop} />}
     </Box>
   );

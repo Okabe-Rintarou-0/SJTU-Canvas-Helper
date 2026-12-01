@@ -157,6 +157,24 @@ it("shows a delegated task's result inside its own activity", async () => {
   expect(screen.getByText("作业周五截止")).toBeVisible();
 });
 
+it("copies the final reply as Markdown", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  const reply = { id: "reply", role: "assistant" as const, content: "**整理后的回复**", createdAt: "2026-11-20T10:00:00Z" };
+  try {
+    canvasAgentSession.update({ messages: [{ ...reply, pending: true }] });
+    await act(async () => { render(<CanvasAgentPage />); });
+    expect(screen.queryByRole("button", { name: "复制回复" })).not.toBeInTheDocument();
+    act(() => canvasAgentSession.update({ messages: [reply] }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "复制回复" })); });
+    expect(writeText).toHaveBeenCalledWith(reply.content);
+  } finally {
+    if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  }
+});
+
 it("renders a completed Mermaid block and leaves its source accessible", async () => {
   const source = "flowchart TD\n  A --> B";
   const message = { id: "diagram", role: "assistant" as const, content: `\`\`\`mermaid\n${source}\n\`\`\``, createdAt: "2026-11-28" };
