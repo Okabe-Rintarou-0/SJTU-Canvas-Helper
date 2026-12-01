@@ -30,7 +30,7 @@ mod provider_errors;
 mod subagent;
 #[cfg(test)]
 mod protocol_tests;
-use catalog::{AcpTextBoundary, AgentDetails, Catalog, OptionKind, ReplayMessage};
+use catalog::{AcpTextBoundary, AgentDetails, Catalog, OptionKind};
 use progress::{Activity, PlanStep, TurnProgress};
 pub(crate) use provider::Provider;
 use provider_errors::{OpenCodeDiagnostic, Problem};
@@ -414,12 +414,7 @@ async fn prepare_session(session: &Session) -> Result<AgentDetails, String> {
         };
         *slot = Some(connection);
     }
-    let connection = slot.as_mut().expect("connection just opened");
-    let mut replay = connection.replay.take();
-    if let Some(replay) = &mut replay {
-        ReplayMessage::strip_canvas_prompt(replay);
-    }
-    Ok(connection.details(replay))
+    Ok(slot.as_ref().expect("connection just opened").details())
 }
 
 #[tauri::command]
@@ -449,7 +444,7 @@ async fn set_session_option(
         _ = session.closed.cancelled() => Err("外部 Agent 会话已关闭。".to_owned()),
         selection = time::timeout(START_TIMEOUT, connection.set_option(kind, value)) => {
             selection.map_err(|_| "更新 Agent 选项超时。".to_owned())??;
-            Ok(connection.details(None))
+            Ok(connection.details())
         }
     }
 }
@@ -669,7 +664,6 @@ struct Connection {
     conversation: String,
     mcp: AgentMcp,
     catalog: Catalog,
-    replay: Option<Vec<ReplayMessage>>,
     terminal_command: String,
 }
 
@@ -697,7 +691,6 @@ impl Connection {
             conversation: String::new(),
             mcp,
             catalog: Catalog::default(),
-            replay: None,
             terminal_command: String::new(),
         };
         let capabilities = connection
@@ -729,8 +722,7 @@ impl Connection {
             }
             let (info, native_id) = if let Some(id) = &session.native_session_id {
                 settings["sessionId"] = json!(id);
-                let (info, replay) = connection.load_acp(settings, id, opencode_v2).await?;
-                connection.replay = Some(replay);
+                let info = connection.load_acp(settings, opencode_v2).await?;
                 (info, Some(id.clone()))
             } else {
                 let info = connection.request("session/new", settings).await?;
@@ -786,9 +778,7 @@ impl Connection {
                 }
                 settings["threadId"] = json!(id);
                 settings["excludeTurns"] = json!(true);
-                let opened = connection.request("thread/resume", settings).await?;
-                connection.replay = Some(connection.read_codex_history(id).await?);
-                opened
+                connection.request("thread/resume", settings).await?
             } else {
                 settings["ephemeral"] = json!(false);
                 connection.request("thread/start", settings).await?
@@ -802,11 +792,10 @@ impl Connection {
         Ok(connection)
     }
 
-    fn details(&self, replay: Option<Vec<ReplayMessage>>) -> AgentDetails {
+    fn details(&self) -> AgentDetails {
         AgentDetails {
             native_session_id: self.conversation.clone(),
             catalog: self.catalog.clone(),
-            replay,
             terminal_command: self.terminal_command.clone(),
         }
     }
@@ -846,14 +835,11 @@ impl Connection {
     async fn load_acp(
         &mut self,
         settings: Value,
-        session_id: &str,
         wait_for_migration: bool,
-    ) -> Result<(Value, Vec<ReplayMessage>), String> {
+    ) -> Result<Value, String> {
         let mut delays = [300, 900, 3000, 5000].into_iter();
         loop {
             let id = self.send_request("session/load", settings.clone()).await?;
-            let mut replay = Vec::new();
-            let mut boundary = AcpTextBoundary::default();
             let response = loop {
                 let frame = Self::read(&mut self.agent.output).await?;
                 if self.handle_client_request(&frame, None).await? {
@@ -861,10 +847,6 @@ impl Connection {
                 }
                 if frame["id"] == id {
                     break frame;
-                }
-                if frame["method"] == "session/update" && frame["params"]["sessionId"] == session_id
-                {
-                    ReplayMessage::push_acp(&mut replay, &mut boundary, &frame["params"]["update"]);
                 }
             };
             // OpenCode 2 can answer ACP requests while it still imports V1 sessions.
@@ -877,7 +859,7 @@ impl Connection {
                     "当前 OpenCode 数据库找不到此会话。旧版独立数据库中的会话可在此查看记录，继续对话请新建会话。".to_owned(),
                 );
             }
-            return Ok((self.result(response)?, replay));
+            return self.result(response);
         }
     }
 
@@ -902,31 +884,6 @@ impl Connection {
         self.catalog
             .configure_codex(thread["model"].as_str(), thread["reasoningEffort"].as_str());
         Ok(())
-    }
-
-    async fn read_codex_history(&mut self, id: &str) -> Result<Vec<ReplayMessage>, String> {
-        let mut replay = Vec::new();
-        let mut cursor = Value::Null;
-        loop {
-            let result = self.request("thread/turns/list", json!({
-                "threadId": id, "limit": 50, "cursor": cursor, "sortDirection": "asc", "itemsView": "full",
-            })).await;
-            let page = match result {
-                Ok(page) => page,
-                Err(_) if cursor.is_null() => {
-                    let stored = self
-                        .request("thread/read", json!({"threadId": id, "includeTurns": true}))
-                        .await?;
-                    return Ok(ReplayMessage::codex_turns(&stored["thread"]["turns"]).collect());
-                }
-                Err(error) => return Err(error),
-            };
-            replay.extend(ReplayMessage::codex_turns(&page["data"]));
-            cursor = page["nextCursor"].clone();
-            if cursor.is_null() {
-                return Ok(replay);
-            }
-        }
     }
 
     async fn write(&mut self, message: Value) -> Result<(), String> {

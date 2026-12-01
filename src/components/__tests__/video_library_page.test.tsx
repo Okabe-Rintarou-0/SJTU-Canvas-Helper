@@ -230,7 +230,7 @@ it("lets an installed Agent summarize the selected classroom recordings", async 
   mocks.invoke.mockImplementation(async (command, args) => {
     if (command === "list_external_agents") return ["opencode"];
     if (command === "start_external_agent") return "local-open-code";
-    if (command === "prepare_external_agent") return { nativeSessionId: "native-class", models: [], efforts: [], replay: null };
+    if (command === "prepare_external_agent") return { nativeSessionId: "native-class", models: [], efforts: [] };
     if (command === "prompt_external_agent") return { ...summaryReply("OpenCode 课堂笔记"), activities: [], stopped: false };
     return videoInvoke(command, args);
   });

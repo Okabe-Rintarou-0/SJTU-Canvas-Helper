@@ -46,7 +46,6 @@ interface AgentDetails {
   efforts: Choice[];
   model: string | null;
   effort: string | null;
-  replay: Pick<CanvasAgentChatMessage, "role" | "content">[] | null;
 }
 
 export interface AgentConversation {
@@ -88,51 +87,6 @@ interface AgentState {
   details?: AgentDetails;
   connectionError?: string;
   progress?: ReplyProgress;
-}
-
-function externalMessagePrompt(message: CanvasAgentChatMessage, legacyReplay = false) {
-  return referencePrompt(message.externalPrompt ?? message.content, message.references, "user", legacyReplay);
-}
-
-function mergeReplay(
-  local: CanvasAgentChatMessage[],
-  replay: NonNullable<AgentDetails["replay"]>,
-  provider: AgentProvider,
-) {
-  const native: typeof replay = [];
-  for (const message of replay) {
-    const last = native[native.length - 1];
-    if (last?.role === "assistant" && message.role === "assistant") {
-      last.content += (provider === "codex" ? "\n\n" : "") + message.content;
-    } else {
-      native.push({ ...message });
-    }
-  }
-  let cursor = 0;
-  const messages: CanvasAgentChatMessage[] = [];
-  for (let index = 0; index < native.length; index++) {
-    const { role, content } = native[index];
-    const match = role === "user"
-      ? local.findIndex((message, i) => i >= cursor && message.role === role
-          && (message.content === content || externalMessagePrompt(message) === content
-            || externalMessagePrompt(message, true) === content))
-      : -1;
-    if (match < 0) {
-      messages.push(aiMessage(role, content));
-      continue;
-    }
-    messages.push(...local.slice(cursor, match + 1));
-    const previous = local[match + 1]?.role === "assistant" ? local[match + 1] : undefined;
-    const answer = native[index + 1]?.role === "assistant" ? native[++index] : undefined;
-    if (previous && (!answer || previous.content === answer.content || previous.error || previous.stopped)) {
-      messages.push(previous);
-    } else if (answer) {
-      messages.push(previous ? { ...previous, content: answer.content } : aiMessage("assistant", answer.content));
-    }
-    cursor = match + (previous ? 2 : 1);
-  }
-  messages.push(...local.slice(cursor));
-  return messages;
 }
 
 const retiredAgentProviders = ["codex-acp", "antigravity", "pi"] as const;
@@ -187,24 +141,6 @@ function isSupportedConversation(conversation: StoredConversation): conversation
 
 function restoreConversation({ courseScope, ...conversation }: StoredCanvasConversation): AgentConversation {
   const courseId = storedCanvasCourseId({ courseId: conversation.courseId, courseScope });
-  const [replayedPrompt, replayedReply, originalPrompt, originalReply] = conversation.messages;
-  const separator = "\n\nCanvas user message:\n";
-  // A replay used to prepend the first turn with its host wrapper still attached.
-  // Drop the replayed pair only when the original question and answer both match.
-  if (conversation.nativeSessionId && replayedPrompt?.role === "user" && replayedReply?.role === "assistant"
-    && originalPrompt?.role === "user" && originalReply?.role === "assistant"
-    && replayedPrompt.content.startsWith("You are assisting the user with SJTU Canvas. ")
-    && replayedPrompt.content.includes(separator)
-    && (replayedPrompt.content.endsWith(separator + externalMessagePrompt(originalPrompt))
-      || replayedPrompt.content.endsWith(separator + externalMessagePrompt(originalPrompt, true)))
-    && replayedReply.content === originalReply.content
-    && !replayedReply.activities?.length && !replayedReply.references?.length && !replayedReply.conversationUpdate) {
-    return {
-      ...conversation, messages: conversation.fileSummary
-        ? restoreSourceReferences(conversation.messages.slice(2), [conversation.fileSummary]) : conversation.messages.slice(2),
-      courseId: courseId !== undefined ? courseId : singleCanvasCourse([...(originalPrompt.references ?? []), ...(originalReply.references ?? [])]),
-    };
-  }
   const messages = conversation.fileSummary
     ? restoreSourceReferences(conversation.messages, [conversation.fileSummary]) : conversation.messages;
   return { ...conversation, messages, courseId };
@@ -257,7 +193,7 @@ interface ConversationRuntime {
   summaryKind?: "videoSummary";
   disposed?: boolean;
   externalId?: string;
-  connectionTask?: Promise<{ id: string; replay?: CanvasAgentChatMessage[] } | undefined>;
+  connectionTask?: Promise<string | undefined>;
   stopping?: boolean;
   manualTitle?: boolean;
   options?: AgentOptions;
@@ -844,7 +780,6 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
     }
     runtime.externalId = id;
     let details = await invoke<AgentDetails>("prepare_external_agent", { id });
-    const history = details.replay;
     const options = runtime.options ?? this.preferences.options[provider];
     for (const kind of ["model", "effort"] as const) {
       if (!this.alive(runtime)) return;
@@ -856,26 +791,14 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
     }
     if (!this.alive(runtime)) return;
     this.patch(runtime, { details, connectionError: undefined });
-    if (active && history?.length) {
-      const messages = mergeReplay(active.messages, history, active.provider);
-      if (messages.some((message, index) => message !== active.messages[index]) || messages.length !== active.messages.length) {
-        return { id, replay: messages };
-      }
-    }
-    return { id };
+    return id;
   }
 
   prepare = async () => {
     const runtime = this.active;
     if (this.blocked || runtime.connectionTask || runtime.externalId || runtime.view.provider === "canvas") return;
     try {
-      const connected = await this.connect(runtime);
-      // A turn submitted during startup applies the replay before appending its prompt.
-      if (!this.alive(runtime) || runtime.view.loading || !connected?.replay) return;
-      const conversation = this.conversation(runtime.view.currentId);
-      if (!conversation) return;
-      this.patch(runtime, { messages: connected.replay });
-      await this.saveMessages({ ...conversation, messages: connected.replay, updatedAt: new Date().toISOString() });
+      await this.connect(runtime);
     } catch (error) {
       if (this.alive(runtime) && !runtime.view.loading) {
         this.closeExternalSession(runtime);
@@ -893,7 +816,7 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
     let connected = false;
     this.patch(runtime, { configuring: true, connectionError: undefined });
     try {
-      const id = runtime.externalId ?? (await this.connect(runtime))?.id;
+      const id = runtime.externalId ?? await this.connect(runtime);
       if (!id || !this.alive(runtime)) return;
       connected = true;
       const details = await invoke<AgentDetails>("set_external_agent_option", { id, kind, value });
@@ -958,11 +881,10 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
     const turnOptions = topicKeys.length ? { recordingTopicKeys: topicKeys } : {};
     const storage = this.storage;
     const needsConnection = provider !== "canvas" && (!!runtime.connectionTask || !runtime.externalId);
-    const restoreHistory = !runtime.view.details || !!runtime.connectionTask;
     runtime.stopping = false;
     const user = aiMessage("user", prompt, { ...(attached.length && { references: attached }) });
     const pending = aiMessage("assistant", "", { pending: true });
-    let messages = [...previousMessages, user];
+    const messages = [...previousMessages, user];
     let response = "";
     let activities: CanvasAgentActivity[] = [];
     const references = new Map<string, AgentReference>();
@@ -1003,13 +925,8 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
     try {
       let id = runtime.externalId;
       if (needsConnection) {
-        const connected = await this.connect(runtime);
-        if (!connected || !this.alive(runtime)) return;
-        id = connected.id;
-        if (restoreHistory && connected.replay) {
-          messages = [...connected.replay, user];
-          this.patch(runtime, { messages: [...messages, pending] });
-        }
+        id = await this.connect(runtime);
+        if (!id || !this.alive(runtime)) return;
         this.report(runtime, "正在发送消息…");
       }
       conversation = {
@@ -1098,7 +1015,7 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
           collectReferences(result.references);
         } else {
           const result = await invoke<AgentTurnResult>("prompt_external_agent", {
-            id, prompt: externalMessagePrompt(user), onEvent, ...turnOptions, ...(initialMetadata && { initialMetadata }),
+            id, prompt: referencePrompt(user.content, user.references), onEvent, ...turnOptions, ...(initialMetadata && { initialMetadata }),
             ...(historyAccess && { historyAccess }),
           });
           if (!this.alive(runtime)) return;

@@ -25,7 +25,6 @@ fn rpc_peer() {
         "claude-new" => peer.claude(),
         "codex-new" => peer.codex(false),
         "codex-resume" => peer.codex(true),
-        "codex-legacy-history" => peer.codex(true),
         "codex-wrong-directory" => peer.codex(true),
         _ => panic!("Unknown protocol fixture"),
     }
@@ -171,6 +170,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             "code": -32602, "message": format!("Invalid params: session not found: {CONVERSATION}")
         }}));
         let resume = self.expect("session/load");
+        assert_eq!(resume["params"]["sessionId"], CONVERSATION);
         self.acp_text("user_message_chunk", "Show the first example");
         self.acp_text("agent_message_chunk", "First");
         self.acp_text("agent_message_chunk", " example");
@@ -260,6 +260,10 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             "thread/start"
         });
         let params = &session["params"];
+        if resume {
+            assert_eq!(params["threadId"], CONVERSATION);
+            assert_eq!(params["excludeTurns"], true);
+        }
         assert_eq!(params["approvalPolicy"], "never");
         assert_eq!(params["sandbox"], "read-only");
         let servers = params["config"]["mcp_servers"].as_object().unwrap();
@@ -271,26 +275,6 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         self.result(&session, json!({
             "thread": {"id": CONVERSATION}, "model": "demo", "reasoningEffort": "low", "modelProvider": "fixture"
         }));
-        if resume {
-            let history = self.expect("thread/turns/list");
-            if scenario == "codex-legacy-history" {
-                self.error(&history, "Unknown method");
-                let read = self.expect("thread/read");
-                assert_eq!(read["params"]["includeTurns"], true);
-                self.result(
-                    &read,
-                    json!({"thread": {"turns": [codex_history("Starting point")]}}),
-                );
-            } else {
-                self.result(
-                    &history,
-                    json!({"data": [codex_history("Starting point")], "nextCursor": "page-two"}),
-                );
-                let page = self.expect("thread/turns/list");
-                assert_eq!(page["params"]["cursor"], "page-two");
-                self.result(&page, json!({"data": [codex_history("Second point")]}));
-            }
-        }
         let models = self.expect("model/list");
         assert_eq!(models["params"]["modelProvider"], "fixture");
         self.result(
@@ -498,11 +482,6 @@ fn codex_model(name: &str) -> Value {
         "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "high"}]})
 }
 
-fn codex_history(answer: &str) -> Value {
-    json!({"items": [{"type": "userMessage", "content": [{"type": "text", "text": "Example?"}]},
-        {"type": "agentMessage", "text": answer}]})
-}
-
 struct Workspace(PathBuf);
 
 impl Workspace {
@@ -654,15 +633,13 @@ async fn acp_turns_keep_stream_sections_and_reject_unsolicited_permissions() {
 }
 
 #[tokio::test]
-async fn opencode_resume_retries_migration_and_replays_messages_once() {
+async fn opencode_resume_retries_migration_and_loads_models() {
     let (_directory, session, connection) =
         connection(Provider::OpenCode, "acp-resume", true).await;
     let id = register(&session, connection.unwrap()).await;
     let opened = prepare_session(&session).await.unwrap();
-    let replay = serde_json::to_value(opened.replay).unwrap();
-    assert_eq!(replay[0]["content"], "Show the first example");
-    assert_eq!(replay[1]["content"], "First example");
-    assert!(prepare_session(&session).await.unwrap().replay.is_none());
+    assert_eq!(opened.native_session_id, CONVERSATION);
+    assert_eq!(opened.catalog.model.as_deref(), Some("demo/first"));
     let selected = set_session_option(&session, OptionKind::Model, "demo/second".into())
         .await
         .unwrap();
@@ -717,14 +694,9 @@ async fn codex_turns_keep_reasoning_summaries_and_interrupt_the_active_turn() {
 }
 
 #[tokio::test]
-async fn codex_resumes_only_in_the_original_workspace_and_loads_history() {
-    for (scenario, messages) in [("codex-resume", 4), ("codex-legacy-history", 2)] {
-        let (_directory, _session, connection) = connection(Provider::Codex, scenario, true).await;
-        let connection = connection.unwrap();
-        let replay = serde_json::to_value(connection.replay).unwrap();
-        assert_eq!(replay.as_array().unwrap().len(), messages);
-        assert_eq!(replay[1]["content"], "Starting point");
-    }
+async fn codex_resumes_only_in_the_original_workspace() {
+    let (_directory, _session, resumed) = connection(Provider::Codex, "codex-resume", true).await;
+    assert_eq!(resumed.unwrap().conversation, CONVERSATION);
     let (_directory, _session, connection) =
         connection(Provider::Codex, "codex-wrong-directory", true).await;
     assert!(connection.err().unwrap().contains("工作目录"));

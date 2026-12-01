@@ -139,7 +139,6 @@ export interface CanvasAgentChatMessage {
     stopSource?: "app" | "agent";
     conversationUpdate?: import("./agent_presentation").ConversationUpdate;
     error?: boolean;
-    externalPrompt?: string;
 }
 
 export interface CanvasAgentToolCall {

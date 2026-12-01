@@ -894,7 +894,7 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
           <>
             <DialogTitle>在终端继续</DialogTitle>
             <DialogContent>
-              <Typography variant="body2" sx={{ mb: 1.5 }}>复制后应用会断开连接。终端沿用 CLI 的工具配置。退出终端后，从列表重开会话即可读回消息并接入 Canvas MCP。</Typography>
+              <Typography variant="body2" sx={{ mb: 1.5 }}>复制命令后，应用会断开连接。终端使用 CLI 的工具配置。退出终端后，可从列表重开同一会话。终端中发送的轮次可在 CLI 中查看。</Typography>
               <TextField value={details.terminalCommand} multiline fullWidth slotProps={{ input: { readOnly: true } }}
                 inputProps={{ "aria-label": "终端恢复命令" }} sx={{ "& textarea": { fontFamily: "monospace" } }} />
             </DialogContent>

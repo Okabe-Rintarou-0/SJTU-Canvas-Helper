@@ -232,7 +232,7 @@ it("restores the failed prompt and opens model selection without sending it agai
   canvasAgentSession.update({
     provider: "opencode",
     details: {
-      nativeSessionId: "ses_courses", terminalCommand: "opencode --session ses_courses", replay: null,
+      nativeSessionId: "ses_courses", terminalCommand: "opencode --session ses_courses",
       models: [
         { value: "opencode/flash-free", label: "Flash Free — OpenCode Long Context Model", group: { id: "opencode", label: "OpenCode Zen" } },
         { value: "deepseek/flash", label: "DeepSeek Flash", group: { id: "deepseek", label: "DeepSeek" } },
@@ -350,7 +350,7 @@ it("accepts a prompt during Agent startup and shows the connection in the reply"
     if (command === "start_external_agent") return "local";
     if (command === "prepare_external_agent") {
       await connecting;
-      return { nativeSessionId: "ses_connecting", terminalCommand: "", replay: null, models: [], efforts: [], model: null, effort: null };
+      return { nativeSessionId: "ses_connecting", terminalCommand: "", models: [], efforts: [], model: null, effort: null };
     }
     if (command === "prompt_external_agent") {
       return { text: "本周有两门课", references: [], activities: [], stopped: false, sessionEnded: false };

@@ -263,34 +263,6 @@ mod tests {
         );
         assert!(catalog.contains(OptionKind::Effort, "high"));
     }
-
-    #[test]
-    fn preserves_acp_text_blocks_after_tools_and_between_messages_on_replay() {
-        let update = |kind, id, text| json!({
-            "sessionUpdate": kind,
-            "messageId": id,
-            "content": {"type": "text", "text": text},
-        });
-        let mut messages = Vec::new();
-        let mut boundary = AcpTextBoundary::default();
-        for frame in [
-            update("user_message_chunk", "question", "Explain"),
-            update("agent_message_chunk", "one", "I'll "),
-            update("agent_message_chunk", "one", "look that up."),
-            json!({"sessionUpdate": "tool_call"}),
-            update("agent_message_chunk", "one", "## Overview\n"),
-            update("agent_message_chunk", "two", "\nDetails"),
-            update("user_message_chunk", "next", "Follow-up"),
-            update("agent_message_chunk", "three", "A new reply."),
-        ] {
-            ReplayMessage::push_acp(&mut messages, &mut boundary, &frame);
-        }
-        assert_eq!(
-            messages[1].content,
-            "I'll look that up.\n\n## Overview\n\nDetails"
-        );
-        assert_eq!(messages[3].content, "A new reply.");
-    }
 }
 
 #[derive(Serialize)]
@@ -298,18 +270,8 @@ mod tests {
 pub(crate) struct AgentDetails {
     pub(super) native_session_id: String,
     pub(super) terminal_command: String,
-    pub(super) replay: Option<Vec<ReplayMessage>>,
     #[serde(flatten)]
     pub(super) catalog: Catalog,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct ReplayMessage {
-    #[serde(skip)]
-    native_id: Option<String>,
-    pub(super) role: &'static str,
-    pub(super) content: String,
 }
 
 fn acp_message_id(update: &Value) -> Option<&str> {
@@ -353,96 +315,6 @@ impl AcpTextBoundary {
             1 => "\n",
             _ => "",
         }
-    }
-}
-
-impl ReplayMessage {
-    pub(super) fn strip_canvas_prompt(messages: &mut [Self]) {
-        for message in messages.iter_mut().filter(|message| message.role == "user") {
-            if let Some((_, original)) = message
-                .content
-                .strip_prefix(super::CANVAS_INSTRUCTIONS)
-                .and_then(|rest| rest.split_once(super::USER_MESSAGE_SEPARATOR))
-            {
-                message.content = original.to_owned();
-            }
-        }
-    }
-
-    pub(super) fn push_acp(messages: &mut Vec<Self>, boundary: &mut AcpTextBoundary, update: &Value) {
-        if update.pointer("/_meta/opencode~1child-session").is_some() {
-            return;
-        }
-        let role = match update["sessionUpdate"].as_str() {
-            Some("user_message_chunk") => "user",
-            Some("agent_message_chunk") => "assistant",
-            Some("tool_call") => {
-                boundary.tool_started();
-                return;
-            }
-            _ => return,
-        };
-        if update["content"]["type"] != "text" {
-            return;
-        }
-        let Some(content) = update["content"]["text"]
-            .as_str()
-            .filter(|text| !text.is_empty())
-        else {
-            return;
-        };
-        let native_id = acp_message_id(update);
-        if role == "user" {
-            *boundary = AcpTextBoundary::default();
-        }
-        if let Some(previous) = messages.last_mut().filter(|previous| {
-            previous.role == role
-                && (role == "assistant" || previous.native_id.as_deref() == native_id)
-        }) {
-            if role == "assistant" {
-                let separator = boundary.separator(update, &previous.content, content);
-                previous.content.push_str(separator);
-            }
-            previous.content.push_str(content);
-        } else {
-            if role == "assistant" {
-                boundary.separator(update, "", content);
-            }
-            messages.push(Self {
-                native_id: native_id.map(str::to_owned),
-                role,
-                content: content.to_owned(),
-            });
-        }
-    }
-
-    pub(super) fn codex_turns(turns: &Value) -> impl Iterator<Item = Self> + '_ {
-        turns
-            .as_array()
-            .into_iter()
-            .flatten()
-            .flat_map(|turn| turn["items"].as_array().into_iter().flatten())
-            .filter_map(|item| {
-                let (role, content) = match item["type"].as_str()? {
-                    "userMessage" => (
-                        "user",
-                        item["content"]
-                            .as_array()?
-                            .iter()
-                            .filter(|entry| entry["type"] == "text")
-                            .filter_map(|entry| entry["text"].as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                    ),
-                    "agentMessage" => ("assistant", item["text"].as_str()?.to_owned()),
-                    _ => return None,
-                };
-                (!content.is_empty()).then_some(Self {
-                    native_id: None,
-                    role,
-                    content,
-                })
-            })
     }
 }
 

@@ -63,7 +63,7 @@ describe("Canvas Agent lifetime", () => {
     };
     type TestProvider = keyof typeof catalogs;
     const prepared = (provider: TestProvider) => ({
-      nativeSessionId: provider, terminalCommand: "", replay: null,
+      nativeSessionId: provider, terminalCommand: "",
       models: [catalogs[provider].model, catalogs[provider].chosen].map((value) => ({ value, label: value })),
       efforts: ["low", "high"].map((value) => ({ value, label: value })),
       model: catalogs[provider].model, effort: "low",
@@ -177,7 +177,10 @@ describe("Canvas Agent lifetime", () => {
     expect(messages[messages.length - 1].conversationUpdate).toEqual(answer.artifacts.update);
     const reopened = new CanvasAgentSession();
     await reopened.loadHistory();
-    expect(reopened.getSnapshot().conversations[0]).toMatchObject({ id, title: "上周笔记", courseId: 27 });
+    expect(reopened.getSnapshot().conversations[0]).toMatchObject({
+      id, title: "上周笔记", courseId: 27,
+      messages: expect.arrayContaining([expect.objectContaining({ role: "assistant", content: text })]),
+    });
   });
 
   it("keeps the first prompt as the title when automatic titles are off and still accepts a course", async () => {
@@ -186,7 +189,7 @@ describe("Canvas Agent lifetime", () => {
     mocks.invoke.mockImplementation(async (command) => {
       if (command === "start_external_agent") return "external";
       if (command === "prepare_external_agent") return {
-        nativeSessionId: "ses_title", terminalCommand: "", models: [], model: null, efforts: [], effort: null, replay: null,
+        nativeSessionId: "ses_title", terminalCommand: "", models: [], model: null, efforts: [], effort: null,
       };
       if (command === "prompt_external_agent") return {
         text: "第一答", references: [], activities: [], stopped: false, sessionEnded: false, artifacts: { update },
@@ -222,7 +225,7 @@ describe("Canvas Agent lifetime", () => {
     const details = {
       nativeSessionId: "ses_timeout", terminalCommand: "opencode --session ses_timeout",
       models: [{ value: "one", label: "One" }, { value: "two", label: "Two" }],
-      model: "one", efforts: [], effort: null, replay: null,
+      model: "one", efforts: [], effort: null,
     };
     mocks.invoke.mockImplementation(async (command, args) => {
       if (command === "start_external_agent") return "local-session";
@@ -253,12 +256,15 @@ describe("Canvas Agent lifetime", () => {
     expect(session.getSnapshot().messages[1]).toEqual(failed);
   });
 
-  it("applies terminal messages before a prompt submitted while restoring a native session", async () => {
+  it("sends a prompt submitted while reopening a native session", async () => {
     const session = new CanvasAgentSession();
     const id = "restoring-session";
     await dataMock.invoke({ account: "Default", request: {
       op: "put", category: "history", collection: "canvas-agent", key: id, version: 1,
-      value: { id, title: "已有会话", provider: "opencode", nativeSessionId: "ses_restore", updatedAt: "2026-11-20", messages: [] },
+      value: { id, title: "已有会话", provider: "opencode", nativeSessionId: "ses_restore", updatedAt: "2026-11-20", messages: [
+        { id: "first-question", role: "user", content: "上一轮提问", createdAt: "2026-11-20" },
+        { id: "first-reply", role: "assistant", content: "上一轮回复", createdAt: "2026-11-20" },
+      ] },
     } });
     await session.loadHistory();
     const connecting = deferred<void>();
@@ -268,7 +274,6 @@ describe("Canvas Agent lifetime", () => {
         await connecting.promise;
         return {
           nativeSessionId: "ses_restore", terminalCommand: "", models: [], model: null, efforts: [], effort: null,
-          replay: [{ role: "user", content: "终端提问" }, { role: "assistant", content: "终端回复" }],
         };
       }
       if (command === "prompt_external_agent") {
@@ -282,36 +287,9 @@ describe("Canvas Agent lifetime", () => {
     connecting.resolve();
     await Promise.all([restoring, sending]);
 
-    const expected = ["终端提问", "终端回复", "应用提问", "应用回复"];
+    const expected = ["上一轮提问", "上一轮回复", "应用提问", "应用回复"];
     expect(session.getSnapshot().messages.map(({ content }) => content)).toEqual(expected);
     expect(session.getSnapshot().conversations[0].messages.map(({ content }) => content)).toEqual(expected);
-  });
-
-  it("recovers a duplicated native opening turn and its recorded course and activity", async () => {
-    const session = new CanvasAgentSession();
-    const id = "review-session";
-    const updatedAt = "2026-11-28T00:00:00Z";
-    const prompt = { id: "question", role: "user", content: "整理示例材料里的提交要求", createdAt: updatedAt };
-    const answer = { id: "answer", role: "assistant", content: "示例材料的提交格式", createdAt: updatedAt,
-      references: [{ id: "ref", kind: "video", label: "课堂录像", recordingKey: "canvas:recording", scope: { source: "canvas", id: 27 } }],
-      activities: [{ kind: "reasoning", id: "work", text: "定位课件与课堂录像" }],
-    };
-    await dataMock.invoke({ account: "Default", request: { op: "put", category: "history", collection: "canvas-agent", key: id, version: 1,
-      value: { id, title: "示例提交要求", provider: "opencode", nativeSessionId: "ses_review", updatedAt, messages: [
-        { ...prompt, id: "replay-question", content: `You are assisting the user with SJTU Canvas. App instructions\n\nCanvas user message:\n${prompt.content}` },
-        { ...answer, id: "replay-answer", references: [], activities: [] }, prompt, answer,
-      ] } } });
-    mocks.invoke.mockImplementation(async (command) => {
-      if (command === "start_external_agent") return "external";
-      if (command === "prepare_external_agent") return {
-        nativeSessionId: "ses_review", terminalCommand: "", models: [], model: null, efforts: [], effort: null,
-        replay: [{ role: "user", content: prompt.content }, { role: "assistant", content: answer.content }],
-      };
-    });
-    await session.loadHistory();
-    await session.selectConversation(id);
-    expect(session.getSnapshot().conversations[0]).toMatchObject({ courseId: 27, title: "示例提交要求" });
-    expect(session.getSnapshot().messages).toEqual([prompt, answer]);
   });
 
   it("uses a single course in the first reply's sources when the model omits its binding proposal", async () => {
@@ -323,7 +301,7 @@ describe("Canvas Agent lifetime", () => {
     expect(session.getSnapshot().conversations[0].courseId).toBe(27);
   });
 
-  it("reopens the native session and reads terminal messages without requesting a title again", async () => {
+  it("reopens the native session and retains the app's messages and title", async () => {
     const session = new CanvasAgentSession();
     const createdAt = "2025-01-01";
     await dataMock.invoke({ account: "Default", request: { op: "put", category: "history", collection: "canvas-agent", key: "review", version: 1,
@@ -336,7 +314,6 @@ describe("Canvas Agent lifetime", () => {
     const details = {
       nativeSessionId: "ses_canvas", terminalCommand: "opencode --session ses_canvas",
       model: "current", models: [{ value: "current", label: "Current" }], effort: null, efforts: [],
-      replay: null,
     };
     mocks.invoke.mockImplementation(async (command, args) => {
       if (command === "start_external_agent") return "local-session";
@@ -407,13 +384,10 @@ describe("Canvas Agent lifetime", () => {
     const saved = session.getSnapshot().conversations[0];
     expect(saved.nativeSessionId).toBe("ses_canvas");
     const reopened = new CanvasAgentSession();
-    // Some CLIs omit the partial answer when an interrupted session is reloaded.
-    const replay = [{ role: "user", content: attachedPrompt }, ...saved.messages.slice(1, -1),
-      { role: "user", content: "终端追问" }, { role: "assistant", content: "终端回复" }];
     mocks.invoke.mockClear();
     mocks.invoke.mockImplementation(async (command, args) => {
       if (command === "start_external_agent") return "restored-session";
-      if (command === "prepare_external_agent") return { ...details, replay };
+      if (command === "prepare_external_agent") return details;
       if (command === "set_external_agent_option") return { ...details, effort: args.value };
     });
     await reopened.loadHistory();
@@ -423,7 +397,7 @@ describe("Canvas Agent lifetime", () => {
     });
     expect(mocks.invoke).not.toHaveBeenCalledWith("get_external_agent_title", expect.anything());
     expect(reopened.getSnapshot().conversations[0].title).toBe("第一问");
-    expect(reopened.getSnapshot().messages.slice(-1)[0]?.content).toBe("终端回复");
+    expect(reopened.getSnapshot().messages).toEqual(saved.messages);
     expect(reopened.getSnapshot().messages[0]).toMatchObject({ content: "第一问", references: [reference, review] });
     expect(reopened.getSnapshot().messages[3]).toMatchObject({
       content: "部分回复", stopped: true, stopSource: "app", references: [source],
@@ -452,7 +426,7 @@ describe("Canvas Agent lifetime", () => {
     mocks.invoke.mockImplementation(async (command, args) => {
       if (command === "start_external_agent") return String(started++);
       if (command === "prepare_external_agent") {
-        return { nativeSessionId: "ses_" + args.id, terminalCommand: "", models: [], efforts: [], model: null, effort: null, replay: null };
+        return { nativeSessionId: "ses_" + args.id, terminalCommand: "", models: [], efforts: [], model: null, effort: null };
       }
       if (command === "prompt_external_agent") {
         events[Number(args.id)].resolve(args.onEvent.onmessage);
