@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Alert, Button, Card, CardContent, Dialog, DialogActions, DialogContent, DialogContentText, DialogTitle, Stack, TextField, Typography } from "@mui/material";
+import { Alert, Button, Card, CardContent, Dialog, DialogActions, DialogContent, DialogContentText, DialogTitle, Stack, TextField } from "@mui/material";
 import { ZHIYUAN_LLM_BASE_URL, ZHIYUAN_LLM_DEFAULT_MODEL, type AiDraft } from "../lib/llm_config";
 
 export function FirstRunAiSetup({ draft, onChange, canImport, busy, onImportingChange }: {
@@ -44,10 +44,6 @@ export function FirstRunAiSetup({ draft, onChange, canImport, busy, onImportingC
 
   return <>
     <Card variant="outlined"><CardContent><Stack spacing={2}>
-      <Typography variant="h6">AI 模型</Typography>
-      <Typography variant="body2" color="text.secondary">
-        在这里配置你的第一个 AI 模型。之后可以在「设置 → AI 与模型」中添加、编辑或切换模型。
-      </Typography>
       {canImport && <Button variant="outlined" disabled={busy} onClick={() => setConfirm(true)} sx={{ alignSelf: "flex-start" }}>从交我办导入致远一号</Button>}
       {draft.imported && <Alert severity="success">已填入致远一号配置。选择「保存并继续」后生效。</Alert>}
       {error && <Alert severity="warning">{error}</Alert>}

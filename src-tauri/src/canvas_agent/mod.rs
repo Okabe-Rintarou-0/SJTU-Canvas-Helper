@@ -1,20 +1,31 @@
+use futures::StreamExt;
 use rig::{
+    agent::MultiTurnStreamItem,
     client::CompletionClient,
-    completion::{Prompt, ToolDefinition},
-    tool::{Tool, ToolDyn},
+    completion::{Message, ToolDefinition},
+    streaming::{StreamedAssistantContent, StreamingPrompt},
+    tool::{Tool, ToolDyn, ToolError},
+    wasm_compat::WasmBoxedFuture,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tauri::ipc::Channel;
 
 use crate::{
     client::MARKDOWN_ANSWER_FORMAT,
     error::{AppError, Result},
+    external_agent::Event,
     model::{
         Assignment, CalendarEvent, Colors, Course, DiscussionTopic, File, Folder, FullDiscussion,
         LLMChatMessage, ModuleItem, Submission, User, UserSubmissions,
     },
     APP,
 };
+
+pub(crate) mod activity;
+pub(crate) mod conversation_history;
+pub(crate) mod presentation;
+use activity::ToolActivity;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CanvasAgentToolError {
@@ -56,19 +67,9 @@ struct CourseIdArgs {
 #[derive(Deserialize)]
 struct EmptyArgs {}
 
-const DEFAULT_MAX_TURNS: usize = 6;
-const MIN_MAX_TURNS: usize = 1;
-const MAX_MAX_TURNS: usize = 12;
-
-const DEFAULT_MAX_TOKENS: u64 = 4096;
-const MIN_MAX_TOKENS: u64 = 256;
-const MAX_MAX_TOKENS: u64 = 8192;
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct CanvasAgentOptions {
-    pub max_turns: Option<usize>,
-    pub max_tokens: Option<u64>,
-}
+// One request may need several paged reads per attachment. Keep a ceiling for repeated tool calls.
+const MAX_TOOL_TURNS: usize = 32;
+const MAX_OUTPUT_TOKENS: u64 = 4096;
 
 #[derive(Deserialize)]
 struct FolderIdArgs {
@@ -657,7 +658,9 @@ impl Tool for ListUserSubmissionsTool {
     async fn definition(&self, _prompt: String) -> ToolDefinition {
         ToolDefinition {
             name: Self::NAME.to_string(),
-            description: "List submissions across assignments for several students in a Canvas course".to_string(),
+            description:
+                "List submissions across assignments for several students in a Canvas course"
+                    .to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -733,66 +736,176 @@ fn boxed_tools() -> Vec<Box<dyn ToolDyn>> {
     ]
 }
 
-fn build_history_prompt(messages: &[LLMChatMessage]) -> String {
-    let history = messages
-        .iter()
-        .map(|message| {
-            let speaker = if message.role.eq_ignore_ascii_case("assistant") {
-                "Assistant"
-            } else {
-                "User"
-            };
-            format!("{speaker}: {}", message.content.trim())
+struct TrackedTool {
+    tool: Box<dyn ToolDyn>,
+    events: Channel<Event>,
+    references: std::sync::Arc<tokio::sync::Mutex<Vec<crate::agent_reference::AgentReference>>>,
+}
+
+impl ToolDyn for TrackedTool {
+    fn name(&self) -> String {
+        self.tool.name()
+    }
+
+    fn definition(&self, prompt: String) -> WasmBoxedFuture<'_, ToolDefinition> {
+        self.tool.definition(prompt)
+    }
+
+    fn call(&self, args: String) -> WasmBoxedFuture<'_, std::result::Result<String, ToolError>> {
+        Box::pin(async move {
+            let input: serde_json::Value = serde_json::from_str(&args).unwrap_or_default();
+            let name = self.name();
+            let activity = ToolActivity::start(&name, input.as_object());
+            let _ = self.events.send(Event::Tool {
+                tool: activity.clone(),
+            });
+            let mut result = self.tool.call(args).await;
+            let failure = result.as_ref().err().map(|error| match error {
+                ToolError::JsonError(_) => "工具参数或返回格式无效。",
+                _ => "Canvas 查询失败。",
+            });
+            let _ = self.events.send(Event::Tool {
+                tool: activity.finish(result.as_deref().ok(), failure),
+            });
+            if let Ok(text) = &mut result {
+                let references = crate::agent_reference::annotate_text(&name, &input, text);
+                if !references.is_empty() {
+                    self.references.lock().await.extend(references.iter().cloned());
+                    let _ = self.events.send(Event::References { references });
+                }
+            }
+            result
         })
-        .collect::<Vec<_>>()
-        .join("\n\n");
-
-    format!(
-    "请继续下面的对话。涉及 Canvas 课程、作业、文件、讨论、提交、成员、日历等信息时，请优先调用已提供的 tools，再基于结果回答。\n\n对话历史：\n{history}"
-    )
+    }
 }
 
-fn resolve_agent_options(options: Option<CanvasAgentOptions>) -> (usize, u64) {
-    let max_turns = options
-        .as_ref()
-        .and_then(|value| value.max_turns)
-        .unwrap_or(DEFAULT_MAX_TURNS)
-        .clamp(MIN_MAX_TURNS, MAX_MAX_TURNS);
-
-    let max_tokens = options
-        .as_ref()
-        .and_then(|value| value.max_tokens)
-        .unwrap_or(DEFAULT_MAX_TOKENS)
-        .clamp(MIN_MAX_TOKENS, MAX_MAX_TOKENS);
-
-    (max_turns, max_tokens)
+fn split_messages(messages: &[LLMChatMessage]) -> Result<(&str, Vec<Message>)> {
+    let (current, previous) = messages
+        .split_last()
+        .filter(|(current, _)| current.role == "user")
+        .ok_or_else(|| AppError::LLMError("缺少本次问题".into()))?;
+    let history = previous
+        .iter()
+        .map(|message| match message.role.as_str() {
+            "user" => Ok(Message::user(message.content.clone())),
+            "assistant" => Ok(Message::assistant(message.content.clone())),
+            _ => Err(AppError::LLMError("对话角色无效".into())),
+        })
+        .collect::<Result<_>>()?;
+    Ok((&current.content, history))
 }
 
-pub async fn chat(messages: &[LLMChatMessage], options: Option<CanvasAgentOptions>) -> Result<String> {
+#[derive(Serialize)]
+pub(crate) struct ChatReply {
+    text: String,
+    references: Vec<crate::agent_reference::AgentReference>,
+    artifacts: presentation::TurnArtifacts,
+}
+
+pub(crate) async fn chat(
+    messages: &[LLMChatMessage],
+    model_profile: Option<&str>,
+    history_access: Option<conversation_history::HistoryAccess>,
+    recording_topic_keys: Option<Vec<String>>,
+    events: Channel<Event>,
+) -> Result<ChatReply> {
     if messages.is_empty() {
         return Err(AppError::LLMError("Messages cannot be empty.".to_string()));
     }
 
-    let snapshot = APP.llm_snapshot().await?;
-    let (max_turns, max_tokens) = resolve_agent_options(options);
+    let config = APP.get_config().await;
+    let snapshot = match model_profile {
+        Some(name) => crate::client::LlmSnapshot::for_profile(&config, name)?,
+        None => APP.llm_snapshot().await?,
+    };
+    let references = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let preamble = format!(
+        "You are Canvas Agent, an SJTU Canvas assistant. \
+        Use the provided tools whenever the user asks for factual Canvas data. \
+        Only transcribe recordings if the user explicitly requests transcription or confirms sending audio to SJTU AI. \
+        Answer in Chinese by default, summarize tool results clearly, and do not invent missing data.\n\n{}\n\n{}\n{}\n\n{MARKDOWN_ANSWER_FORMAT}",
+        crate::agent_reference::INSTRUCTIONS, presentation::INSTRUCTIONS,
+        presentation::canvas_initial_instructions(config.agent_auto_title),
+    );
+    let (prompt, history) = split_messages(messages)?;
+    let presentation = presentation::TurnTools::for_request(recording_topic_keys).await;
+    let tools = boxed_tools()
+        .into_iter()
+        .chain(crate::mcp::built_in_tools())
+        .chain(presentation.built_in_tools())
+        .chain(history_access.map(|access| Box::new(access) as Box<dyn ToolDyn>))
+        .map(|tool| {
+            Box::new(TrackedTool {
+                tool,
+                events: events.clone(),
+                references: references.clone(),
+            }) as Box<dyn ToolDyn>
+        })
+        .collect();
     let mut builder = snapshot
         .client
         .agent(&snapshot.model)
-        .preamble(&format!(
-            "You are Canvas Agent, an SJTU Canvas assistant. \
-            Use the provided tools whenever the user asks for factual Canvas data. \
-            Answer in Chinese by default, summarize tool results clearly, and do not invent missing data.\n\n{MARKDOWN_ANSWER_FORMAT}",
-        ))
-        .tools(boxed_tools())
-        .default_max_turns(max_turns)
-        .max_tokens(max_tokens);
+        .preamble(&preamble)
+        .tools(tools)
+        .default_max_turns(MAX_TOOL_TURNS)
+        .max_tokens(MAX_OUTPUT_TOKENS);
     if let Some(temperature) = snapshot.temperature {
         builder = builder.temperature(f64::from(temperature));
     }
     let agent = builder.build();
 
-    agent
-        .prompt(build_history_prompt(messages))
-        .await
-        .map_err(|error| AppError::LLMError(error.to_string()))
+    let mut stream = agent.stream_prompt(prompt).with_history(history).await;
+    let mut text = String::new();
+    let mut after_tools = false;
+    let mut reasoning_reported = false;
+    while let Some(item) = stream.next().await {
+        match item.map_err(|error| AppError::LLMError(error.to_string()))? {
+            MultiTurnStreamItem::StreamAssistantItem(StreamedAssistantContent::Text(chunk))
+                if !chunk.text.is_empty() =>
+            {
+                let chunk = if std::mem::take(&mut after_tools) && !text.is_empty() {
+                    format!("\n\n{}", chunk.text)
+                } else {
+                    chunk.text
+                };
+                text.push_str(&chunk);
+                let _ = events.send(Event::Text { text: chunk });
+            }
+            MultiTurnStreamItem::StreamUserItem(_) => after_tools = true,
+            MultiTurnStreamItem::StreamAssistantItem(
+                StreamedAssistantContent::Reasoning(_)
+                | StreamedAssistantContent::ReasoningDelta { .. },
+            ) if !reasoning_reported && text.is_empty() => {
+                reasoning_reported = true;
+                let _ = events.send(Event::Status {
+                    text: "正在思考".into(),
+                });
+            }
+            MultiTurnStreamItem::CompletionCall(call) => {
+                if let Some(usage) = call.usage.filter(|usage| usage.input_tokens > 0) {
+                    tracing::info!(
+                        prompt_count = usage.input_tokens,
+                        cached_prompt_count = usage.cached_input_tokens,
+                        "Canvas Agent prompt cache usage (tokens)"
+                    );
+                }
+            }
+            MultiTurnStreamItem::FinalResponse(final_reply) if text.is_empty() || after_tools => {
+                let reply = final_reply.response();
+                if !reply.is_empty() {
+                    if !text.is_empty() {
+                        text.push_str("\n\n");
+                    }
+                    text.push_str(reply);
+                }
+            }
+            _ => {}
+        }
+    }
+    let references = std::mem::take(&mut *references.lock().await);
+    Ok(ChatReply {
+        text,
+        references,
+        artifacts: presentation.artifacts(),
+    })
 }

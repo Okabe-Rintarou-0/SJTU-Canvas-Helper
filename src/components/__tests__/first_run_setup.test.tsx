@@ -17,10 +17,14 @@ vi.mock("../../lib/hooks", () => ({ useQRCode: (options: { onScanSuccess: () => 
 let config: AppConfig;
 beforeEach(() => {
   vi.resetAllMocks();
-  config = { token: "", account_type: "Default", save_path: "", ja_auth_cookie: "" } as AppConfig;
+  config = { token: "", account_type: "Default", save_path: "", ja_auth_cookie: "", disabled_external_agents: ["opencode", "codex"] } as AppConfig;
   mocks.getConfig.mockImplementation(async () => structuredClone(config));
   mocks.saveConfig.mockImplementation(async (next: AppConfig) => { config = structuredClone(next); });
-  mocks.invoke.mockImplementation(async (command: string) => command === "test_token" ? { name: "测试同学" } : false);
+  mocks.invoke.mockImplementation(async (command: string) => {
+    if (command === "test_token") return { name: "测试同学" };
+    if (command === "list_external_agents") return ["codex", "grok-build"];
+    return false;
+  });
   mocks.validatePath.mockResolvedValue(undefined);
   mocks.open.mockResolvedValue("D:\\Courses");
   mocks.qr = { qrcode: "", loading: false, error: "" };
@@ -54,11 +58,25 @@ it("gates unconfigured pages, saves basics, allows skipping login and completes 
   expect(screen.getByRole("heading", { name: "配置 AI 模型" })).toHaveFocus();
   expect(screen.queryByRole("button", { name: "从交我办导入致远一号" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "跳过 AI 配置" }));
+  await screen.findByText("检测到 2 个外部 Agent");
+  expect(screen.getByRole("switch", { name: "Codex CLI" })).toBeChecked();
+  expect(screen.getByRole("switch", { name: "Grok Build" })).not.toBeChecked();
+  expect(screen.getByRole("switch", { name: "OpenCode" })).toBeDisabled();
+  expect(mocks.invoke).not.toHaveBeenCalledWith("probe_external_agent", expect.anything());
+  expect(config.disabled_external_agents).toEqual(["opencode", "codex"]);
+  let finishProbe!: (result: unknown) => void;
+  mocks.invoke.mockImplementationOnce(() => new Promise((resolve) => { finishProbe = resolve; }));
+  fireEvent.click(screen.getByRole("button", { name: "确认并继续" }));
+  expect(screen.getByRole("button", { name: "正在检查连接…" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "跳过外部 Agent" }));
+  await act(async () => finishProbe({ version: "1.0.0", protocolVersion: null, error: null }));
+  expect(mocks.saveConfig).toHaveBeenCalledTimes(1);
   expect(screen.getByRole("heading", { name: "准备好了，开始探索吧" })).toHaveFocus();
   expect(screen.getByText("AI 学习助手")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "开始使用" }));
   await screen.findByText("当前页面：/files");
   expect(config.onboarding_completed).toBe(true);
+  expect(config.disabled_external_agents).toEqual(["opencode", "codex"]);
   cleanup();
   renderGate();
   await screen.findByText("当前页面：/video");
@@ -153,6 +171,8 @@ it("resumes pending setup, handles QR failure and preserves the saved cookie on 
   await screen.findByText("额外登录态已连接，可以继续。");
   fireEvent.click(screen.getByRole("button", { name: "继续" }));
   fireEvent.click(screen.getByRole("button", { name: "跳过 AI 配置" }));
+  await screen.findByText("检测到 2 个外部 Agent");
+  fireEvent.click(screen.getByRole("button", { name: "跳过外部 Agent" }));
   mocks.saveConfig.mockRejectedValueOnce(new Error("write failed"));
   fireEvent.click(screen.getByRole("button", { name: "开始使用" }));
   await screen.findByText("设置未能保存，请重试。你的填写内容仍保留在此页。");
@@ -165,8 +185,11 @@ it("imports only after consent and saves the masked model key", async () => {
   config = { ...config, token: "saved-token", save_path: "D:\\Courses", onboarding_completed: false,
     ja_auth_cookie: "mock-cookie", llm_api_keys: [{ name: "已有模型", key: "mock-existing", base_url: "https://existing.example.test/v1", model: "example" }],
     llm_active_api_key: "已有模型" };
-  mocks.invoke.mockImplementation(async (command: string) => command === "read_zhiyuan_api_key"
-    ? { status: "imported", key: "mock-issued-api-key" } : true);
+  mocks.invoke.mockImplementation(async (command: string) => {
+    if (command === "read_zhiyuan_api_key") return { status: "imported", key: "mock-issued-api-key" };
+    if (command === "list_external_agents") return [];
+    return true;
+  });
   render(<FirstRunSetup initialConfig={config} onComplete={vi.fn()} />);
   fireEvent.click(await screen.findByRole("button", { name: "继续" }));
   const openImport = async () => fireEvent.click(await screen.findByRole("button", { name: "从交我办导入致远一号" }));
@@ -182,11 +205,42 @@ it("imports only after consent and saves the masked model key", async () => {
   expect(screen.getByLabelText("API Key")).toHaveValue("mock-issued-api-key");
   expect(mocks.saveConfig).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "保存并继续" }));
-  await screen.findByRole("heading", { name: "准备好了，开始探索吧" });
+  await screen.findByText("检测到 0 个外部 Agent");
   expect(config).toMatchObject({
     llm_active_api_key: "交大致远一号", llm_api_key: "mock-issued-api-key",
     llm_base_url: "https://models.sjtu.edu.cn/api/v1", llm_model: "deepseek-reasoner",
     ja_auth_cookie: "mock-cookie",
   });
   expect(config.llm_api_keys.map((entry) => entry.name)).toEqual(["已有模型", "交大致远一号"]);
+});
+
+it("only saves requested Agent preferences after compatible connections are confirmed", async () => {
+  config = { ...config, token: "saved-token", save_path: "D:\\Courses", onboarding_completed: false,
+    disabled_external_agents: ["codex"] };
+  const invoke = mocks.invoke.getMockImplementation()!;
+  mocks.invoke.mockImplementation(async (command: string, args?: { provider: string }) => {
+    if (command === "probe_external_agent") return args?.provider === "grok-build"
+      ? { version: "0.9.0", protocolVersion: 2, error: "未协商到 ACP v1。" }
+      : { version: "1.0.0", protocolVersion: null, error: null };
+    return invoke(command);
+  });
+  render(<FirstRunSetup initialConfig={config} onComplete={vi.fn()} />);
+  fireEvent.click(await screen.findByRole("button", { name: "跳过，稍后配置" }));
+  fireEvent.click(screen.getByRole("button", { name: "跳过 AI 配置" }));
+  await screen.findByText("检测到 2 个外部 Agent");
+  const codex = screen.getByRole("switch", { name: "Codex CLI" });
+  const grok = screen.getByRole("switch", { name: "Grok Build" });
+  expect(codex).not.toBeChecked();
+  fireEvent.click(codex);
+  fireEvent.click(grok);
+  expect(mocks.saveConfig).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "确认并继续" }));
+  expect(await screen.findByText(/0\.9\.0.*未协商到 ACP v1/)).toBeVisible();
+  expect(mocks.saveConfig).not.toHaveBeenCalled();
+  fireEvent.click(grok);
+  fireEvent.click(screen.getByRole("button", { name: "确认并继续" }));
+  await screen.findByRole("heading", { name: "准备好了，开始探索吧" });
+  expect(config.disabled_external_agents).toEqual([]);
+  expect(config.enabled_additional_external_agents).toBeUndefined();
+  expect(mocks.invoke).not.toHaveBeenCalledWith("probe_external_agent", { provider: "opencode" });
 });

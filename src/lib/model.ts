@@ -1,3 +1,5 @@
+import type { AgentReference } from "./agent_references";
+
 export const LOG_LEVEL_DEBUG = 0;
 export const LOG_LEVEL_INFO = 1;
 export const LOG_LEVEL_WARN = 2;
@@ -131,23 +133,44 @@ export interface CanvasAgentChatMessage {
     content: string;
     createdAt: string;
     pending?: boolean;
+    activities?: CanvasAgentActivity[];
+    references?: AgentReference[];
+    stopped?: boolean;
+    stopSource?: "app" | "agent";
+    conversationUpdate?: import("./agent_presentation").ConversationUpdate;
     error?: boolean;
 }
 
-export interface FileChatStreamChunkPayload {
-    request_id: string;
-    chunk: string;
+export interface CanvasAgentToolCall {
+    id: string;
+    name: string;
+    label: string;
+    status: "running" | "completed" | "failed" | "interrupted";
+    input: Record<string, string | number>;
+    durationMs: number | null;
+    resultCount: number | null;
+    failure: string | null;
 }
 
-export interface FileChatStreamDonePayload {
-    request_id: string;
-    content: string;
+export type CanvasAgentPlanStep = { text: string; status: "pending" | "running" | "completed" };
+
+export interface CanvasAgentSubagent {
+    id: string;
+    label: string;
+    agent: string | null;
+    sessionId: string | null;
+    parentId: string | null;
+    status: "running" | "completed" | "failed" | "interrupted" | "delegated";
+    output: string;
+    reasoning: string;
+    tools: string[];
 }
 
-export interface FileChatStreamErrorPayload {
-    request_id: string;
-    error: string;
-}
+export type CanvasAgentActivity =
+    | { kind: "reasoning"; id: string; text: string }
+    | { kind: "plan"; id: string; steps: CanvasAgentPlanStep[] }
+    | ({ kind: "tool" } & CanvasAgentToolCall)
+    | ({ kind: "subagent" } & CanvasAgentSubagent);
 
 export interface UserSubmissions {
     user_id: number;
@@ -321,12 +344,16 @@ export interface AppConfig {
     llm_temperature: Option<number>;
     llm_api_keys: LlmApiKeyEntry[];
     llm_active_api_key: string;
-    video_summary_prompt?: string;
+    video_summary_prompt?: string | null;
     experimental_video_topics?: boolean;
-    video_summary_context_tokens?: number;
-    video_summary_output_tokens?: number;
     theme: Theme;
     compact_mode: boolean;
+    file_preview_mode?: "canvas" | "inline";
+    video_workspace_v2?: boolean;
+    agent_send_with_modifier?: boolean;
+    agent_auto_title?: boolean;
+    disabled_external_agents?: import("./external_agents").ExternalAgentProvider[];
+    enabled_additional_external_agents?: import("./external_agents").ExternalAgentProvider[];
     experimental_task_center_only?: boolean;
     experimental_ppt_cleanup?: boolean;
     color_primary: Option<string>;

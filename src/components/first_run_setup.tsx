@@ -13,14 +13,19 @@ import { savePathValidator } from "../lib/utils";
 import { CanvasTokenGuideContent } from "./canvas_token_guide";
 import { LoginAlert } from "./login_alert";
 import { createAiDraft, saveAiDraft } from "../lib/llm_config";
+import { externalAgentEnabled, externalAgentProviders, requiresExternalAgentOptIn, setExternalAgentEnabled, type ExternalAgentProvider } from "../lib/external_agents";
+import { useExternalAgentDetection } from "../lib/use_external_agent_detection";
+import { ExternalAgentOptions } from "./external_agent_settings";
 import { FirstRunAiSetup } from "./first_run_ai_setup";
 
-const steps = ["连接 Canvas", "下载目录", "额外登录", "AI 模型", "开始探索"];
+const EXTERNAL_AGENTS_STEP = 4;
+const FINISH_STEP = 5;
+const steps = ["连接 Canvas", "下载目录", "额外登录", "AI 模型", "外部 Agent", "开始探索"];
 const features = [
   ["课程文件", "选择课程后浏览、预览和下载资料，也可以批量下载或同步课程文件。"],
   ["作业与日历", "查看作业要求、截止时间与提交情况，在日历中安排学习进度。"],
   ["课堂视频", "浏览直播与回放。优先使用 Canvas Token 鉴权，必要时使用额外登录态。"],
-  ["AI 学习助手", "与课程资料对话、生成课堂总结或使用 Canvas Agent。之后可在「系统设置 → AI 与模型」调整模型服务。"],
+  ["AI 学习助手", "在 Agents 中和课程资料对话、生成课堂总结。之后可在「系统设置 → AI 与模型」调整模型服务。"],
 ];
 
 export default function FirstRunSetupGate({ children }: { children: ReactNode }) {
@@ -103,6 +108,11 @@ export function FirstRunSetup({ initialConfig, onComplete, replay = false, onExi
   const [importing, setImporting] = useState(false);
   const [aiDraft, setAiDraft] = useState(() => createAiDraft(initialConfig));
   const [aiSaved, setAiSaved] = useState(false);
+  const [agentChoices, setAgentChoices] = useState<Partial<Record<ExternalAgentProvider, boolean>>>({});
+  const [suggestAgents, setSuggestAgents] = useState(!replay && !initialConfig.token.trim());
+  const [agentsConfirmed, setAgentsConfirmed] = useState(false);
+  const agentAttempt = useRef(0);
+  const detection = useExternalAgentDetection(step === EXTERNAL_AGENTS_STEP);
   const [extraReady, setExtraReady] = useState(false);
   const [error, setError] = useState("");
   const [fieldError, setFieldError] = useState("");
@@ -111,9 +121,51 @@ export function FirstRunSetup({ initialConfig, onComplete, replay = false, onExi
   const markExtraReady = useCallback(() => setExtraReady(true), []);
   const titleRef = useRef<HTMLHeadingElement>(null);
   useEffect(() => { titleRef.current?.focus(); }, [step]);
-  const moveTo = (next: number) => { setError(""); setFieldError(""); setStep(next); };
+  const moveTo = (next: number) => { agentAttempt.current++; setError(""); setFieldError(""); setStep(next); };
   const update = <K extends keyof AppConfig>(key: K, value: AppConfig[K]) => {
     setDraft((current) => ({ ...current, [key]: value })); setError(""); setFieldError("");
+  };
+
+  const agentSelected = (provider: ExternalAgentProvider) => {
+    const saved = externalAgentEnabled(provider, draft);
+    if (agentChoices[provider] === false) return false;
+    const proposed = agentChoices[provider] ?? (suggestAgents && !requiresExternalAgentOptIn(provider));
+    return saved || (proposed && !!detection.installed?.includes(provider));
+  };
+
+  const agentChanges = externalAgentProviders.filter((provider) => agentSelected(provider) !== externalAgentEnabled(provider, draft));
+  const canConfirmAgents = !detection.checking && !!(detection.installed?.length || agentChanges.length);
+
+  const clearAgentChoices = () => {
+    setAgentChoices({});
+    setSuggestAgents(false);
+  };
+
+  const confirmAgents = async () => {
+    if (!canConfirmAgents) return;
+    setError("");
+    const attempt = ++agentAttempt.current;
+    const probesPassed = await Promise.all(agentChanges.filter(agentSelected).map(detection.probe));
+    if (attempt !== agentAttempt.current) return;
+    if (probesPassed.includes(false)) {
+      setError("请选择能正常连接的 Agent。你可以取消勾选检测失败的项目，或跳过此步。");
+      return;
+    }
+
+    setBusy(true);
+    try {
+      if (agentChanges.length) {
+        const current = await getConfig(true);
+        const nextConfig = agentChanges.reduce((config, provider) => setExternalAgentEnabled(config, provider, agentSelected(provider)), current);
+        await saveConfig(nextConfig);
+        setDraft(nextConfig);
+      }
+      clearAgentChoices();
+      setAgentsConfirmed(true);
+      moveTo(FINISH_STEP);
+    } catch {
+      setError("外部 Agent 设置未能保存，请重试。你的选择仍保留在此页。");
+    } finally { setBusy(false); }
   };
 
   const next = async () => {
@@ -143,9 +195,10 @@ export function FirstRunSetup({ initialConfig, onComplete, replay = false, onExi
         try { nextConfig = saveAiDraft(current, aiDraft); }
         catch (error) { setError(error instanceof Error ? error.message : "请检查 AI 配置。"); return; }
         await saveConfig(nextConfig);
+        setDraft(nextConfig);
         setAiDraft(createAiDraft(nextConfig));
         setAiSaved(true);
-        moveTo(4);
+        moveTo(EXTERNAL_AGENTS_STEP);
       } else {
         // The QR login saves its cookie separately. Read the latest config before finishing.
         const current = await getConfig(true);
@@ -166,14 +219,16 @@ export function FirstRunSetup({ initialConfig, onComplete, replay = false, onExi
     } catch { setError("无法打开目录选择器，请重试或手动填写目录。"); }
   };
 
-  const titles = ["先连接你的 Canvas", "给课程资料一个固定位置", "按需连接额外登录态", "配置 AI 模型", "准备好了，开始探索吧"];
+  const titles = ["先连接你的 Canvas", "给课程资料一个固定位置", "按需连接额外登录态", "配置 AI 模型", "选择本机外部 Agent", "准备好了，开始探索吧"];
   const descriptions = [
     "Canvas Token 用于访问你的课程、文件、作业、成绩与日历，是使用应用的必要配置。",
     "下载和同步的课程资料会保存到这个目录。之后可在「系统设置 → 存储与下载」随时修改。",
     "课堂视频优先使用 Canvas Token 完成鉴权；失败时，会尝试使用额外登录态。部分需要统一身份认证的功能也会使用它。",
-    "可选配置模型服务，用于课程资料问答、课堂总结和 Canvas Agent。",
+    "为课程资料问答、课堂总结和内置 Canvas Agent 配置模型。之后可在「系统设置 → AI 与模型」切换。",
+    "选择要在 Canvas 中使用的本机 Agent。确认后会检查新选择的连接协议，模型与凭据由各 Agent 管理。",
     "基础配置已保存。先了解几个常用功能，再从课程文件开始。",
   ];
+  const optionalSteps = new Map([[2, extraReady], [3, aiSaved], [EXTERNAL_AGENTS_STEP, agentsConfirmed]]);
 
   return <Box component="main" aria-label="首次配置向导" sx={{ minHeight: "100dvh", display: "flex", flexDirection: { xs: "column", md: "row" } }}>
     <Box component="aside" sx={{ width: { md: 280 }, flexShrink: 0, bgcolor: "action.hover", borderRight: { md: 1 }, borderBottom: { xs: 1, md: 0 }, borderColor: "divider", p: { xs: 2.5, md: 4 } }}>
@@ -181,19 +236,19 @@ export function FirstRunSetup({ initialConfig, onComplete, replay = false, onExi
       <Typography variant="overline" color="primary">欢迎使用</Typography>
       <Typography variant="h4" sx={{ mt: 1, mb: 3 }}>首次配置</Typography>
       <Stepper activeStep={step} orientation="vertical" sx={{ display: { xs: "none", md: "flex" } }}>
-        {steps.map((label, index) => <Step key={label} completed={step > index && (index !== 2 || extraReady) && (index !== 3 || aiSaved)}>
-          <StepLabel optional={index === 2 ? <Typography variant="caption">{step > 2 && !extraReady ? "已跳过" : "可跳过"}</Typography> : index === 3 ? <Typography variant="caption">{step > 3 && !aiSaved ? "已跳过" : "可跳过"}</Typography> : undefined}>{label}</StepLabel>
+        {steps.map((label, index) => <Step key={label} completed={step > index && (optionalSteps.get(index) ?? true)}>
+          <StepLabel optional={optionalSteps.has(index) ? <Typography variant="caption">{step > index && !optionalSteps.get(index) ? "已跳过" : "可跳过"}</Typography> : undefined}>{label}</StepLabel>
         </Step>)}
       </Stepper>
       <Typography variant="body2" color="text.secondary" sx={{ display: { md: "none" } }} aria-live="polite">第 {step + 1} / {steps.length} 步 · {steps[step]}</Typography>
     </Box>
     <Box sx={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column" }}>
       <Box sx={{ flex: 1, width: "100%", maxWidth: 920, mx: "auto", p: { xs: 2.5, sm: 4, lg: 6 } }}>
-        <Chip size="small" variant="outlined" color="primary" label={`第 ${step + 1} 步 / 共 ${steps.length} 步${step === 2 || step === 3 ? " · 可选" : ""}`} sx={{ mb: 2.5 }} />
+        <Chip size="small" variant="outlined" color="primary" label={`第 ${step + 1} 步 / 共 ${steps.length} 步${optionalSteps.has(step) ? " · 可选" : ""}`} sx={{ mb: 2.5 }} />
         <Typography component="h1" variant="h3" tabIndex={-1} ref={titleRef} sx={{ outline: "none", mb: 1.5 }}>{titles[step]}</Typography>
         <Typography color="text.secondary" sx={{ mb: 4 }}>{descriptions[step]}</Typography>
         <Stack spacing={3}>
-          {replay && <Alert severity="info">你正在重新体验配置向导，已有配置已填入。「保存并继续」会保存填写内容；仅查看或返回设置不会修改配置。</Alert>}
+          {replay && <Alert severity="info">你正在重新体验配置向导，已有配置已填入。确认或保存当前步骤后会应用该步骤的修改。</Alert>}
           {error && <Alert severity="error">{error}</Alert>}
           {step === 0 && <>
             <TextField select label="账号类型" value={draft.account_type} disabled={busy} onChange={(event) => update("account_type", event.target.value as AppConfig["account_type"])}>
@@ -221,7 +276,14 @@ export function FirstRunSetup({ initialConfig, onComplete, replay = false, onExi
           </>}
           {step === 3 && <FirstRunAiSetup draft={aiDraft} onChange={setAiDraft} canImport={extraReady || Boolean(draft.ja_auth_cookie?.trim())}
             busy={busy || importing} onImportingChange={setImporting} />}
-          {step === 4 && <>
+          {step === EXTERNAL_AGENTS_STEP && <>
+            <ExternalAgentOptions detection={detection} isSelected={agentSelected} busy={busy || detection.checking}
+              onToggle={(provider, enabled) => { setAgentChoices((current) => ({ ...current, [provider]: enabled })); setError(""); }} />
+            <Typography variant="body2" color="text.secondary">
+              内置 Canvas Agent 使用上一步配置的 AI 模型。外部 Agent 可稍后在「系统设置 → AI 与模型」中启用。
+            </Typography>
+          </>}
+          {step === FINISH_STEP && <>
             <Alert severity="success">Canvas 和下载目录已配置。{extraReady ? "额外登录态已连接。" : "额外登录态可稍后在系统设置中连接。"}</Alert>
             <Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr" }, gap: 2 }}>
               {features.map(([title, description]) => <Card key={title} variant="outlined"><CardContent>
@@ -235,13 +297,18 @@ export function FirstRunSetup({ initialConfig, onComplete, replay = false, onExi
       <Box component="footer" sx={{ position: "sticky", bottom: 0, bgcolor: "background.paper", borderTop: 1, borderColor: "divider", p: { xs: 2, sm: 3 }, zIndex: 1 }}>
         <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={2} sx={{ maxWidth: 820, mx: "auto" }}>
           <Stack direction="row" spacing={1}>
-            {onExit && <Button disabled={busy || loginSaving || importing} onClick={onExit}>返回设置</Button>}
+            {onExit && <Button disabled={busy || loginSaving || importing} onClick={() => { agentAttempt.current++; onExit(); }}>返回设置</Button>}
             <Button disabled={step === 0 || busy || loginSaving || importing} onClick={() => moveTo(step - 1)}>上一步</Button>
           </Stack>
           <Stack direction="row" spacing={1} flexWrap="wrap" justifyContent="flex-end">
-            {step === 3 && <Button disabled={busy || importing} onClick={() => moveTo(4)}>跳过 AI 配置</Button>}
-            <Button variant="contained" disabled={busy || loginSaving || importing} onClick={() => void next()} endIcon={busy || loginSaving ? <CircularProgress size={18} color="inherit" /> : <ArrowForwardRoundedIcon />}>
-              {importing ? "正在导入…" : loginSaving ? "正在保存登录态…" : busy ? (step === 0 ? "正在验证…" : "正在保存…") : ["验证并继续", "保存并继续", extraReady ? "继续" : "跳过，稍后配置", "保存并继续", "开始使用"][step]}
+            {step === 3 && <Button disabled={busy || importing} onClick={() => moveTo(EXTERNAL_AGENTS_STEP)}>跳过 AI 配置</Button>}
+            {step === EXTERNAL_AGENTS_STEP && <Button disabled={busy} onClick={() => { clearAgentChoices(); moveTo(FINISH_STEP); }}>跳过外部 Agent</Button>}
+            <Button variant="contained" disabled={busy || loginSaving || importing || (step === EXTERNAL_AGENTS_STEP && !canConfirmAgents)}
+              onClick={() => void (step === EXTERNAL_AGENTS_STEP ? confirmAgents() : next())}
+              endIcon={busy || loginSaving || (step === EXTERNAL_AGENTS_STEP && detection.checking) ? <CircularProgress size={18} color="inherit" /> : <ArrowForwardRoundedIcon />}>
+              {importing ? "正在导入…" : loginSaving ? "正在保存登录态…" : busy ? (step === 0 ? "正在验证…" : "正在保存…")
+                : step === EXTERNAL_AGENTS_STEP && detection.checking ? "正在检查连接…"
+                : ["验证并继续", "保存并继续", extraReady ? "继续" : "跳过，稍后配置", "保存并继续", "确认并继续", "开始使用"][step]}
             </Button>
           </Stack>
         </Stack>

@@ -439,7 +439,7 @@ export function useData<T>(
     if (shouldFetch) {
       mutate();
     }
-  }, [command, args]);
+  }, [command, args, shouldFetch]);
   return {
     data,
     isLoading,
@@ -450,8 +450,8 @@ export function useData<T>(
 
 export { useCourseSyllabus } from "./course_syllabus";
 
-export function useCourses() {
-  const courses = useData<Course[]>("list_courses", true);
+export function useCourses(shouldFetch = true) {
+  const courses = useData<Course[]>("list_courses", shouldFetch);
 
   return {
     ...courses,

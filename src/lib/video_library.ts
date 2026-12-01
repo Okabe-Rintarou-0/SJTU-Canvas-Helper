@@ -113,9 +113,6 @@ export interface VideoSubtitleTrack {
   chatterCount: number;
 }
 export interface VideoSubtitleVersions { tracks: VideoSubtitleTrack[]; warnings: string[] }
-export interface VideoRecordingStatus { subtitleAvailable: boolean; transcriptAvailable: boolean }
-
-export const hasVideoMaterial = (material: VideoMaterial) => (material.subtitleAvailable && material.summarySubtitleAvailable !== false) || material.ocrAvailable === true || material.transcriptAvailable === true;
 
 // Any playable source can supply the shared audio; only modern sources expose
 // Canvas transcript/PPT readiness hints.
@@ -146,5 +143,10 @@ export function parseVideoCitation(href: string | undefined): { key: string; sec
 }
 
 export function formatVideoTimestamp(seconds: number): string {
-  return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60].map((part) => String(part).padStart(2, "0")).join(":");
+  const milliseconds = Math.round(seconds * 1000);
+  const wholeSeconds = Math.floor(milliseconds / 1000);
+  const time = [Math.floor(wholeSeconds / 3600), Math.floor(wholeSeconds / 60) % 60, wholeSeconds % 60]
+    .map((part) => String(part).padStart(2, "0")).join(":");
+  const fraction = milliseconds % 1000;
+  return fraction ? `${time}.${String(fraction).padStart(3, "0")}` : time;
 }

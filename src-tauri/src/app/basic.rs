@@ -270,6 +270,8 @@ impl App {
         }
         let config_path = App::get_config_path(account);
         let config = App::read_config_from_file(&config_path)?;
+        let _agent_account = crate::external_agent::ACCOUNT_CHANGE.write().await;
+        crate::external_agent::close_all().await;
         crate::diagnostics::protect_config(&config);
         let base_url = Self::get_base_url(&config.account_type);
         self.client.set_base_url(base_url).await;
@@ -773,11 +775,36 @@ impl App {
         self.client.list_course_files(course_id, &token).await
     }
 
+    pub(crate) async fn get_reference_file(&self, file_id: i64, course_id: Option<i64>) -> Result<File> {
+        let token = self.config.read().await.token.clone();
+        self.client.get_reference_file(file_id, course_id, &token).await
+    }
+
+    pub(crate) async fn get_reference_module_file(&self, item_id: i64, course_id: Option<i64>) -> Result<File> {
+        let invalid = || AppError::AgentReference("当前课程中没有可读取的外部 PDF 或 DOCX 文件".to_owned());
+        let course_id = course_id.ok_or_else(invalid)?;
+        let item = self.list_external_module_items(course_id).await?.into_iter()
+            .find(|item| item.id == item_id).ok_or_else(invalid)?;
+        let url = item.external_url.ok_or_else(invalid)?;
+        let parsed = reqwest::Url::parse(&url).map_err(|_| invalid())?;
+        let name = parsed.path_segments().and_then(|mut segments| segments.next_back()).ok_or_else(invalid)?;
+        let name = urlencoding::decode(name).map_err(|_| invalid())?.into_owned();
+        if !matches!(parsed.scheme(), "https" | "http") || !name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("pdf") || ext.eq_ignore_ascii_case("docx")) {
+            return Err(invalid());
+        }
+        Ok(File { id: item.id, display_name: name.clone(), filename: name, url, ..Default::default() })
+    }
+
     pub async fn get_file_preview_session_url(&self, file_id: i64) -> Result<String> {
         let token = self.config.read().await.token.clone();
         self.client
             .get_file_preview_session_url(file_id, &token)
             .await
+    }
+
+    pub async fn get_file_preview_url(&self, file_id: i64) -> Result<String> {
+        let token = self.config.read().await.token.clone();
+        self.client.get_file_preview_url(file_id, &token).await
     }
 
     pub async fn list_course_images(&self, course_id: i64) -> Result<Vec<File>> {
@@ -1132,8 +1159,14 @@ impl App {
         if config.proxy_port == 0 {
             return Err(AppError::VideoDownloadError("播放代理端口必须为 1–65535 之间的整数，请前往「设置 → 高级与实验 → 播放代理端口」修改".into()));
         }
-        crate::model::VideoSummaryOptions { prompt: config.video_summary_prompt.clone(),
-            context_tokens: config.video_summary_context_tokens, output_tokens: config.video_summary_output_tokens }.validate()?;
+        let _agent_account = crate::external_agent::ACCOUNT_CHANGE.write().await;
+        let agent_account_changed = {
+            let previous = self.config.read().await;
+            previous.account_type != config.account_type || previous.token != config.token
+        };
+        if agent_account_changed {
+            crate::external_agent::close_all().await;
+        }
         crate::diagnostics::protect_config(&config);
         let account = self.current_account.read().await.clone();
         let config_path = App::get_config_path(&account);
@@ -1176,36 +1209,16 @@ impl App {
         self.client.llm_snapshot().await
     }
 
-    pub async fn explain_file(&self, file: &File) -> Result<String> {
-        self.client.explain_file(file).await
-    }
-
-    pub async fn chat_with_file(&self, file: &File, messages: &[LLMChatMessage]) -> Result<String> {
-        self.client.chat_with_file(file, messages).await
-    }
-
-    pub async fn chat_with_file_stream(
+    pub(crate) async fn read_reference_file(
         &self,
-        file: &File,
-        messages: &[LLMChatMessage],
-        on_chunk: &mut (dyn FnMut(String) + Send),
-    ) -> Result<String> {
-        self.client.chat_with_file_stream(file, messages, on_chunk).await
-    }
-
-    pub async fn summarize_subtitle(&self, canvas_course_id: i64) -> Result<String> {
-        self.client.summarize_subtitle(canvas_course_id).await
-    }
-
-    pub async fn chat_with_subtitle_stream(
-        &self,
-        canvas_course_id: i64,
-        messages: &[LLMChatMessage],
-        on_chunk: &mut (dyn FnMut(String) + Send),
-    ) -> Result<String> {
-        self.client
-            .chat_with_subtitle_stream(canvas_course_id, messages, on_chunk)
-            .await
+        file_id: i64,
+        course_id: Option<i64>,
+        module_item: bool,
+    ) -> Result<(File, String)> {
+        let file = if module_item { self.get_reference_module_file(file_id, course_id).await? }
+            else { self.get_reference_file(file_id, course_id).await? };
+        let text = self.client.read_file_content(&file).await?;
+        Ok((file, text))
     }
 
     pub fn check_path(path: &str) -> bool {

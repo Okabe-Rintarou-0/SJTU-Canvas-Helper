@@ -3,6 +3,7 @@ import DocViewer, { type IDocument } from "@cyntler/react-doc-viewer";
 import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
 import InsertDriveFileRoundedIcon from "@mui/icons-material/InsertDriveFileRounded";
 import {
+  Alert,
   Box,
   Button,
   CircularProgress,
@@ -14,9 +15,10 @@ import {
   Typography,
 } from "@mui/material";
 import { alpha, useTheme } from "@mui/material/styles";
-import { CSSProperties, ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { CSSProperties, ReactNode, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 
 import { File } from "../lib/model";
+import { configStore } from "../lib/store";
 import {
   canConvertFileToPdf,
   getPdfFileName,
@@ -153,16 +155,23 @@ export default function PreviewModal(props: PreviewModalProps) {
   return <PreviewDialog key={key} {...props} />;
 }
 
-function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodyStyle }: PreviewModalProps) {
+export function FilePreviewContent({ files, bodyStyle, active = true }: { files: File[]; bodyStyle?: CSSProperties; active?: boolean }) {
+  const key = JSON.stringify(files.map(({ id, display_name, url }) => [id, display_name, url]));
+  return <PreviewDialog key={key} compact open={active} files={files} bodyStyle={bodyStyle} />;
+}
+
+function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodyStyle, compact = false }: PreviewModalProps & { compact?: boolean }) {
   const theme = useTheme();
   const primaryFile = files[0];
-  const onlineFile = files.length === 1 && isCanvasPreview(primaryFile) ? primaryFile : undefined;
+  const preferredMode = useSyncExternalStore(configStore.subscribe, () => configStore.getState().config.data?.file_preview_mode);
+  const onlineFile = preferredMode !== "inline" && files.length === 1 && isCanvasPreview(primaryFile) ? primaryFile : undefined;
+  const [windowError, setWindowError] = useState("");
   const [canvasSlot, setCanvasSlot] = useState<HTMLDivElement | null>(null);
   const [attempt, setAttempt] = useState<PreviewAttempt>(() => ({
-    mode: onlineFile && /\.doc$/i.test(onlineFile.display_name) ? "canvas" : "local",
+    mode: onlineFile && (preferredMode === "canvas" || preferredMode === undefined && /\.doc$/i.test(onlineFile.display_name)) ? "canvas" : "local",
     failed: [],
   }));
-  const [loaded, setLoaded] = useState<{ attempt: PreviewAttempt; docs: IDocument[] }>();
+  const [loaded, setLoaded] = useState<{ attempt: PreviewAttempt; docs: IDocument[]; canvasUrl?: string }>();
   const ready = loaded?.attempt === attempt;
   const showCanvas = attempt.mode === "canvas" && !attempt.exhausted;
   const docs = ready ? loaded.docs : undefined;
@@ -182,14 +191,21 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
   const renderers = useMemo(() => createPreviewRenderers(BasicRenderers, failLocal), [failLocal]);
 
   useEffect(() => {
-    if (!open || !showCanvas || !onlineFile || !canvasSlot) return;
+    if (!open || !showCanvas || !onlineFile) return;
     let active = true;
+    if (compact) {
+      void invoke<string>("get_file_preview_url", { fileId: onlineFile.id }).then((canvasUrl) => {
+        if (active) setLoaded({ attempt, docs: [], canvasUrl });
+      }).catch(() => { if (active) fail("canvas"); });
+      return () => { active = false; };
+    }
+    if (!canvasSlot) return;
     const canvas = mountCanvasPreview(onlineFile, canvasSlot);
     void canvas.ready.then(() => {
       if (active) setLoaded({ attempt, docs: [] });
     }).catch(() => { if (active) fail("canvas"); });
     return () => { active = false; canvas.close(); };
-  }, [open, showCanvas, onlineFile, canvasSlot, attempt, fail]);
+  }, [open, showCanvas, onlineFile, canvasSlot, attempt, fail, compact]);
 
   useEffect(() => {
     if (!open || !files.length || attempt.mode !== "local" || attempt.exhausted) return;
@@ -215,6 +231,42 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
     header: { disableHeader: files.length === 1, disableFileName: true, retainURLParams: true },
     noRenderer: { overrideComponent: PreviewUnavailable },
   }), [files.length]);
+
+  const content = <>
+    {showCanvas && !compact && <Box ref={setCanvasSlot} aria-label="Canvas 在线预览" sx={{ position: "absolute", inset: 0, pointerEvents: "none" }} />}
+    {attempt.exhausted ? (
+      <PreviewUnavailable
+        fileName={primaryFile?.display_name ?? ""}
+        document={primaryFile?.url ? { uri: primaryFile.url } : undefined}
+        failed
+      />
+    ) : !ready ? (
+      <Stack spacing={2} alignItems="center" justifyContent="center" sx={{ flex: 1 }}>
+        <CircularProgress />
+        <Typography color="text.secondary">
+          {showCanvas
+            ? "正在连接 Canvas 在线预览…"
+            : primaryFile && /\.ppt$/i.test(primaryFile.display_name)
+              ? "正在将旧版 PowerPoint 转换为 PDF…"
+              : "正在准备预览…"}
+        </Typography>
+      </Stack>
+    ) : showCanvas && compact && loaded?.canvasUrl ? (
+      <Box component="iframe" title={`Canvas 在线预览：${onlineFile?.display_name ?? ""}`}
+        src={loaded.canvasUrl} referrerPolicy="no-referrer" sx={{ flex: 1, minHeight: 0, width: "100%", border: 0 }} />
+    ) : docs?.length ? (
+      <PreviewErrorContext.Provider value={failLocal}>
+        <DocViewer
+          style={{ flex: 1, minHeight: 0, backgroundColor: "transparent", ...(compact ? {} : bodyStyle) }}
+          config={viewerConfig}
+          pluginRenderers={renderers}
+          documents={docs}
+        />
+      </PreviewErrorContext.Provider>
+    ) : null}
+  </>;
+
+  if (compact) return <Box style={bodyStyle} sx={{ display: "flex", flexDirection: "column", minHeight: 0, overflow: "hidden" }}>{content}</Box>;
 
   return (
     <Dialog
@@ -278,6 +330,13 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
           </Stack>
 
           <Stack direction="row" spacing={1} alignItems="center">
+            {onlineFile && showCanvas && (
+              <Button size="small" onClick={() => {
+                setWindowError("");
+                void invoke("open_file_preview_window", { fileId: onlineFile.id, title: onlineFile.display_name })
+                  .catch((error) => setWindowError(String(error)));
+              }}>在独立窗口打开</Button>
+            )}
             {onlineFile && (
               <Button size="small" onClick={switchMode} sx={{ flexShrink: 0 }}>
                 {attempt.mode === "canvas" ? "使用内置预览" : "使用 Canvas 预览"}
@@ -289,6 +348,7 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
           </Stack>
         </Stack>
       </DialogTitle>
+      {windowError && <Alert severity="error" onClose={() => setWindowError("")}>无法打开独立窗口。{windowError}</Alert>}
 
       <DialogContent
         dividers={false}
@@ -306,34 +366,7 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
               : alpha("#eff6ff", 0.42),
         }}
       >
-        {showCanvas && <Box ref={setCanvasSlot} aria-label="Canvas 在线预览" sx={{ position: "absolute", inset: 0, pointerEvents: "none" }} />}
-        {attempt.exhausted ? (
-          <PreviewUnavailable
-            fileName={primaryFile?.display_name ?? ""}
-            document={primaryFile?.url ? { uri: primaryFile.url } : undefined}
-            failed
-          />
-        ) : !ready ? (
-          <Stack spacing={2} alignItems="center" justifyContent="center" sx={{ flex: 1 }}>
-            <CircularProgress />
-            <Typography color="text.secondary">
-              {showCanvas
-                ? "正在连接 Canvas 在线预览…"
-                : primaryFile && /\.ppt$/i.test(primaryFile.display_name)
-                  ? "正在将旧版 PowerPoint 转换为 PDF…"
-                  : "正在准备预览…"}
-            </Typography>
-          </Stack>
-        ) : docs?.length ? (
-          <PreviewErrorContext.Provider value={failLocal}>
-            <DocViewer
-              style={{ flex: 1, minHeight: 0, backgroundColor: "transparent", ...bodyStyle }}
-              config={viewerConfig}
-              pluginRenderers={renderers}
-              documents={docs}
-            />
-          </PreviewErrorContext.Provider>
-        ) : null}
+        {content}
       </DialogContent>
       {footer ? (
         <Box

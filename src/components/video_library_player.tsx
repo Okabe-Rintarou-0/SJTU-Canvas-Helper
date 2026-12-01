@@ -1,4 +1,5 @@
 import WorkspaceSelect from "./workspace_select";
+import ChatBubbleOutlineRoundedIcon from "@mui/icons-material/ChatBubbleOutlineRounded";
 import { useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { Alert, Box, Button, Chip, CircularProgress, Collapse, Card, CardContent, FormControlLabel, MenuItem, Slider, Stack, Switch, Typography } from "@mui/material";
@@ -7,7 +8,6 @@ import { surfaceCardSx } from "../lib/styles";
 import { getConfig } from "../lib/config";
 import { srtToVtt } from "../lib/utils";
 import { canSummarizeRecording, recordingKey, type SubtitleProofreadResult, type VideoMaterial, type VideoSession, type VideoSubtitleTrack, type VideoSubtitleVersions } from "../lib/video_library";
-import { videoSummarySession } from "../lib/video_summary_session";
 import { recordingRequest, resolveRecording, enqueueVideoTrack } from "../lib/video_library_tasks";
 import type { CanvasVideo, VideoPlayInfo } from "../lib/model";
 import { useMediaElement } from "../lib/media_element";
@@ -29,23 +29,27 @@ function playbackURL(url: string, port: number, source: CanvasVideo["source"]): 
   return url;
 }
 
-export default function VideoLibraryPlayer({ session, course, initialKey, seconds = 0, seekRequest, onMiniChange, topics = {}, onTopicChange, onClose, onSummarize }: {
+type PlayerProps = {
   course?: DownloadCourse;
-  session: VideoSession; initialKey: string; seconds?: number; seekRequest?: string; onMiniChange?: (mini: boolean) => void; topics?: Record<string, string>; onTopicChange?: (key: string, topic: string) => void; onClose: () => void; onSummarize: (video: CanvasVideo) => void;
-}) {
+  session: VideoSession; initialKey: string; seconds?: number; seekRequest?: string; compact?: boolean; visible?: boolean;
+  onMiniChange?: (mini: boolean) => void; onActiveChange?: (key: string) => void; topics?: Record<string, string>;
+  onTopicChange?: (key: string, topic: string) => void; onClose: () => void; onSummarize?: (video: CanvasVideo) => void;
+  onAsk?: (video: CanvasVideo, timeMs: number) => boolean;
+};
+
+export default function VideoLibraryPlayer(props: PlayerProps) {
+  const { session, course, onClose } = props;
   // Replacing the playlist can invalidate the previous selection before effects
   // run. Mount a fresh selection for that range, while preserving playback on
   // ordinary parent renders and same-range citation seeks.
   if (!session.videos.length) return <Alert severity="info">此播放范围内没有录像。<Button onClick={onClose}>关闭播放</Button></Alert>;
-  return <PlayerSession key={JSON.stringify([course?.id, session.id, session.videos.map(recordingKey)])} {...{ session, course, initialKey, seconds, seekRequest, onMiniChange, topics, onTopicChange, onClose, onSummarize }} />;
+  return <PlayerSession key={JSON.stringify([course?.id, session.id, session.videos.map(recordingKey)])} {...props} />;
 }
 
-function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, onMiniChange, topics = {}, onTopicChange, onClose, onSummarize }: {
-  course?: DownloadCourse;
-  session: VideoSession; initialKey: string; seconds?: number; seekRequest?: string; onMiniChange?: (mini: boolean) => void; topics?: Record<string, string>; onTopicChange?: (key: string, topic: string) => void; onClose: () => void; onSummarize: (video: CanvasVideo) => void;
-}) {
+function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, compact, visible = true, onMiniChange, onActiveChange, topics = {}, onTopicChange, onClose, onSummarize, onAsk }: PlayerProps) {
   const [mini, setMini] = useState(false);
   const [active, setActive] = useState(() => session.videos.some((v) => recordingKey(v) === initialKey) ? initialKey : recordingKey(session.videos.find((v) => v.playable || v.alternatives?.some((a) => a.playable)) ?? session.videos[0]));
+  useEffect(() => { onActiveChange?.(active); }, [active, onActiveChange]);
   const [tracks, setTracks] = useState<VideoPlayInfo[]>([]);
   const [downloadNotice, setDownloadNotice] = useState("");
   const playbackStates = useRef(new Map<number, { time: number; rate: number; paused: boolean }>());
@@ -79,7 +83,14 @@ function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, 
   const { ref: subRef, attach: attachSub } = useMediaElement();
   const overlayRef = useRef<HTMLDivElement>(null);
   const seek = useRef(seconds);
+  const pendingSeeks = useRef(new WeakMap<HTMLVideoElement, { seconds: number; issued: boolean }>());
   const video = session.videos.find((v) => recordingKey(v) === active)!;
+  const askAtCurrentTime = () => {
+    const element = mainRef.current;
+    if (!element || !Number.isFinite(element.currentTime)) return;
+    const timeMs = Math.max(0, Math.round(element.currentTime * 1000));
+    if (onAsk?.(video, timeMs) && !element.paused) element.pause();
+  };
 
   useEffect(() => { onMiniChange?.(false); }, [onMiniChange]);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
@@ -91,7 +102,6 @@ function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, 
     onStatus.onmessage = (message) => { if (mounted.current) setProofreading({ key, running: true, message }); };
     try {
       const { material, report, track } = await invoke<SubtitleProofreadResult>("proofread_video_subtitles", { request: recordingRequest(video), onStatus });
-      videoSummarySession.clearMaterials();
       if (mounted.current) {
         if (validVideoTopic(report.topic)) onTopicChange?.(key, report.topic);
         if (activeRef.current === key) { setSubtitleSrt(material.srt); setSubtitleSource("local"); setShowChatter(false);
@@ -112,6 +122,33 @@ function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, 
     setSubtitleSrt(showChatter ? track.fullSrt : track.srt);
   };
 
+  const applyPendingSeek = (element: HTMLVideoElement, retry = true) => {
+    const pending = pendingSeeks.current.get(element);
+    if (!pending) return;
+    const { duration, seekable } = element;
+    const target = Number.isFinite(duration) && duration > 0 ? Math.min(pending.seconds, duration) : pending.seconds;
+    if (Math.abs(element.currentTime - target) < 0.05) {
+      if (element.readyState >= 1 && !element.seeking) pendingSeeks.current.delete(element);
+      return;
+    }
+    if (element.seeking || (!retry && pending.issued)) return;
+    // WebView can initially report only the buffered range and expand it asynchronously.
+    if (seekable?.length) {
+      let index = 0;
+      while (index < seekable.length && (target < seekable.start(index) || target > seekable.end(index))) index++;
+      if (index === seekable.length) return;
+    }
+    try {
+      element.currentTime = target;
+      pending.issued = true;
+    } catch { /* Try again after the media reports readiness or a new seekable range. */ }
+  };
+  const seekElement = (element: HTMLVideoElement | null, seconds: number) => {
+    if (!element) return;
+    pendingSeeks.current.set(element, { seconds, issued: false });
+    applyPendingSeek(element);
+  };
+
   useEffect(() => {
     if (!subtitleSrt) { setSubtitle(undefined); return; }
     const url = URL.createObjectURL(new Blob([srtToVtt(subtitleSrt)], { type: "text/vtt" }));
@@ -123,11 +160,19 @@ function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, 
     seek.current = seconds;
     playbackStates.current.clear();
     if (session.videos.some((v) => recordingKey(v) === initialKey)) setActive(initialKey);
-    if (mainRef.current && active === initialKey) mainRef.current.currentTime = seconds;
-    if (sync && subRef.current && active === initialKey) subRef.current.currentTime = seconds;
+    if (active === initialKey) {
+      seekElement(mainRef.current, seconds);
+      if (sync) seekElement(subRef.current, seconds);
+    }
     // A new citation may target the current recording at a different timestamp.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialKey, seconds, seekRequest]);
+
+  useEffect(() => {
+    if (visible) return;
+    mainRef.current?.pause();
+    subRef.current?.pause();
+  }, [visible, mainRef, subRef]);
 
   useEffect(() => {
     let cancelled = false;
@@ -187,9 +232,9 @@ function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, 
   const restore = (element: HTMLVideoElement | null, index: number) => {
     if (!element) return;
     const saved = playbackStates.current.get(index);
-    element.currentTime = saved?.time ?? seek.current;
+    seekElement(element, saved?.time ?? seek.current);
     element.playbackRate = saved?.rate ?? 1;
-    if (saved?.paused) element.pause();
+    if (!visible || (saved ? saved.paused : compact)) element.pause();
     else void element.play().catch(() => {});
   };
   const changeMain = (next: number) => {
@@ -204,11 +249,12 @@ function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, 
     const next = session.videos.slice(index + 1).find(playable);
     if (continuous && next) switchVideo(recordingKey(next));
   };
-  return <Card sx={{ ...surfaceCardSx, minWidth: 0, ...(mini ? { position: "fixed", bottom: 16, right: 16, width: { xs: "calc(100vw - 32px)", sm: 380 }, zIndex: 1100, boxShadow: 8 } : {}) }}>
-    <Box sx={{ p: 1.5 }}><Stack direction="row" alignItems="center" justifyContent="space-between" gap={1}>
+  return <Card sx={{ ...surfaceCardSx, minWidth: 0, ...(mini ? { position: "fixed", bottom: 16,
+    right: "calc(16px + var(--canvas-agent-dock-width, 0px))", width: { xs: "calc(100vw - 32px)", sm: 380 }, zIndex: 1100, boxShadow: 8 } : {}) }}>
+    {!compact && <Box sx={{ p: 1.5 }}><Stack direction="row" alignItems="center" justifyContent="space-between" gap={1}>
       <Typography fontWeight={700} noWrap title={session.title} sx={{ minWidth: 0, flex: 1 }}>{session.title}</Typography><Stack direction="row"><Button onClick={() => { setMini(!mini); onMiniChange?.(!mini); }}>{mini ? "展开" : "迷你播放"}</Button><Button onClick={onClose}>关闭播放</Button></Stack>
-    </Stack></Box>
-    <CardContent sx={{ pt: 0, p: mini ? 1 : 2 }}>
+    </Stack></Box>}
+    <CardContent sx={{ pt: 0, p: mini || compact ? 1 : 2 }}>
       <Box sx={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 2 }}>
         <Stack spacing={1.5} sx={{ minWidth: 0 }}>
           {error && (proxyError
@@ -216,8 +262,11 @@ function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, 
             : <Alert severity="error" action={<Button onClick={() => setRetry((v) => v + 1)}>重试</Button>}>{error}</Alert>)}
           <Box sx={{ bgcolor: "#000", aspectRatio: "16/9", position: "relative", overflow: "hidden", borderRadius: "8px" }}>
             {loading && <CircularProgress sx={{ position: "absolute", top: "45%", left: "48%" }} />}
-            {urls[main] && <video key={`${active}:${main}`} ref={attachMain} src={urls[main]} controls autoPlay
+            {urls[main] && <video key={`${active}:${main}`} ref={attachMain} src={urls[main]} controls autoPlay={!compact && visible} preload="auto"
               onLoadedMetadata={() => restore(mainRef.current, main)}
+              onCanPlay={(event) => applyPendingSeek(event.currentTarget)}
+              onProgress={(event) => applyPendingSeek(event.currentTarget)}
+              onSeeked={(event) => applyPendingSeek(event.currentTarget, false)}
               onEnded={nextVideo} onError={() => { setProxyError(undefined); setError("视频加载失败，请重试或切换机位"); }}
               style={{ width: "100%", height: "100%", objectFit: "contain" }}>
               {subtitle && <track key={subtitle} kind="subtitles" label="中文字幕" srcLang="zh" src={subtitle} default />}
@@ -225,25 +274,33 @@ function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, 
             {secondary >= 0 && urls[secondary] && <Draggable nodeRef={overlayRef} bounds="parent" handle=".video-drag-handle">
               <div ref={overlayRef} style={{ position: "absolute", top: 12, left: 12, width: `${size}%`, opacity, visibility: size === 0 ? "hidden" : "visible" }}>
                 <div className="video-drag-handle" style={{ background: "#222", color: "white", fontSize: 12, cursor: "move", padding: 3 }}>拖动副屏</div>
-                <video key={`${active}:${secondary}`} ref={attachSub} src={urls[secondary]} onLoadedMetadata={() => restore(subRef.current, secondary)} muted controls style={{ width: "100%", display: "block" }} />
+                <video key={`${active}:${secondary}`} ref={attachSub} src={urls[secondary]} onLoadedMetadata={() => restore(subRef.current, secondary)}
+                  onCanPlay={(event) => applyPendingSeek(event.currentTarget)}
+                  onProgress={(event) => applyPendingSeek(event.currentTarget)}
+                  onSeeked={(event) => applyPendingSeek(event.currentTarget, false)}
+                  muted controls style={{ width: "100%", display: "block" }} />
               </div>
             </Draggable>}
           </Box>
-          <Stack direction="row" flexWrap="wrap" gap={1} alignItems="center" sx={{ display: mini ? "none" : "flex" }}>
-            {urls.length > 0 && <WorkspaceSelect size="small" label="主机位" value={main} sx={{ minWidth: 120 }} onChange={(e) => changeMain(+e.target.value)}>{urls.map((_, i) => <MenuItem key={i} value={i}>机位 {i + 1}</MenuItem>)}</WorkspaceSelect>}
-            {urls.length > 1 && <WorkspaceSelect size="small" label="副屏" value={secondary} sx={{ minWidth: 120 }} onChange={(e) => { remember(); setSecondary(+e.target.value); }}>
-              <MenuItem value={-1}>关闭</MenuItem>{urls.map((_, i) => i !== main && <MenuItem key={i} value={i}>机位 {i + 1}</MenuItem>)}
-            </WorkspaceSelect>}
-            {secondary >= 0 && <Button onClick={() => changeMain(secondary)}>交换主副屏</Button>}
-            {tracks[main] && <Button onClick={() => { enqueueVideoTrack(video, tracks[main], main, course); setDownloadNotice(`机位 ${main + 1} 已加入下载任务`); }}>下载当前机位</Button>}
-            <Button onClick={() => setSettings(!settings)}>播放设置</Button>
-            <Button variant="contained" disabled={!canSummarizeRecording(video)} onClick={() => onSummarize(video)}>总结当前小节</Button>
+          <Stack direction="row" flexWrap="wrap" gap={1} alignItems="center" sx={{ display: mini && !onAsk ? "none" : "flex" }}>
+            {onAsk && <Button size="small" startIcon={<ChatBubbleOutlineRoundedIcon />} onClick={askAtCurrentTime}
+              disabled={loading || !urls[main] || !!error} title="引用当前位置并提问">问 Agents</Button>}
+            {!mini && <>
+              {urls.length > 0 && <WorkspaceSelect size="small" label="主机位" value={main} sx={{ minWidth: 120 }} onChange={(e) => changeMain(+e.target.value)}>{urls.map((_, i) => <MenuItem key={i} value={i}>机位 {i + 1}</MenuItem>)}</WorkspaceSelect>}
+              {urls.length > 1 && <WorkspaceSelect size="small" label="副屏" value={secondary} sx={{ minWidth: 120 }} onChange={(e) => { remember(); setSecondary(+e.target.value); }}>
+                <MenuItem value={-1}>关闭</MenuItem>{urls.map((_, i) => i !== main && <MenuItem key={i} value={i}>机位 {i + 1}</MenuItem>)}
+              </WorkspaceSelect>}
+              {secondary >= 0 && <Button onClick={() => changeMain(secondary)}>交换主副屏</Button>}
+              {!compact && tracks[main] && <Button onClick={() => { enqueueVideoTrack(video, tracks[main], main, course); setDownloadNotice(`机位 ${main + 1} 已加入下载任务`); }}>下载当前机位</Button>}
+              <Button onClick={() => setSettings(!settings)}>播放设置</Button>
+              {onSummarize && <Button variant="contained" disabled={!canSummarizeRecording(video)} onClick={() => onSummarize(video)}>总结当前小节</Button>}
+            </>}
           </Stack>
           {!mini && <Stack spacing={1} sx={{ p: 1.5, bgcolor: "action.hover", borderRadius: 1 }}>
             <Stack direction="row" flexWrap="wrap" gap={1} alignItems="center">
               <Typography variant="body2">当前小节 · {video.courseBeginTime.split(/[ T]/)[1]?.slice(0, 5) || video.videoName}</Typography>
               {subtitleVersions.length < 2 && <Chip size="small" color={localProofread || subtitleSource === "canvasAi" ? "success" : "default"} label={subtitleLoading ? "正在读取字幕" : localProofread ? "本地 AI 精校" : subtitleSource === "canvasAi" ? "Canvas AI+" : subtitleSrt ? "Canvas 字幕" : subtitleError ? "字幕读取失败" : "暂无播放字幕"} />}
-              {subtitleSrt && !subtitleVersions.some((track) => track.source === "canvasAi") && <Button size="small" title="将当前小节字幕发送至设置中的模型服务，精校后更新播放字幕并生成课程主题。" disabled={loading || !!proofreading?.running} onClick={() => void proofread()}>{proofreading?.key === active && proofreading.running ? "精校中…" : "AI 精校字幕"}</Button>}
+              {!compact && subtitleSrt && !subtitleVersions.some((track) => track.source === "canvasAi") && <Button size="small" title="将当前小节字幕发送至设置中的模型服务，精校后更新播放字幕并生成课程主题。" disabled={loading || !!proofreading?.running} onClick={() => void proofread()}>{proofreading?.key === active && proofreading.running ? "精校中…" : "AI 精校字幕"}</Button>}
               {subtitleVersions.length > 1 && <WorkspaceSelect size="small" label="播放字幕" value={subtitleSource ?? ""} disabled={!!proofreading?.running} onChange={(event) => chooseSubtitle(event.target.value as VideoSubtitleTrack["source"])}>
                 {subtitleVersions.map((track) => <MenuItem key={track.source} value={track.source}>{{ canvas: "Canvas 原始字幕", canvasAi: "Canvas AI+", local: "AI 精校字幕" }[track.source]}</MenuItem>)}
               </WorkspaceSelect>}
@@ -262,13 +319,13 @@ function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, 
             </>}
           </Stack></Collapse>
         </Stack>
-        <Stack spacing={0.5} sx={{ display: mini ? "none" : "flex", gridColumn: "1 / -1" }}>
+        {(!compact || session.videos.length > 1) && <Stack spacing={0.5} sx={{ display: mini ? "none" : "flex", gridColumn: "1 / -1" }}>
           <Typography variant="subtitle2" sx={{ mb: 1 }}>播放列表 · {session.videos.length} 小节</Typography>
           {session.videos.map((item, i) => <Button key={recordingKey(item)} variant={recordingKey(item) === active ? "contained" : "text"}
             disabled={!playable(item)} onClick={() => switchVideo(recordingKey(item))} sx={{ justifyContent: "flex-start", textAlign: "left" }}>
             第 {i + 1} 小节 · {item.courseBeginTime.split(/[ T]/)[1]?.slice(0, 5) || item.videoName}
           </Button>)}
-        </Stack>
+        </Stack>}
       </Box>
     </CardContent>
   </Card>;

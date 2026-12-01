@@ -31,8 +31,6 @@ export default function RendererShell({
 }) {
   const theme = useTheme();
   const hasHeader = headerMode !== "none";
-  const contentHeight =
-    headerMode === "none" ? "100%" : headerMode === "compact" ? "calc(100% - 54px)" : "calc(100% - 78px)";
 
   return (
     <Card data-preview-surface
@@ -47,13 +45,14 @@ export default function RendererShell({
         overflow: "hidden",
       }}
     >
-      <CardContent sx={{ p: 0, height: "100%" }}>
+      <CardContent sx={{ p: 0, "&:last-child": { pb: 0 }, height: "100%", display: "flex", flexDirection: "column" }}>
         {hasHeader ? (
           <Box
             sx={{
               px: headerMode === "compact" ? 2 : 2.25,
               py: headerMode === "compact" ? 1 : 1.75,
               borderBottom: "1px solid",
+              flexShrink: 0,
               borderColor: "divider",
               background:
                 theme.palette.mode === "dark"
@@ -153,7 +152,8 @@ export default function RendererShell({
         <Box
           sx={{
             p: 2,
-            height: contentHeight,
+            flex: 1,
+            minHeight: 0,
             overflow: "auto",
             ...contentSx,
           }}

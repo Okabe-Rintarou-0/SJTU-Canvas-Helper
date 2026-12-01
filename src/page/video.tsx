@@ -3,7 +3,7 @@ import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, use
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Link as RouterLink } from "react-router-dom";
-import { Alert, Box, Button, Card, CardContent, Checkbox, Chip, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, IconButton, LinearProgress, Menu, MenuItem, Stack, Table, TableBody, TableCell, TableHead, TableRow, TextField, Tooltip, Typography } from "@mui/material";
+import { Alert, Box, Button, Card, CardContent, Checkbox, Chip, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, IconButton, LinearProgress, Menu, MenuItem, Stack, Table, TableBody, TableCell, TableHead, TableRow, TextField, Tooltip, Typography } from "@mui/material";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
 import SmartDisplayRoundedIcon from "@mui/icons-material/SmartDisplayRounded";
@@ -14,31 +14,35 @@ import PlayArrowRoundedIcon from "@mui/icons-material/PlayArrowRounded";
 import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
 import { alpha } from "@mui/material/styles";
 import BasicLayout from "../components/layout";
+import CanvasAgentDock, { CanvasAgentReferenceButton } from "../components/canvas_agent_dock";
+import { useCanvasAgentDock } from "../lib/use_canvas_agent_dock";
+import { EXTERNAL_AGENT_NAMES } from "../lib/external_agents";
 import CourseSelect from "../components/course_select";
 import { VideoLibraryTaskQueue } from "../components/video_library_tasks";
 import VideoAggregator from "../components/video_aggregator";
 import VideoLibraryPlayer from "../components/video_library_player";
 import VideoLivePanel from "../components/video_live_panel";
-import VideoSummarySources from "../components/video_summary_sources";
+import VideoLearningWorkspace from "../components/video_learning_workspace";
 import VideoSummaryScope from "../components/video_summary_scope";
-import { videoSummaryMarkdownComponents } from "../components/video_summary_citations";
-import FileAIChatModal from "../components/file_ai_chat_modal";
 import { useCourses, useConfigSelector } from "../lib/hooks";
+import { useAISession } from "../lib/ai_session_store";
+import { VIDEO_SUMMARY_REQUEST } from "../lib/agent_summaries";
+import { canvasAgentSession } from "../lib/canvas_agent_session";
 import { useAppMessage } from "../lib/message";
 import { compareVideoCourses, loadVideoCourse, mergeVideoCourses, videoCourseKey } from "../lib/video_courses";
-import { canSummarizeRecording, groupVideoSessions, groupSessionsByDate, recordingKey, recordingTime, recordingTrackLabel, selectedSessionScopes, toggleRecordings, type VideoExportOptions, type VideoSession } from "../lib/video_library";
+import { canSummarizeRecording, formatVideoTimestamp, groupVideoSessions, groupSessionsByDate, recordingKey, recordingTime, recordingTrackLabel, selectedSessionScopes, toggleRecordings, type VideoExportOptions, type VideoSession } from "../lib/video_library";
 import { enqueueVideoExports, resolveRecording, saveRecordingMaterial } from "../lib/video_library_tasks";
-import { readSummaryCache, summaryAccount, summaryCacheKey, summaryCourseKey, withSummaryModelIdentity, PPT_CLEANUP_POLICY, type VideoSummaryCache } from "../lib/video_summary_cache";
+import { readSummaryCache, summaryAccount, summaryCourseKey, type VideoSummaryCache } from "../lib/video_summary_cache";
 import type { AccountInfo, CanvasVideo, Course } from "../lib/model";
-import { useAISession } from "../lib/ai_session_store";
-import { videoSummarySession } from "../lib/video_summary_session";
-import { videoSummaryOptions } from "../lib/video_summary_config";
-import { DEFAULT_LLM_BASE_URL, DEFAULT_LLM_MODEL } from "../lib/llm_config";
+
 import { surfaceCardSx } from "../lib/styles";
 import { subscribeAppData } from "../lib/app_data";
-import { inspectSummaryScope, type SummaryPreflight } from "../lib/video_summary_preflight";
 import { readVideoTopics, recordingTopic, validVideoTopic } from "../lib/video_topics";
+import { DEFAULT_VIDEO_SUMMARY_PROMPT } from "../lib/video_summary_prompt";
 import { downloadCourseContext, downloadDirectory, type DownloadCourse } from "../lib/downloads";
+import { useReferenceLocation } from "../lib/agent_reference_location";
+import { useReferencedLesson, useReferencedVideo } from "../lib/agent_reference_resources";
+import { courseScopeKey, parseLessonRecordings, positiveReferenceId, type AgentReference, type VideoReferenceTarget } from "../lib/agent_references";
 
 const isPlayable = (video: CanvasVideo) => video.playable || !!video.alternatives?.some((v) => v.playable);
 const hasSubtitleSource = (video: CanvasVideo) => [video, ...(video.alternatives ?? [])].some((v) => v.source !== "legacy");
@@ -50,10 +54,26 @@ function withTimeout<T>(promise: Promise<T>, timeout = 30_000): Promise<T> {
 }
 
 export default function VideoPage({ active = true }: { active?: boolean }) {
+  const agentDock = useCanvasAgentDock(active);
+  const { conversations, runningIds } = useAISession(canvasAgentSession);
+  const { params, locationKey, pathname } = useReferenceLocation();
+  const linkedRecording = active && pathname === "/video" ? params.get("recording") ?? undefined : undefined;
+  const lessonParameter = active && pathname === "/video" ? params.get("lesson") : null;
+  const linkedLesson = useMemo(() => parseLessonRecordings(lessonParameter), [lessonParameter]);
+  const linkedCanvasId = positiveReferenceId(params.get("courseId"));
+  const linkedSpaceId = positiveReferenceId(params.get("teachingClassId"));
+  const linkedCourseKey = videoCourseKey(linkedCanvasId, linkedSpaceId);
+  const linkedMilliseconds = positiveReferenceId(params.get("timeMs")) ?? 0;
+  const linkedVideo = useReferencedVideo(linkedCanvasId ? "canvas" : "videoSpace", linkedCanvasId ?? linkedSpaceId, linkedLesson ? undefined : linkedRecording);
+  const linkedLessonResult = useReferencedLesson(linkedLesson);
+  const linkedTitle = linkedLesson ? params.get("lessonTitle") : null;
+  const openedReference = useRef<string>();
   const canvas = useCourses();
+  const modernWorkspace = useConfigSelector((state) => state.config.data?.video_workspace_v2 === true);
   const centerOnly = useConfigSelector((state) => state.config.data?.experimental_task_center_only === true);
   const pptCleanupEnabled = useConfigSelector((state) => state.config.data?.experimental_ppt_cleanup === true);
   const generateTopics = useConfigSelector((state) => state.config.data?.experimental_video_topics === true);
+  const summaryPrompt = useConfigSelector((state) => state.config.data?.video_summary_prompt ?? DEFAULT_VIDEO_SUMMARY_PROMPT);
   const [refresh, setRefresh] = useState(0);
   const [account, setAccount] = useState<string>();
   const [topicState, setTopicState] = useState<{ owner?: string; values: Record<string, string> }>({ values: {} });
@@ -79,15 +99,6 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
     });
     return () => { cancelled = true; unsubscribe(); };
   }, [account, refresh]);
-  const aiConfig = useConfigSelector((state) => state.config.data);
-  const summaryOptions = videoSummaryOptions(aiConfig ?? undefined);
-  const activeLlm = aiConfig?.llm_api_keys?.find((entry) => entry.name === aiConfig.llm_active_api_key);
-  const modelIdentity = JSON.stringify([activeLlm?.base_url || aiConfig?.llm_base_url || DEFAULT_LLM_BASE_URL,
-    activeLlm?.model || aiConfig?.llm_model || DEFAULT_LLM_MODEL, aiConfig?.llm_temperature ?? null]);
-  const summary = useAISession(videoSummarySession);
-  const { title: chatTitle, scopes: chatScope, messages: chatMessages,
-    loading: chatLoading, progress: chatProgress, coverage, cacheNotice } = summary;
-  const setChatOpen = (open: boolean) => videoSummarySession.update({ open });
   const [cachedSummaries, setCachedSummaries] = useState<VideoSummaryCache[]>([]);
   const [historyError, setHistoryError] = useState("");
   useEffect(() => {
@@ -111,25 +122,24 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
   }, [account]);
   const [cacheListOpen, setCacheListOpen] = useState(false);
   const [playerMini, setPlayerMini] = useState(false);
+  const [activeRecordingKey, setActiveRecordingKey] = useState<string>();
   const [playback, setPlayback] = useState<"live" | "recording">("recording");
   const workspaceRef = useRef<HTMLDivElement>(null);
   useEffect(() => { let cancelled = false; void invoke<AccountInfo>("read_account_info").then((info) => { if (!cancelled) setAccount(info.current_account); }).catch(() => {}); return () => { cancelled = true; }; }, [refresh]);
   const [space, setSpace] = useState<Course[]>([]);
   const courses = useMemo(() => mergeVideoCourses(canvas.data, space), [canvas.data, space]);
-  const [courseKey, setCourseKey] = useState(() => summary.open ? summaryCourseKey(summary.namespace) : undefined);
+  const [courseKey, setCourseKey] = useState<string>();
   const selectedCourse = courseKey ? courses.find((course) => videoCourseKey(course.canvasId, course.teachingClassId) === courseKey
     || videoCourseKey(undefined, course.teachingClassId) === courseKey) : undefined;
   const courseId = selectedCourse?.id;
-  const cacheNamespace = account && selectedCourse ? `${JSON.stringify([account, selectedCourse.canvasId, selectedCourse.teachingClassId, selectedCourse.name, selectedCourse.term.name, modelIdentity])}:${PPT_CLEANUP_POLICY}=${Number(pptCleanupEnabled)}` : "";
   const canvasCourseKey = videoCourseKey(selectedCourse?.canvasId);
   const spaceCourseKey = videoCourseKey(undefined, selectedCourse?.teachingClassId);
   const isCurrentCourseSummary = useCallback((namespace: string) => {
     const key = summaryCourseKey(namespace);
     return !!account && summaryAccount(namespace) === account && !!key && (key === canvasCourseKey || key === spaceCourseKey);
   }, [account, canvasCourseKey, spaceCourseKey]);
-  const hasCourseChat = isCurrentCourseSummary(summary.namespace);
-  const chatOpen = hasCourseChat && summary.open;
   const courseSummaries = useMemo(() => cachedSummaries.filter((entry) => isCurrentCourseSummary(entry.namespace)), [cachedSummaries, isCurrentCourseSummary]);
+  const latestSummary = conversations.find((chat) => chat.videoSummaryNamespace && isCurrentCourseSummary(chat.videoSummaryNamespace));
   const [login, setLogin] = useState<"checking" | "ready" | "required">("checking");
   const [courseLoading, setCourseLoading] = useState(false);
   const [courseError, setCourseError] = useState("");
@@ -171,25 +181,10 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
     return () => { cancelled = true; };
   }, [trackScopes, trackRetry]);
   const [player, setPlayer] = useState<{ session: VideoSession; key: string; seconds: number; nonce: string; course?: DownloadCourse }>();
-  const [aiScopes, setAiScopes] = useState<VideoSession[]>();
-  const [aiOrganization, setAiOrganization] = useState("sessions");
-  const [aiTranscribe, setAiTranscribe] = useState(true);
-  const [preflight, setPreflight] = useState<SummaryPreflight>();
-  const [preflightRevision, setPreflightRevision] = useState(0);
-  useEffect(() => {
-    if (!aiScopes) return;
-    let cancelled = false;
-    setPreflight(undefined);
-    void inspectSummaryScope(aiScopes).then((status) => { if (!cancelled) setPreflight(status); });
-    return () => { cancelled = true; };
-  }, [aiScopes, preflightRevision]);
-  const offerTranscription = !!preflight?.needsTranscription && !preflight.unknown;
-
-  const summaryDialogCache = aiScopes && cachedSummaries.find((entry) => entry.key === summaryCacheKey(cacheNamespace, aiScopes, aiOrganization, summaryOptions, aiTranscribe));
   useEffect(() => {
     if (!active) {
       setToolsAnchor(null);
-      setDownloadScopes(undefined); setAiScopes(undefined);
+      setDownloadScopes(undefined);
       setCacheListOpen(false); setAggregator(false);
     }
   }, [active]);
@@ -314,8 +309,7 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
     return () => { cancelled = true; };
   }, [selectedCourse, login, refresh]);
 
-  const chatSessionId = chatOpen ? chatMessages[0]?.id : undefined;
-  useEffect(() => { if (active && (!playerMini || chatOpen)) workspaceRef.current?.scrollIntoView?.({ behavior: "smooth", block: "start" }); }, [active, player?.nonce, playerMini, chatOpen, chatSessionId]);
+  useEffect(() => { if (!modernWorkspace && active && !playerMini) workspaceRef.current?.scrollIntoView?.({ behavior: "smooth", block: "start" }); }, [modernWorkspace, active, player?.nonce, playerMini]);
 
   const changeCourse = useCallback((id: number) => {
     const next = id === -1 ? undefined : id;
@@ -324,10 +318,30 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
     recordingRequests.current = undefined;
     setCourseKey(videoCourseKey(course?.canvasId, course?.teachingClassId)); setVideos([]); setSelected(new Set()); setExpanded(new Map());
     setQuery(""); setStatus("all"); setPlayer(undefined); setLoadError("");
-    setAiScopes(undefined); setCacheListOpen(false);
-    videoSummarySession.update({ open: false });
-    videoSummarySession.clearMaterials();
+    setCacheListOpen(false);
   }, [courses, courseId]);
+  useEffect(() => {
+    const recordings = linkedLessonResult?.data?.videos ?? (linkedVideo?.data ? [linkedVideo.data] : undefined);
+    if (!locationKey || openedReference.current === locationKey || !linkedCourseKey || !recordings?.length) return;
+    const first = recordings.find(isPlayable) ?? recordings[0];
+    const key = recordingKey(first);
+    openedReference.current = locationKey;
+    const course = courses.find((option) => videoCourseKey(option.canvasId) === linkedCourseKey ||
+      videoCourseKey(undefined, option.teachingClassId) === linkedCourseKey);
+    if (course && course.id !== courseId) changeCourse(course.id);
+    else if (courseKey !== linkedCourseKey) {
+      recordingRequests.current = undefined;
+      setVideos([]); setSelected(new Set()); setExpanded(new Map()); setQuery(""); setStatus("all");
+    }
+    setCourseKey(linkedCourseKey);
+    setPlayback("recording");
+    setPlayerMini(false);
+    setPlayer({
+      session: { id: key, title: linkedTitle || first.videoName, videos: recordings },
+      key, seconds: linkedMilliseconds / 1000, nonce: crypto.randomUUID(),
+      course: course ? downloadCourseContext(course) : undefined,
+    });
+  }, [changeCourse, courseId, courseKey, courses, linkedCourseKey, linkedMilliseconds, linkedTitle, linkedLessonResult?.data, linkedVideo?.data, locationKey]);
   const play = useCallback((session: VideoSession, key?: string, seconds = 0) => {
     if (!player) setPlayerMini(false);
     const video = key ? session.videos.find((v) => recordingKey(v) === key) : session.videos.find(isPlayable);
@@ -335,7 +349,22 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
     setPlayback("recording");
     setPlayer({ session, key: recordingKey(video), seconds, nonce: crypto.randomUUID(), course: selectedCourse ? downloadCourseContext(selectedCourse) : undefined });
   }, [messageApi, player, selectedCourse]);
-  const markdownComponents = useMemo(() => videoSummaryMarkdownComponents(chatScope, play), [chatScope, play]);
+  const seekAgentCitation = useCallback((reference: Extract<AgentReference, { kind: "video" }>) => {
+    const { scope, recordingKey: key, timeMs } = reference;
+    const currentCourseId = scope.source === "canvas" ? selectedCourse?.canvasId : selectedCourse?.teachingClassId;
+    const linkedTarget = linkedLesson?.some((target) => target.recordingKey === key && courseScopeKey(target.scope) === courseScopeKey(scope))
+      || (linkedRecording === key && (scope.source === "canvas" ? linkedCanvasId : linkedSpaceId) === scope.id);
+    if (currentCourseId !== scope.id && !linkedTarget) return false;
+    if (player?.session.videos.some((video) => recordingKey(video) === key)) {
+      setPlayer({ ...player, key, seconds: (timeMs ?? 0) / 1000, nonce: crypto.randomUUID() });
+      return true;
+    }
+    const target = sessions.find((session) => session.videos.some((video) => recordingKey(video) === key));
+    if (!target) return false;
+    setPlayerMini(false);
+    play(target, key, (timeMs ?? 0) / 1000);
+    return true;
+  }, [linkedCanvasId, linkedLesson, linkedRecording, linkedSpaceId, play, player, selectedCourse, sessions]);
   const download = (next: VideoSession[], kind?: "ppt" | "subtitle") => {
     setDownloadScopes(next); setDownloadCourse(selectedCourse ? downloadCourseContext(selectedCourse) : undefined);
     setTrackAvailability(undefined);
@@ -377,30 +406,10 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
       void saveSingle(singleDownload, exportOptions.ppt ? "ppt" : "subtitle");
     } else void submitDownload(true);
   };
-  const restoreSummary = (entry: VideoSummaryCache, currentScopes = entry.scopes) => {
-    videoSummarySession.restore(entry, currentScopes, account);
-    setAiOrganization(entry.organization); setAiTranscribe(entry.transcribeMissing !== false); setAiScopes(undefined); setCacheListOpen(false);
-  };
-  const summarize = (next: VideoSession[]) => {
-    if (!cacheNamespace) { messageApi.info("当前账号信息不可用，请刷新后重试"); return; }
-    if (chatLoading) {
-      if (hasCourseChat) setChatOpen(true);
-      messageApi.info(hasCourseChat ? "请等待当前总结完成后再切换范围" : "另一门课程正在生成总结，请等待完成后再试");
-      return;
-    }
-    const organization = next.length > 1 ? "sessions" : "combined";
-    setAiScopes(next); setAiOrganization(organization); setAiTranscribe(true);
-  };
-  const startSummary = async (force = false, requested = aiScopes, organization = aiOrganization, namespace = cacheNamespace, titleOverride?: string, transcribeMissing = aiTranscribe) => {
-    if (!requested || videoSummarySession.getSnapshot().loading) return;
-    setAiScopes(undefined);
-    namespace = withSummaryModelIdentity(namespace, modelIdentity);
-    await videoSummarySession.start({ scopes: requested, organization, namespace, force, cleanUpPpt: pptCleanupEnabled, summaryOptions, transcribeMissing, generateTopics,
-      title: titleOverride ?? `${selectedCourse?.name ?? "课程"} · ${requested.reduce((n, s) => n + s.videos.length, 0)} 小节` });
-  };
-  const sendMessage = async (content: string) => {
-    if (!videoSummarySession.getSnapshot().text) { messageApi.info("没有可用课堂资料，请重新选择小节并总结"); return; }
-    await videoSummarySession.send(content);
+  const restoreSummary = (entry: VideoSummaryCache) => {
+    if (!account) return;
+    agentDock.restoreVideoSummary(entry, account);
+    setCacheListOpen(false);
   };
   const check = (items: CanvasVideo[], label: string) => {
     const count = items.filter((v) => selected.has(recordingKey(v))).length;
@@ -410,6 +419,51 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
   const toggleExpanded = (id: string, currentlyExpanded: boolean) => setExpanded((previous) => new Map(previous).set(id, !currentlyExpanded));
 
   const sourceNames = (items: CanvasVideo[]) => [...new Set(items.flatMap((v) => [v, ...(v.alternatives ?? [])]).map((v) => ({ canvas: "Canvas", videoSpace: "视频空间", legacy: "旧版" })[v.source]))].join(" / ");
+  const recordingTarget = (video: CanvasVideo): VideoReferenceTarget | undefined => {
+    const source = video.source === "videoSpace" ? "videoSpace" : "canvas";
+    const id = source === "videoSpace" ? selectedCourse?.teachingClassId : selectedCourse?.canvasId;
+    if (id === undefined) return;
+    return { scope: { source, id }, recordingKey: recordingKey(video) };
+  };
+  const recordingReference = (video: CanvasVideo): AgentReference | undefined => {
+    const target = recordingTarget(video);
+    if (!target) return;
+    return { ...target, id: `ui-video-${target.recordingKey}`, kind: "video", label: video.videoName || video.courseBeginTime,
+      ...(target.scope.source === "videoSpace" && selectedCourse?.canvasId && { canvasCourseId: selectedCourse.canvasId }) };
+  };
+  const askAtPlaybackPoint = (video: CanvasVideo, timeMs: number) => {
+    const key = recordingKey(video);
+    const source = video.source === "videoSpace" ? "videoSpace" : "canvas";
+    const linkedId = linkedRecording === key ? (source === "canvas" ? linkedCanvasId : linkedSpaceId) : undefined;
+    const target = recordingTarget(video) ?? linkedLesson?.find((recording) => recording.recordingKey === key)
+      ?? (linkedId ? { scope: { source, id: linkedId }, recordingKey: key } : undefined);
+    if (!target) return false;
+    return agentDock.askAboutVideo({ ...target, kind: "video", timeMs,
+      id: `ui-video-point-${courseScopeKey(target.scope)}-${key}-${timeMs}`,
+      label: `${video.videoName || video.courseBeginTime || "课堂录像"} · ${formatVideoTimestamp(Math.floor(timeMs / 1000))}`,
+      ...(target.scope.source === "videoSpace" && selectedCourse?.canvasId && { canvasCourseId: selectedCourse.canvasId }),
+    });
+  };
+  const lessonReference = (lesson: VideoSession): AgentReference | undefined => {
+    const recordings = lesson.videos.map(recordingTarget);
+    if (!recordings.every((recording) => recording !== undefined) || !recordings.length) return;
+    const scope = selectedCourse?.canvasId ? { source: "canvas" as const, id: selectedCourse.canvasId } : recordings[0].scope;
+    return { id: `ui-video-lesson-${courseScopeKey(scope)}-${lesson.id}`, kind: "videoLesson", scope, lessonId: lesson.id, recordings,
+      label: [selectedCourse?.name, lesson.title].filter(Boolean).join(" · ") };
+  };
+  const summarize = (selection: VideoSession[]) => {
+    const references = selection.flatMap((scope) => {
+      const lesson = scope.videos.length > 1 ? lessonReference(scope) : undefined;
+      return lesson ? [lesson] : scope.videos.flatMap((video) => {
+        const reference = recordingReference(video);
+        return reference ? [reference] : [];
+      });
+    });
+    if (!references.length) { messageApi.info("当前选择没有可引用的录像"); return; }
+    agentDock.showPrefilledDraft(VIDEO_SUMMARY_REQUEST, references, selectedCourse?.canvasId, {
+      summaryKind: "videoSummary", draftInstruction: summaryPrompt.trim() || undefined, draftGenerateVideoTopics: generateTopics,
+    });
+  };
   const videoAction = (label: string, icon: ReactNode, onClick: () => void, disabled = false) => (
     <Tooltip title={label} describeChild>
       <span>
@@ -429,35 +483,65 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
     </Tooltip>
   );
 
-  const rowActions = (scope: VideoSession, playbackScope = scope, key?: string) => (
+  const rowActions = (scope: VideoSession, playbackScope = scope, key?: string, reference?: AgentReference) => (
     <TableCell align="right">
       <Stack direction="row" gap={0.25} justifyContent="flex-end">
         {videoAction("播放", <PlayArrowRoundedIcon fontSize="small" />, () => play(playbackScope, key), !scope.videos.some(isPlayable))}
         {videoAction("下载", <DownloadRoundedIcon fontSize="small" />, () => download([scope]))}
         {videoAction("AI 总结", <AutoAwesomeRoundedIcon fontSize="small" />, () => summarize([scope]), !scope.videos.some(canSummarizeRecording))}
+        {reference && <CanvasAgentReferenceButton label={reference.kind === "videoLesson" ? "引用整堂课到 Agents" : undefined}
+          onClick={() => agentDock.show(reference)} />}
       </Stack>
     </TableCell>
   );
-  const chatPanel = <FileAIChatModal embedded loadingLabel={chatProgress || "等待模型回复"} open={chatOpen} title={`${chatTitle} · ${chatScope.map((scope) => scope.title).join("；")}`} messages={chatMessages} loading={chatLoading} onClose={() => setChatOpen(false)} onSend={sendMessage} input={summary.input} onInputChange={(input) => videoSummarySession.update({ input })}
-      dialogTitle="AI 课堂总结" dialogDescription={chatProgress || ""}
-      contextLabel="会话范围" emptyText="正在读取所选小节资料" inputPlaceholder="继续追问知识点、作业或通知…" footerIdleText="点击时间引用可跳转录像"
-      markdownComponents={markdownComponents} restoredMessageCount={summary.restoredMessageCount} />
-
-  const learningPanels = <Box ref={workspaceRef} sx={{ scrollMarginTop: 16, display: "grid", gridTemplateColumns: player && !playerMini && chatOpen ? { xs: "minmax(0, 1fr)", md: "minmax(0, 1.2fr) minmax(340px, 1fr)" } : "minmax(0, 1fr)", gap: 2, alignItems: "start" }}>
-        {player && <VideoLibraryPlayer course={player.course} topics={topics} onTopicChange={updateTopic} onMiniChange={setPlayerMini} session={player.session} initialKey={player.key} seconds={player.seconds} seekRequest={player.nonce} onClose={() => setPlayer(undefined)} onSummarize={(video) => summarize([{ ...player.session, id: recordingKey(video), title: `${player.session.title} · ${video.courseBeginTime?.slice(11, 16) || video.videoName}`, videos: [video] }])} />}
-        {chatOpen && <Card sx={{ ...surfaceCardSx, minWidth: 0 }}><Stack direction="row" gap={1} flexWrap="wrap" alignItems="center" sx={{ px: 2, pt: 1 }}>
-          <Box sx={{ flex: 1 }}>
-            <Typography variant="body2">{cacheNotice}</Typography>
-            <VideoSummarySources sources={summary.sources} legacyCoverage={coverage} />
-          </Box>
-          <Button disabled={chatLoading || !chatScope.length} onClick={() => void startSummary(true, chatScope, summary.organization, summary.namespace, chatTitle, summary.transcribeMissing)}>重新生成</Button>
-          <Button disabled={chatLoading || !summary.cacheEntry} onClick={() => { void videoSummarySession.deleteCache().then((deleted) => { if (!deleted) messageApi.error("删除历史失败"); }); }}>删除历史</Button>
-          <Button onClick={() => setChatOpen(false)}>收起总结</Button>
-        </Stack>{chatPanel}</Card>}
+  const learningPanels = <Box ref={workspaceRef} sx={{ scrollMarginTop: 16, minWidth: 0 }}>
+        {player && <VideoLibraryPlayer course={player.course} topics={topics} onTopicChange={updateTopic} onMiniChange={setPlayerMini}
+          onActiveChange={setActiveRecordingKey} session={player.session} initialKey={player.key} seconds={player.seconds}
+          seekRequest={player.nonce} onClose={() => setPlayer(undefined)} onAsk={askAtPlaybackPoint}
+          onSummarize={(video) => summarize([{ ...player.session, id: recordingKey(video), title: `${player.session.title} · ${video.courseBeginTime?.slice(11, 16) || video.videoName}`, videos: [video] }])} />}
       </Box>;
+  const latestSummaryButton = latestSummary && <Button size="small" onClick={() => agentDock.selectConversation(latestSummary.id)}>
+    {runningIds.includes(latestSummary.id) ? "追问处理中" : "上次总结"}
+  </Button>;
 
-  return <BasicLayout contentKey="video-workspace">
+  return <BasicLayout contentKey="video-workspace"><CanvasAgentDock {...agentDock} courses={canvas.data} onVideoCitation={seekAgentCitation}
+    priorityCourseId={selectedCourse?.canvasId}>
     {contextHolder}
+    {(linkedRecording || linkedLesson) && linkedCourseKey && openedReference.current !== locationKey &&
+      (linkedVideo?.error || linkedLessonResult?.error ? <Alert severity="error">无法打开引用录像。{linkedVideo?.error ?? linkedLessonResult?.error}</Alert>
+        : <LinearProgress aria-label="正在打开引用录像" />)}
+    {!!linkedLessonResult?.data?.unavailable && <Alert severity="warning">有 {linkedLessonResult.data.unavailable} 个小节暂时无法打开。</Alert>}
+    {modernWorkspace ? <Stack spacing={2}>
+      <VideoLearningWorkspace
+        course={selectedCourse}
+        courseSelect={<CourseSelect courses={courses} value={courseId} onChange={changeCourse} compareCourses={compareVideoCourses} disabled={login !== "ready"} />}
+        topics={topics} sessions={sessions} visible={visible} selected={selected} scopes={scopes} hiddenSelected={hiddenSelected} expanded={expanded}
+        query={query} status={status} loading={loading} refreshing={loading || courseLoading || login === "checking"}
+        onQuery={setQuery} onStatus={setStatus}
+        onRefresh={() => { setRefresh((value) => value + 1); void canvas.mutate(); }}
+        onToggle={(items) => setSelected((previous) => toggleRecordings(previous, items))} onExpand={toggleExpanded}
+        onClear={() => setSelected(new Set())} onKeepVisible={() => setSelected((previous) => new Set([...previous].filter((key) => visibleKeys.has(key))))}
+        onPlay={play} onDownload={download} onSummarize={summarize}
+        referenceDock={agentDock} recordingReference={recordingReference} lessonReference={lessonReference}
+        workspace={player ? learningPanels : null} workspaceOpen={!!player && !playerMini} activeKey={player ? activeRecordingKey || player.key : undefined}
+        alerts={<>
+          {login === "checking" && <LinearProgress aria-label="检查视频登录" />}
+          {login === "required" && <Alert severity="info" action={<Button component={RouterLink} to="/settings">前往设置</Button>}>Canvas Token 登录失败，额外登录态也不可用。请检查 Token，或前往设置扫码登录后刷新重试。</Alert>}
+          {courseLoading && <Typography variant="caption" color="text.secondary">正在同步视频空间课程，已有课程可直接选择。</Typography>}
+          {courseError && <Alert severity="warning">视频空间课程读取失败：{courseError}。其他来源仍可使用。</Alert>}
+          {loadError && <Alert severity="error">读取录像失败：{loadError}</Alert>}
+          {historyError && <Alert severity="warning">{historyError}</Alert>}
+          {topicError && <Alert severity="warning">{topicError}</Alert>}
+        </>}
+        tools={<>
+          {latestSummaryButton}
+          {!!courseSummaries.length && <Button size="small" onClick={() => setCacheListOpen(true)}>历史总结 · {courseSummaries.length}</Button>}
+          <Button size="small" startIcon={<MoreHorizRoundedIcon />} onClick={(event) => setToolsAnchor(event.currentTarget)}>更多工具</Button>
+        </>}
+        live={selectedCourse && login === "ready" && <VideoLivePanel compact visible={active} key={selectedCourse.id} canvasCourseId={selectedCourse.canvasId} teachingClassId={selectedCourse.teachingClassId} refresh={refresh} playback={playback} onPlay={() => { setPlayer(undefined); setPlayback("live"); }} />}
+      />
+      {!centerOnly && <Box><VideoLibraryTaskQueue /></Box>}
+    </Stack> :
     <Stack spacing={2} sx={{ width: "100%" }}>
       <WorkspaceHero
         chipLabel="视频管理"
@@ -465,7 +549,7 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
         title="视频中心"
         description="观看课堂直播，按课堂浏览录像，批量下载视频、PPT 和字幕，或总结课堂内容。"
         aside={
-          <Box sx={{ width: { xs: "100%", lg: 640 } }}>
+          <Box sx={{ width: { xs: "100%", lg: agentDock.open ? 340 : 640 } }}>
             <CourseSelect
               courses={courses}
               value={courseId}
@@ -479,7 +563,7 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
       {selectedCourse && <VideoLivePanel enabled={login === "ready"} visible={active} key={selectedCourse.id} canvasCourseId={selectedCourse.canvasId} teachingClassId={selectedCourse.teachingClassId} refresh={refresh} playback={playback} onPlay={() => { setPlayer(undefined); setPlayback("live"); }} />}
       {historyError && <Alert severity="warning">{historyError}</Alert>}
           {topicError && <Alert severity="warning">{topicError}</Alert>}
-      {(player || chatOpen) && learningPanels}
+      {player && learningPanels}
       <Card sx={{ ...surfaceCardSx, overflow: "visible" }}>
         <CardContent
           ref={recordingPanelRef}
@@ -498,8 +582,8 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
                 </Typography>
               </Box>
               <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
-                {hasCourseChat && chatMessages.length > 0 && <Button onClick={() => setChatOpen(true)}>{chatLoading ? "AI 处理中" : "上次总结"}</Button>}
-                {!!courseSummaries.length && <Button disabled={chatLoading} onClick={() => setCacheListOpen(true)}>已保存总结 · {courseSummaries.length}</Button>}
+                {latestSummaryButton}
+                {!!courseSummaries.length && <Button onClick={() => setCacheListOpen(true)}>历史总结 · {courseSummaries.length}</Button>}
                 <Button variant="outlined" startIcon={<MoreHorizRoundedIcon />} onClick={(e) => setToolsAnchor(e.currentTarget)}>更多工具</Button>
               </Stack>
             </Stack>
@@ -512,7 +596,7 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
               <WorkspaceSelect size="small" label="录像状态" value={status} onChange={(e) => setStatus(e.target.value)} sx={{ minWidth: 140 }}>
                 <MenuItem value="all">全部状态</MenuItem><MenuItem value="ready">可播放</MenuItem><MenuItem value="unavailable">暂不可播放</MenuItem>
               </WorkspaceSelect>
-              <Button disabled={loading || courseLoading || login === "checking"} onClick={() => { videoSummarySession.clearMaterials(); setRefresh((value) => value + 1); void canvas.mutate(); }}>刷新</Button>
+              <Button disabled={loading || courseLoading || login === "checking"} onClick={() => { setRefresh((value) => value + 1); void canvas.mutate(); }}>刷新</Button>
             </Stack>
             {loadError && <Alert severity="error">读取录像失败：{loadError}</Alert>}
             <Box ref={recordingTableRef} sx={{ border: "1px solid", borderColor: "divider", borderRadius: "8px", overflow: "auto" }}>
@@ -525,7 +609,10 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
                 <TableBody>
                   {visibleDates.map((day) => {
                     const dayVideos = day.items.flatMap(({ matching }) => matching).sort((a, b) => (recordingTime(a.courseBeginTime) ?? Infinity) - (recordingTime(b.courseBeginTime) ?? Infinity));
-                    const allDayVideos = dateGroups.find((group) => group.id === day.id)!.items.flatMap(({ session }) => session.videos).sort((a, b) => (recordingTime(a.courseBeginTime) ?? Infinity) - (recordingTime(b.courseBeginTime) ?? Infinity));
+                    const lessons = dateGroups.find((group) => group.id === day.id)!.items;
+                    const allDayVideos = lessons.flatMap(({ session }) => session.videos).sort((a, b) => (recordingTime(a.courseBeginTime) ?? Infinity) - (recordingTime(b.courseBeginTime) ?? Infinity));
+                    const dayLesson = lessons.length === 1 ? lessonReference(lessons[0].session) : undefined;
+                    const lessonHeadings = new Map(lessons.length > 1 ? day.items.map(({ session, matching }) => [recordingKey(matching[0]), session]) : []);
                     const [dateLabel, weekday] = day.title.split(" · ");
                     const dayScope: VideoSession = { id: `date:${day.id}`, title: day.title, videos: allDayVideos };
                     const weeks = [...new Set(allDayVideos.flatMap((video) => [video, ...(video.alternatives ?? [])])
@@ -543,8 +630,11 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
                                 <Button
                                   color="inherit"
                                   size="small"
+                                  {...agentDock.referenceDragProps(dayLesson)}
                                   sx={{ p: 0, fontSize: "1rem", fontWeight: 700, color: "text.primary", textAlign: "left" }}
-                                  onClick={() => toggleExpanded(dayScope.id, dayExpanded)}
+                                  onClick={(event) => {
+                                    if (!event.detail || !agentDock.isReferenceDragClick(event.currentTarget)) toggleExpanded(dayScope.id, dayExpanded);
+                                  }}
                                 >
                                   {weekLabel}{weekday ? ` · ${weekday}` : ""}
                                 </Button>
@@ -558,29 +648,47 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
                           </Stack>
                         </TableCell>
                         {generateTopics && <TableCell><Typography variant="body2">{dayExpanded ? "" : [...new Set(allDayVideos.map((video) => recordingTopic(video, topics)).filter(Boolean))].join("；") || "—"}</Typography></TableCell>}
-                        {rowActions(dayScope)}
+                        {rowActions(dayScope, dayScope, undefined, dayLesson)}
                       </TableRow>
                       {dayExpanded && dayVideos.map((video) => {
+                        const key = recordingKey(video);
+                        const lesson = lessonHeadings.get(key);
+                        const wholeLesson = lesson && lessonReference(lesson);
+                        const sectionRef = recordingReference(video);
                         const section = allDayVideos.indexOf(video) + 1;
                         const start = video.courseBeginTime.split(/[ T]/)[1]?.slice(0, 5);
                         const end = video.courseEndTime.split(/[ T]/)[1]?.slice(0, 5);
                         const timeRange = start ? [start, end].filter(Boolean).join("–") : "时间待确认";
                         const videoInfo = [video.videoName, video.classroomName, `来源 ${sourceNames([video])}`].filter(Boolean).join(" · ");
-                        return <TableRow data-level="recording" key={recordingKey(video)} hover selected={selected.has(recordingKey(video))}>
-                          <TableCell colSpan={2}>
-                            <Stack direction="row" alignItems="center" gap={1} sx={{ ml: { xs: 2, sm: 4 }, pl: 1, borderLeft: "2px solid", borderColor: "divider" }}>
-                              {check([video], `选择小节 ${video.videoName}`)}
-                              <Box sx={{ minWidth: 0 }}>
-                                <Typography variant="body2">第 {section} 小节{video.userName ? ` · ${video.userName}` : ""}</Typography>
-                                <Tooltip title={videoInfo} describeChild>
-                                  <Typography tabIndex={0} display="block" variant="caption" color="text.secondary">{timeRange}</Typography>
-                                </Tooltip>
-                              </Box>
-                            </Stack>
-                          </TableCell>
-                          {generateTopics && <TableCell><Typography variant="body2">{recordingTopic(video, topics) || "—"}</Typography></TableCell>}
-                          {rowActions({ ...dayScope, title: `${day.title}（第 ${section} 小节）`, videos: [video] }, dayScope, recordingKey(video))}
-                        </TableRow>;
+                        return <Fragment key={key}>
+                          {lesson && <TableRow data-level="lesson">
+                            <TableCell colSpan={generateTopics ? 4 : 3}>
+                              <Stack direction="row" alignItems="center" gap={0.75} sx={{ ml: { xs: 2, sm: 4 } }}>
+                                <Typography variant="body2" fontWeight={700} {...agentDock.referenceDragProps(wholeLesson)}>
+                                  {lesson.title} · {lesson.videos.length} 小节
+                                </Typography>
+                                {wholeLesson && <CanvasAgentReferenceButton label="引用整堂课到 Agents" onClick={() => agentDock.show(wholeLesson)} />}
+                              </Stack>
+                            </TableCell>
+                          </TableRow>}
+                          <TableRow data-level="recording" hover selected={selected.has(key)}>
+                            <TableCell colSpan={2}>
+                              <Stack direction="row" alignItems="center" gap={1} sx={{ ml: { xs: 2, sm: 4 }, pl: 1, borderLeft: "2px solid", borderColor: "divider" }}>
+                                {check([video], `选择小节 ${video.videoName}`)}
+                                <Box sx={{ minWidth: 0 }}>
+                                  <Typography variant="body2" {...agentDock.referenceDragProps(sectionRef)}>
+                                    第 {section} 小节{video.userName ? ` · ${video.userName}` : ""}
+                                  </Typography>
+                                  <Tooltip title={videoInfo} describeChild>
+                                    <Typography tabIndex={0} display="block" variant="caption" color="text.secondary">{timeRange}</Typography>
+                                  </Tooltip>
+                                </Box>
+                              </Stack>
+                            </TableCell>
+                            {generateTopics && <TableCell><Typography variant="body2">{recordingTopic(video, topics) || "—"}</Typography></TableCell>}
+                            {rowActions({ ...dayScope, title: `${day.title}（第 ${section} 小节）`, videos: [video] }, dayScope, key, sectionRef)}
+                          </TableRow>
+                        </Fragment>;
                       })}
                     </Fragment>;
                   })}
@@ -603,7 +711,7 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
         </CardContent>
       </Card>
       {!centerOnly && <Box><VideoLibraryTaskQueue /></Box>}
-    </Stack>
+    </Stack>}
     <Menu anchorEl={toolsAnchor} open={active && !!toolsAnchor} onClose={() => setToolsAnchor(null)}><MenuItem onClick={() => { setAggregator(true); setToolsAnchor(null); }}>视频合成工具</MenuItem></Menu>
     <Dialog open={active && !!downloadScopes} onClose={() => { if (!exporting) setDownloadScopes(undefined); }} fullWidth maxWidth="sm">
       <DialogTitle>{singleDownload ? "下载小节资料" : `下载 ${downloadScopes?.length} 堂课 · ${downloadCount} 小节`}</DialogTitle>
@@ -656,41 +764,19 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
         <Button variant="contained" disabled={exporting || !canDownload} onClick={() => void submitDownload()}>{exporting ? "正在加入队列…" : "下载"}</Button>
       </DialogActions>
     </Dialog>
-    <Dialog open={active && !!aiScopes} onClose={() => setAiScopes(undefined)} fullWidth maxWidth="sm">
-      <DialogTitle>总结所选 {aiScopes?.reduce((n, s) => n + s.videos.length, 0)} 小节</DialogTitle>
-      <DialogContent><Stack spacing={2} sx={{ pt: 1 }}>
-        <Typography variant="body2">{aiScopes?.map((s) => s.title).join("；")}</Typography>
-        {!preflight && <Stack direction="row" gap={1} alignItems="center"><CircularProgress size={16} /><Typography variant="body2" color="text.secondary">正在检查字幕…</Typography></Stack>}
-        {preflight && preflight.missing > 0 && <Alert severity="info">
-          {preflight.missing} 小节暂无字幕。{offerTranscription ? "可将课堂音频转成文字后总结。" : preflight.savedTranscripts ? "总结将使用已保存的转录文字。" : "将使用已有资料总结。"}
-          {offerTranscription && <Typography variant="caption" display="block">转录文字仅用于总结，不添加播放字幕。</Typography>}
-        </Alert>}
-        {!!preflight?.unknown && <Alert severity="warning" action={<Button onClick={() => setPreflightRevision((value) => value + 1)}>重试</Button>}>{preflight.unknown} 小节的字幕状态检查失败。</Alert>}
-        {offerTranscription && <Box component="details" sx={{ fontSize: 13, color: "text.secondary", "& summary": { cursor: "pointer" } }}><summary>音频转录要求</summary>需在设置中扫码登录，并在电脑上安装 FFmpeg。</Box>}
-        {(aiScopes?.length ?? 0) > 1 && <WorkspaceSelect size="small" label="结果组织" value={aiOrganization} onChange={(e) => setAiOrganization(e.target.value)}><MenuItem value="sessions">逐堂总结</MenuItem><MenuItem value="combined">合并总结</MenuItem></WorkspaceSelect>}
-        {summaryDialogCache && <Typography variant="caption" color="text.secondary">已有总结 · {new Date(summaryDialogCache.savedAt).toLocaleString("zh-CN")}</Typography>}
-      </Stack></DialogContent>
-      <DialogActions sx={{ flexWrap: "wrap", gap: 1 }}>
-        <Button onClick={() => setAiScopes(undefined)}>取消</Button>
-        {summaryDialogCache && <Button disabled={!preflight} onClick={() => void startSummary(true, aiScopes, aiOrganization, cacheNamespace, undefined, offerTranscription || !preflight?.unknown)}>{offerTranscription ? "转录音频后重新总结" : "重新生成"}</Button>}
-        {offerTranscription && !summaryDialogCache && <Button onClick={() => void startSummary(false, aiScopes, aiOrganization, cacheNamespace, undefined, false)}>仅用现有资料总结</Button>}
-        <Button variant="contained" disabled={!preflight && !summaryDialogCache} onClick={() => void startSummary(false, aiScopes, aiOrganization, cacheNamespace, undefined, summaryDialogCache ? aiTranscribe : !preflight?.unknown)}>{summaryDialogCache ? "查看总结" : offerTranscription ? "转录音频后总结" : "开始总结"}</Button>
-      </DialogActions>
-    </Dialog>
     <Dialog open={active && cacheListOpen} onClose={() => setCacheListOpen(false)} fullWidth maxWidth="sm">
       <DialogTitle>本课程的已保存总结</DialogTitle>
       <DialogContent><Stack spacing={2}>
         <Typography variant="caption" color="text.secondary">每条记录列出当时选择的小节；重新生成可采用最新资料。</Typography>
         {courseSummaries.map((entry) => <Box key={entry.key} sx={{ borderBottom: 1, borderColor: "divider", pb: 2 }}>
           <Typography variant="subtitle2" sx={{ overflowWrap: "anywhere" }}>{entry.title}</Typography>
-          <Typography variant="caption" color="text.secondary">{entry.organization === "combined" ? "综合总结" : "逐堂总结"} · 保存于 {new Date(entry.savedAt).toLocaleString("zh-CN")}</Typography>
+          <Typography variant="caption" color="text.secondary">{entry.provider ? EXTERNAL_AGENT_NAMES[entry.provider] : "Canvas Agent"} · {entry.organization === "combined" ? "综合总结" : "逐堂总结"} · 保存于 {new Date(entry.savedAt).toLocaleString("zh-CN")}</Typography>
           <VideoSummaryScope scopes={entry.scopes} />
-          <Button disabled={chatLoading} onClick={() => restoreSummary(entry)}>查看总结</Button>
+          <Button onClick={() => restoreSummary(entry)}>查看总结</Button>
         </Box>)}
       </Stack></DialogContent>
       <DialogActions><Button onClick={() => setCacheListOpen(false)}>关闭</Button></DialogActions>
     </Dialog>
     <Dialog open={active && aggregator} onClose={() => setAggregator(false)} maxWidth="lg" fullWidth><DialogTitle><Stack direction="row" justifyContent="space-between">视频合成工具<Button onClick={() => setAggregator(false)}>关闭</Button></Stack></DialogTitle><DialogContent>{active && aggregator && <VideoAggregator course={selectedCourse ? downloadCourseContext(selectedCourse) : undefined} />}</DialogContent></Dialog>
-    {hasCourseChat && chatLoading && !chatOpen && <Box sx={{ ...surfaceCardSx, position: "fixed", bottom: 20, right: 24, zIndex: 8, bgcolor: "background.paper", p: 1 }}><Button startIcon={<CircularProgress size={14} />} onClick={() => setChatOpen(true)}>{chatProgress}</Button></Box>}
-  </BasicLayout>;
+  </CanvasAgentDock></BasicLayout>;
 }

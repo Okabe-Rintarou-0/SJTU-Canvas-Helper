@@ -1,13 +1,13 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Alert, Box, Button, Card, CardContent, Chip, LinearProgress, Stack, Typography } from "@mui/material";
+import { Alert, Box, Button, Card, CardContent, Chip, Collapse, LinearProgress, Stack, Typography } from "@mui/material";
 import { surfaceCardSx } from "../lib/styles";
 import { liveRequest, liveSessionStatus, liveStatusLabels, nextLiveSession, splitLiveSchedule } from "../lib/video_live";
 import type { CanvasLiveList, CanvasLiveSession } from "../lib/model";
 import VideoLivePlayer from "./video_live_player";
 
-export default function VideoLivePanel({ canvasCourseId, teachingClassId, refresh, playback, onPlay, visible = true, enabled = true }: {
-  canvasCourseId?: number; teachingClassId?: number; refresh: number; playback: "live" | "recording"; onPlay: () => void; visible?: boolean; enabled?: boolean;
+export default function VideoLivePanel({ canvasCourseId, teachingClassId, refresh, playback, onPlay, visible = true, enabled = true, compact = false }: {
+  canvasCourseId?: number; teachingClassId?: number; refresh: number; playback: "live" | "recording"; onPlay: () => void; visible?: boolean; enabled?: boolean; compact?: boolean;
 }) {
   const [list, setList] = useState<CanvasLiveList>();
   const [clockOffset, setClockOffset] = useState(0);
@@ -63,6 +63,7 @@ export default function VideoLivePanel({ canvasCourseId, teachingClassId, refres
 
   const { current, future } = splitLiveSchedule(list?.sessions ?? [], now);
   const liveCount = current.filter((session) => liveSessionStatus(session, now) === "live").length;
+  const canToggleSchedule = future.length > 0 || (compact && liveCount === 0);
   const renderSession = (session: CanvasLiveSession) => {
     const status = liveSessionStatus(session, now);
     return <Stack key={session.id} direction={{ xs: "column", sm: "row" }} alignItems={{ sm: "center" }} gap={1} sx={{ borderTop: "1px solid", borderColor: "divider", pt: 1.5 }}>
@@ -74,22 +75,25 @@ export default function VideoLivePanel({ canvasCourseId, teachingClassId, refres
       </Stack>
     </Stack>;
   };
-  return <Card sx={surfaceCardSx}><CardContent sx={{ p: { xs: 2, md: 2.5 } }}><Stack spacing={2}>
+  const content = <>
+    {active && playback === "live" && <VideoLivePlayer session={active} nextSession={nextSession} canvasCourseId={canvasCourseId} teachingClassId={teachingClassId} onClose={() => setActive(undefined)} />}
+    {current.map(renderSession)}
+    {enabled && !current.length && !loading && !error && <Typography variant="body2" color="text.secondary">本课程今天暂无待播或正在进行的直播。</Typography>}
+  </>;
+  return <Card sx={surfaceCardSx}><CardContent sx={compact ? { p: 1.5, "&:last-child": { pb: 1.5 } } : { p: { xs: 2, md: 2.5 } }}><Stack spacing={compact ? 1 : 2}>
     <Stack direction="row" alignItems="center" justifyContent="space-between" gap={1.5}>
       <Box>
-        <Typography variant="h6" sx={{ fontWeight: 700 }}>课堂直播</Typography>
-        <Typography variant="body2" color="text.secondary">{liveCount > 0 ? `${liveCount} 节正在直播 · ` : ""}直播开始后可选择机位观看。</Typography>
+        <Typography variant={compact ? "body2" : "h6"} sx={{ fontWeight: 700, color: liveCount > 0 ? "primary.main" : "text.primary" }}>课堂直播{compact ? liveCount > 0 ? `：${liveCount} 节正在进行` : "：暂无正在进行的直播" : ""}</Typography>
+        {!compact && <Typography variant="body2" color="text.secondary">{liveCount > 0 ? `${liveCount} 节正在直播 · ` : ""}直播开始后可选择机位观看。</Typography>}
       </Box>
       <Stack direction="row" sx={{ flexShrink: 0 }}>
-        {future.length > 0 && <Button size="small" aria-expanded={scheduleOpen} onClick={() => setScheduleOpen((open) => !open)}>{scheduleOpen ? "收起安排" : "查看安排"}</Button>}
+        {canToggleSchedule && <Button size="small" aria-expanded={scheduleOpen} onClick={() => setScheduleOpen((open) => !open)}>{scheduleOpen ? "收起安排" : "查看安排"}</Button>}
         <Button size="small" disabled={!enabled || loading} onClick={() => setReload((value) => value + 1)}>刷新直播</Button>
       </Stack>
     </Stack>
     {loading && <LinearProgress aria-label="正在读取直播" />}
     {error && <Alert severity={list ? "warning" : "error"}>读取直播失败：{error}。可点击刷新直播重试。</Alert>}
-    {active && playback === "live" && <VideoLivePlayer session={active} nextSession={nextSession} canvasCourseId={canvasCourseId} teachingClassId={teachingClassId} onClose={() => setActive(undefined)} />}
-    {current.map(renderSession)}
-    {enabled && !current.length && !loading && !error && <Typography variant="body2" color="text.secondary">本课程今天暂无待播或正在进行的直播。</Typography>}
+    {compact ? <Collapse in={liveCount > 0 || scheduleOpen || !!active && playback === "live"}><Stack spacing={2}>{content}</Stack></Collapse> : content}
     {scheduleOpen && future.length > 0 && <Stack spacing={1.5}>
       <Typography variant="subtitle2">后续直播</Typography>
       {future.map(renderSession)}

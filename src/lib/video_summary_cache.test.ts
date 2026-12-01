@@ -1,8 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { readSummaryCache, writeSummaryCache, deleteSummaryCache, migrateSummaryHistory, summaryCacheKey, withSummaryModelIdentity, PPT_CLEANUP_POLICY, type VideoSummaryCache } from "./video_summary_cache";
+import { readSummaryCache, writeSummaryCache, deleteSummaryCache, migrateSummaryHistory, PPT_CLEANUP_POLICY, type VideoSummaryCache } from "./video_summary_cache";
 import { createDataMock } from "../test/app_data_mock";
 import type { CanvasVideo } from "./model";
-import { videoSummaryOptions } from "./video_summary_config";
 const mocks = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
 const data = createDataMock();
@@ -15,16 +14,9 @@ beforeEach(() => {
 });
 
 describe("video summary history", () => {
-  it.each(["ppt-cleanup-v3", PPT_CLEANUP_POLICY])("regenerates %s with the current model while retaining scope", (policy) => {
-    const course = ["account", 10, "class-id", "课程", "学期"];
-    const original = `${JSON.stringify([...course, "old-model"])}:${policy}=0`;
-    const regenerated = withSummaryModelIdentity(original, "new-model");
-    expect(regenerated).toBe(`${JSON.stringify([...course, "new-model"])}:${policy}=0`);
-    expect(summaryCacheKey(regenerated, scopes, "combined")).not.toBe(summaryCacheKey(original, scopes, "combined"));
-  });
   it("migrates only the current account, retains full context, and never replaces disk history", async () => {
     const other = { ...entry, key: "other", namespace: namespace.replace('"Default"', '"Study"') };
-    const saved = { ...entry, preparedContext: { sourceHash: "source", text: "压缩笔记" }, summaryOptions: videoSummaryOptions() };
+    const saved = { ...entry, preparedContext: { sourceHash: "source", text: "压缩笔记" }, summaryOptions: { prompt: "原来的总结偏好", contextTokens: 256000, outputTokens: 32768 } };
     localStorage.setItem("video-material-summaries-v7", JSON.stringify([saved, other, { invalid: true }]));
     expect(await readSummaryCache()).toEqual([saved]);
     expect(JSON.parse(localStorage.getItem("video-material-summaries-v7")!)).toEqual([other, { invalid: true }]);
@@ -72,18 +64,5 @@ describe("video summary history", () => {
     expect(await readSummaryCache("Study")).toEqual([]);
     expect(await writeSummaryCache(entry, "Study")).toBe(false);
     expect(await writeSummaryCache(entry, "Default")).toBe(false);
-  });
-  it("separates course/model, recording sets, organization and preferences", () => {
-    const key = summaryCacheKey("a", scopes, "combined");
-    expect(summaryCacheKey("a", scopes, "combined", undefined, true)).toBe(key);
-    expect(summaryCacheKey("a", scopes, "combined", undefined, false)).not.toBe(key);
-    expect(summaryCacheKey("b", scopes, "combined")).not.toBe(key);
-    expect(summaryCacheKey("a", scopes, "sessions")).not.toBe(key);
-    expect(summaryCacheKey("a", [{ ...scopes[0], videos: [{ ...scopes[0].videos[0], videoId: "b" }] }], "combined")).not.toBe(key);
-    expect(summaryCacheKey("a", [{ ...scopes[0], title: "不同入口标题" }], "combined")).toBe(key);
-    const options = videoSummaryOptions();
-    for (const changed of [{ ...options, prompt: "详细推导" }, { ...options, contextTokens: 32768 }, { ...options, outputTokens: 4096 }]) {
-      expect(summaryCacheKey("a", scopes, "combined", changed)).not.toBe(summaryCacheKey("a", scopes, "combined", options));
-    }
   });
 });

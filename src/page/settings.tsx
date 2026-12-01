@@ -46,11 +46,11 @@ import LlmBrandIcon from "../components/llm_brand_icon";
 import PrimaryColorField, { DEFAULT_PRIMARY } from "../components/primary_color_field";
 import CanvasTokenGuideDialog from "../components/canvas_token_guide";
 import { changeSessionAccount } from "../lib/account_sessions";
-import VideoSummarySettings from "../components/video_summary_settings";
-import { videoSummaryOptions, videoSummaryOptionsError } from "../lib/video_summary_config";
+import { DEFAULT_VIDEO_SUMMARY_PROMPT } from "../lib/video_summary_prompt";
 import SettingsShell, { SettingsPanel, type SettingsSection } from "../components/settings_shell";
 import AppDataSettings from "../components/app_data_settings";
 import DownloadedFilesSettings from "../components/downloaded_files_settings";
+import ExternalAgentSettings from "../components/external_agent_settings";
 import { LoginAlert } from "../components/login_alert";
 import { getConfig, saveConfig, updateConfig } from "../lib/config";
 import { useConfigDispatch, useQRCode } from "../lib/hooks";
@@ -63,14 +63,25 @@ import {
 } from "../lib/llm_config";
 import { useAppMessage } from "../lib/message";
 import { AccountInfo, AppConfig, LOG_LEVEL_INFO, User } from "../lib/model";
+import { setExternalAgentEnabled, type ExternalAgentProvider } from "../lib/external_agents";
 import { consoleLog, savePathValidator } from "../lib/utils";
 
 type AccountMode = "create" | "select";
+
+function settingsSnapshot(config: AppConfig) {
+  const { disabled_external_agents, enabled_additional_external_agents, ...settings } = config;
+  return JSON.stringify({
+    ...settings,
+    disabled_external_agents: [...new Set(disabled_external_agents)].sort(),
+    enabled_additional_external_agents: [...new Set(enabled_additional_external_agents)].sort(),
+  });
+}
 
 const DEFAULT_PROXY_PORT = 3030;
 const MIN_LLM_TEMPERATURE = 0;
 const MAX_LLM_TEMPERATURE = 2;
 const LLM_TEMPERATURE_STEP = 0.1;
+const agentSendModifier = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
 
 const URL_PROVIDER_MAP: [RegExp, string][] = [
   [/models\.sjtu\.edu\.cn/, "sjtu"],
@@ -260,7 +271,12 @@ export default function SettingsPage() {
   const settingsParams = new URLSearchParams(location.search);
   const focusProxyPort = settingsParams.get("focus") === "proxy-port";
   const focusPptCleanup = settingsParams.get("focus") === "ppt-cleanup";
-  const [activeSection, setActiveSection] = useState<SettingsSection>(focusProxyPort || focusPptCleanup ? "advanced" : settingsParams.get("section") === "storage" ? "storage" : settingsParams.get("section") === "tools" ? "tools" : "account");
+  const requestedSection = settingsParams.get("section");
+  const [activeSection, setActiveSection] = useState<SettingsSection>(() => {
+    if (focusProxyPort || focusPptCleanup) return "advanced";
+    if (requestedSection === "ai" || requestedSection === "storage" || requestedSection === "tools") return requestedSection;
+    return "account";
+  });
   const dispatch = useConfigDispatch();
   const [messageApi, contextHolder] = useAppMessage();
   const tokenFieldRef = useRef<HTMLDivElement>(null);
@@ -342,7 +358,7 @@ export default function SettingsPage() {
     if (!formData || !initialSnapshot) {
       return false;
     }
-    return JSON.stringify(formData) !== initialSnapshot;
+    return settingsSnapshot(formData) !== initialSnapshot;
   }, [formData, initialSnapshot]);
 
   const loading = !formData;
@@ -403,6 +419,10 @@ export default function SettingsPage() {
     },
     [dispatch]
   );
+
+  const toggleExternalAgent = (provider: ExternalAgentProvider, enabled: boolean) => {
+    setFormData((previous) => previous && setExternalAgentEnabled(previous, provider, enabled));
+  };
 
   const handlePrimaryColorChange = useCallback(
     (value: string) => updateField("color_primary", value),
@@ -486,6 +506,9 @@ export default function SettingsPage() {
         ...config,
         theme: config.theme ?? "light",
         compact_mode: config.compact_mode ?? false,
+        file_preview_mode: config.file_preview_mode ?? "canvas",
+        video_workspace_v2: config.video_workspace_v2 ?? false,
+        agent_auto_title: config.agent_auto_title ?? true,
         experimental_task_center_only: config.experimental_task_center_only ?? false,
         experimental_ppt_cleanup: config.experimental_ppt_cleanup ?? false,
         experimental_video_topics: config.experimental_video_topics ?? false,
@@ -494,15 +517,13 @@ export default function SettingsPage() {
         proxy_port: config.proxy_port || DEFAULT_PROXY_PORT,
         llm_api_keys: config.llm_api_keys ?? [],
         llm_active_api_key: config.llm_active_api_key ?? "",
-        video_summary_prompt: videoSummaryOptions(config).prompt,
-        video_summary_context_tokens: videoSummaryOptions(config).contextTokens,
-        video_summary_output_tokens: videoSummaryOptions(config).outputTokens,
       });
 
       setCurrentAccount(accountInfo.current_account);
       setFormData(normalizedConfig);
-      setInitialSnapshot(JSON.stringify(normalizedConfig));
-      initialSnapshotRef.current = JSON.stringify(normalizedConfig);
+      const snapshot = settingsSnapshot(normalizedConfig);
+      setInitialSnapshot(snapshot);
+      initialSnapshotRef.current = snapshot;
       setTokenError("");
       setTokenTestResult(null);
       setSavePathError("");
@@ -605,9 +626,6 @@ export default function SettingsPage() {
       return;
     }
 
-    const summaryError = videoSummaryOptionsError(videoSummaryOptions(formData));
-    if (summaryError) { setActiveSection("ai"); messageApi.error(summaryError); return; }
-
     if (proxyPortError) {
       setActiveSection("advanced");
       messageApi.error(proxyPortError);
@@ -617,7 +635,7 @@ export default function SettingsPage() {
 
     try {
       await saveConfig(formData);
-      setInitialSnapshot(JSON.stringify(formData));
+      setInitialSnapshot(settingsSnapshot(formData));
       messageApi.success("保存成功！");
       if (rawConfig) {
         await getRawConfig();
@@ -1120,7 +1138,7 @@ export default function SettingsPage() {
                     <Box>
                       <Typography variant="h5">界面偏好</Typography>
                       <Typography variant="body2" color="text.secondary">
-                        调整主题和主色调，让工作区更贴近你的使用习惯。
+                        调整主题、主色调和预览方式，让工作区更贴近你的使用习惯。
                       </Typography>
                     </Box>
                     <Box
@@ -1152,8 +1170,29 @@ export default function SettingsPage() {
                         value={formData?.color_primary ?? DEFAULT_PRIMARY}
                         onChange={handlePrimaryColorChange}
                       />
+                      <TextField size="small" fullWidth
+                        select
+                        label="文件预览方式"
+                        name="file_preview_mode"
+                        value={formData?.file_preview_mode ?? "canvas"}
+                        onChange={(event) =>
+                          updateField("file_preview_mode", event.target.value as AppConfig["file_preview_mode"])
+                        }
+                        helperText="保存后生效。Canvas 模式会在页面内使用 Canvas 在线服务预览 PDF、Word 和 PowerPoint，也可手动在独立窗口打开；其他类型及本地生成的文件使用内联预览。"
+                      >
+                        <MenuItem value="inline">全部内联预览</MenuItem>
+                        <MenuItem value="canvas">支持的类型使用 Canvas</MenuItem>
+                      </TextField>
                     </Box>
-
+                    <Box>
+                      <FormControlLabel
+                        control={<Switch size="small" checked={formData?.video_workspace_v2 ?? false} onChange={(event) => updateField("video_workspace_v2", event.target.checked)} />}
+                        label="使用新版视频工作台"
+                      />
+                      <Typography variant="body2" color="text.secondary">
+                        按课堂时间轴浏览录像，在同一工作区观看和复习。保存后生效；关闭可恢复原版视频页面。
+                      </Typography>
+                    </Box>
                   </Stack>
                 </CardContent>
               </Card>
@@ -1165,7 +1204,24 @@ export default function SettingsPage() {
                     <Box>
                       <Typography variant="h5">AI 与模型</Typography>
                       <Typography variant="body2" color="text.secondary">
-                        管理模型服务、API Key 和课堂 AI 总结的生成偏好。
+                        管理模型服务、API Key、外部 Agent。
+                      </Typography>
+                    </Box>
+
+                    <ExternalAgentSettings key={currentAccount} config={formData} onToggle={toggleExternalAgent} />
+
+                    <TextField select size="small" label="Agents 发送快捷键" sx={{ alignSelf: "flex-start" }}
+                      value={formData?.agent_send_with_modifier ? "modifier" : "enter"}
+                      onChange={(event) => updateField("agent_send_with_modifier", event.target.value === "modifier")}>
+                      <MenuItem value="enter">Enter 发送，{agentSendModifier} + Enter 换行</MenuItem>
+                      <MenuItem value="modifier">{agentSendModifier} + Enter 发送，Enter 换行</MenuItem>
+                    </TextField>
+                    <Box>
+                      <FormControlLabel label="自动生成会话标题" control={<Switch size="small"
+                        checked={formData?.agent_auto_title ?? true}
+                        onChange={(event) => updateField("agent_auto_title", event.target.checked)} />} />
+                      <Typography variant="body2" color="text.secondary">
+                        由当前 Agent 在首轮回复时拟定标题。
                       </Typography>
                     </Box>
 
@@ -1622,13 +1678,13 @@ export default function SettingsPage() {
                       />
                     </Box>
 
-                    <Divider />
-                    <VideoSummarySettings config={{ video_summary_prompt: formData?.video_summary_prompt,
-                      video_summary_context_tokens: formData?.video_summary_context_tokens,
-                      video_summary_output_tokens: formData?.video_summary_output_tokens }}
-                      onChange={(fields) => setFormData((previous) => previous ? { ...previous, ...fields } : previous)} />
-
-
+                    <Box>
+                      <TextField size="small" label="课堂总结提示词" multiline minRows={3} maxRows={8} fullWidth
+                        value={formData?.video_summary_prompt ?? DEFAULT_VIDEO_SUMMARY_PROMPT}
+                        onChange={(event) => updateField("video_summary_prompt", event.target.value)}
+                        helperText="点击视频中心的「AI 总结」时装填到草稿。留空可关闭提示词装填。" />
+                      <Button size="small" sx={{ mt: 0.5 }} onClick={() => updateField("video_summary_prompt", null)}>恢复默认提示词</Button>
+                    </Box>
                   </Stack>
                 </CardContent>
               </Card>
@@ -1791,7 +1847,7 @@ export default function SettingsPage() {
                     </Box>
                     <Box>
                       <FormControlLabel label="生成课堂主题" control={<Switch size="small" checked={formData?.experimental_video_topics ?? false} onChange={(event) => updateField("experimental_video_topics", event.target.checked)} />} />
-                      <Typography variant="body2" color="text.secondary">精校或总结时生成主题，并更新已有主题。</Typography>
+                      <Typography variant="body2" color="text.secondary">精校字幕或从视频中心发起课堂总结时生成主题，并更新已有主题。</Typography>
                     </Box>
                     <Box>
                       <FormControlLabel
@@ -1813,7 +1869,7 @@ export default function SettingsPage() {
                         label="导出 PPT 时去除无用页面"
                       />
                       <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5, pr: { sm: 6 } }}>
-                        根据 OCR 排除特征明确的桌面、签到和登录页面，并精简连续重复或内容基本被覆盖的动画切片；禁止跨页面回访合并。应用于 AI 总结与追问及 PDF 导出，字幕保持完整。文字不足或判断不明确时保留；仅凭 OCR 无法可靠区分图形变化。默认关闭，关闭后可重新导出全部切片。
+                        导出 PDF 时，根据 OCR 排除特征明确的桌面、签到和登录页面，并精简连续重复或内容基本被覆盖的动画切片；禁止跨页面回访合并。文字不足或判断不明确时保留；仅凭 OCR 无法可靠区分图形变化。默认关闭，关闭后可重新导出全部切片。
                       </Typography>
                     </Box>
                   </Stack>
@@ -1852,7 +1908,7 @@ export default function SettingsPage() {
                       >
                         日志与反馈
                       </Button>
-                      <Button component={Link} to="/setup" variant="outlined" startIcon={<AutoAwesomeRoundedIcon />}>
+                      <Button component={Link} to="/setup" variant="outlined" disabled={dirty} startIcon={<AutoAwesomeRoundedIcon />}>
                         预览配置向导
                       </Button>
                     </Box>

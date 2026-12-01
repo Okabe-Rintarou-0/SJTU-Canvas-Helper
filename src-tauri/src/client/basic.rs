@@ -475,6 +475,15 @@ impl Client {
         Ok(sample)
     }
 
+    pub async fn get_reference_file(&self, file_id: i64, course_id: Option<i64>, token: &str) -> Result<File> {
+        let base = self.base_url.read().await.trim_end_matches('/').to_owned();
+        let url = match course_id {
+            Some(id) => format!("{base}/api/v1/courses/{id}/files/{file_id}"),
+            None => format!("{base}/api/v1/files/{file_id}"),
+        };
+        self.get_json_with_token(&url, None::<&str>, token).await
+    }
+
     pub async fn get_file_preview_session_url(&self, file_id: i64, token: &str) -> Result<String> {
         #[derive(serde::Deserialize)]
         struct WebSessionResponse {
@@ -506,6 +515,18 @@ impl Client {
             )
             .await?;
         Ok(session.session_url)
+    }
+
+    pub async fn get_file_preview_url(&self, file_id: i64, token: &str) -> Result<String> {
+        let session_url = self.get_file_preview_session_url(file_id, token).await?;
+        // Resolve the Canvas login and preview redirects here. The final viewer
+        // URL can be embedded without third-party Canvas cookies in the webview.
+        // Do not forward the API bearer token to the external document service.
+        let response = self
+            .get_request(&session_url, None::<&str>)
+            .await?
+            .error_for_status()?;
+        Ok(response.url().as_str().to_owned())
     }
 
     pub async fn list_course_images(&self, course_id: i64, token: &str) -> Result<Vec<File>> {
@@ -847,6 +868,7 @@ impl Client {
     }
 
     pub async fn test_credential_at(&self, token: &str, base_url: &str) -> Result<User> {
+        // Use the same URL for dispatch and diagnostics if settings change during the request.
         let url = format!("{base_url}/api/v1/users/self");
         let result = self.get_json_with_token(&url, None::<&str>, token).await;
         tracing::info!(
@@ -1098,6 +1120,29 @@ mod mock_tests {
     }
 
     #[tokio::test]
+    async fn onboarding_credential_test_uses_selected_endpoint_without_changing_active_account() {
+        let active = MockServer::start();
+        let selected = MockServer::start();
+        let active_mock = active.mock(|when, then| {
+            when.method(GET).path("/api/v1/users/self");
+            then.status(401);
+        });
+        let selected_mock = selected.mock(|when, then| {
+            when.method(GET).path("/api/v1/users/self")
+                .header("Authorization", "Bearer selected-token");
+            then.status(200).json_body(serde_json::to_value(crate::model::User {
+                id: 9, ..Default::default()
+            }).unwrap());
+        });
+        let client = create_test_client(&active.base_url());
+        assert_eq!(client.test_credential_at("selected-token", &selected.base_url()).await.unwrap().id, 9);
+        active_mock.assert_hits(0);
+        selected_mock.assert();
+        assert!(client.test_credential("active-token").await.is_err());
+        active_mock.assert();
+    }
+
+    #[tokio::test]
     async fn test_credential_uses_current_endpoint_and_preserves_http_errors() {
         let first = MockServer::start();
         let second = MockServer::start();
@@ -1328,8 +1373,9 @@ mod mock_tests {
     }
 
     #[tokio::test]
-    async fn test_get_file_preview_session_url_creates_web_session() {
+    async fn test_get_file_preview_url_resolves_session_without_forwarding_token() {
         let server = MockServer::start();
+        let viewer = MockServer::start();
         let token = "test_token_12345";
         let file_id = 42i64;
         let preview_path = "/courses/7/files/42/file_preview?annotate&verifier=test-verifier";
@@ -1366,15 +1412,40 @@ mod mock_tests {
                 .header("Content-Type", "application/json")
                 .json_body(json!({ "session_url": expected_session_url }));
         });
+        let web_session_mock = server.mock(|when, then| {
+            when.method(GET).path("/opaque-preview-session").matches(|request| {
+                !request.headers.as_ref().unwrap().iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            });
+            then.status(302)
+                .header("Set-Cookie", "preview_session=accepted; Path=/")
+                .header("Location", "/authenticated-preview");
+        });
+        let preview_mock = server.mock(|when, then| {
+            when.method(GET).path("/authenticated-preview")
+                .header("Cookie", "preview_session=accepted");
+            then.status(302).header("Location", viewer.url("/document?signed=preview"));
+        });
+        let viewer_mock = viewer.mock(|when, then| {
+            when.method(GET).path("/document").query_param("signed", "preview")
+                .matches(|request| {
+                    !request.headers.as_ref().unwrap().iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                });
+            then.status(200).body("<html>Online document</html>");
+        });
         let client = create_test_client(&server.base_url());
-        let session_url = client
-            .get_file_preview_session_url(file_id, token)
+        let preview_url = client
+            .get_file_preview_url(file_id, token)
             .await
             .unwrap();
 
-        assert_eq!(session_url, expected_session_url);
+        assert_eq!(preview_url, viewer.url("/document?signed=preview"));
         file_mock.assert();
         session_mock.assert();
+        web_session_mock.assert();
+        preview_mock.assert();
+        viewer_mock.assert();
     }
 
     #[tokio::test]

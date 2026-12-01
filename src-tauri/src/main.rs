@@ -6,8 +6,7 @@ use std::sync::Arc;
 use error::{AppError, Result};
 use model::{
     Account, AccountInfo, AnnualReport, AppConfig, Assignment, CalendarEvent, CanvasVideo, Colors,
-    Course, DiscussionTopic, File, FileChatStreamChunkPayload, FileChatStreamDonePayload,
-    FileChatStreamErrorPayload, Folder, FullDiscussion, LLMChatMessage, LogLevel, ModuleItem,
+    Course, DiscussionTopic, File, Folder, FullDiscussion, LLMChatMessage, LogLevel, ModuleItem,
     NetworkRequestLog, QRCodeScanResult, QRCodeScanReport, RelationshipTopo, Submission, User, UserSubmissions,
     VideoAggregateParams, VideoCourse, VideoInfo, VideoPlayInfo, VideoSource, CanvasLiveList, CanvasLiveInfo,
 };
@@ -21,6 +20,8 @@ mod canvas_agent;
 mod client;
 mod diagnostics;
 mod error;
+mod external_agent;
+mod agent_reference;
 mod mcp;
 mod model;
 mod utils;
@@ -35,37 +36,6 @@ lazy_static! {
 #[tauri::command]
 async fn app_data(account: String, request: app::data::DataRequest) -> std::result::Result<serde_json::Value, String> {
     APP.application_data(account, request).await
-}
-
-#[tauri::command]
-async fn get_video_subtitle_versions(request: app::video_library::RecordingRequest) -> Result<app::video_library::VideoSubtitleVersions> {
-    APP.get_video_subtitle_versions(request).await
-}
-
-#[tauri::command]
-async fn inspect_video_recording(request: app::video_library::RecordingRequest) -> Result<app::video_library::VideoRecordingStatus> {
-    APP.inspect_video_recording(request).await
-}
-
-#[tauri::command]
-async fn proofread_video_subtitles(
-    request: app::video_library::RecordingRequest,
-    on_status: tauri::ipc::Channel<String>,
-) -> Result<app::video_library::ProofreadVideoResult> {
-    APP.proofread_video_subtitles(request, &move |status| { let _ = on_status.send(status); }).await
-}
-
-#[tauri::command]
-async fn reset_video_subtitle_proofread(request: app::video_library::RecordingRequest) -> Result<app::video_library::VideoMaterial> {
-    APP.reset_video_subtitle_proofread(request).await
-}
-
-#[tauri::command]
-async fn transcribe_video_material(
-    request: app::video_library::RecordingRequest,
-    on_status: tauri::ipc::Channel<String>,
-) -> Result<app::video_library::VideoMaterial> {
-    APP.transcribe_video_material(request, &move |status| { let _ = on_status.send(status); }).await
 }
 
 #[tauri::command]
@@ -371,6 +341,33 @@ fn is_loaded_preview_page(event: tauri::webview::PageLoadEvent, url: &tauri::Url
 }
 
 #[tauri::command]
+async fn get_file_preview_url(file_id: i64) -> Result<String> {
+    APP.get_file_preview_url(file_id).await
+}
+
+#[tauri::command]
+async fn open_file_preview_window(
+    app: tauri::AppHandle,
+    file_id: i64,
+    title: String,
+) -> Result<()> {
+    let session_url = APP.get_file_preview_session_url(file_id).await?;
+    let url = session_url
+        .parse()
+        .map_err(|error| AppError::FilePreview(format!("Invalid preview URL: {error}")))?;
+    let label = format!("file-preview-{}", uuid::Uuid::new_v4());
+
+    tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::External(url))
+        .title(title)
+        .inner_size(1280.0, 820.0)
+        .min_inner_size(720.0, 480.0)
+        .center()
+        .build()
+        .map_err(|error| AppError::FilePreview(error.to_string()))?;
+    Ok(())
+}
+
+#[tauri::command]
 async fn open_embedded_file_preview(
     webview: Webview,
     file_id: i64,
@@ -657,9 +654,12 @@ async fn chat(prompt: String) -> Result<String> {
 #[tauri::command]
 async fn canvas_agent_chat(
     messages: Vec<LLMChatMessage>,
-    options: Option<canvas_agent::CanvasAgentOptions>,
-) -> Result<String> {
-    canvas_agent::chat(&messages, options).await
+    model_profile: Option<String>,
+    history_access: Option<canvas_agent::conversation_history::HistoryAccess>,
+    recording_topic_keys: Option<Vec<String>>,
+    on_event: tauri::ipc::Channel<external_agent::Event>,
+) -> Result<canvas_agent::ChatReply> {
+    canvas_agent::chat(&messages, model_profile.as_deref(), history_access, recording_topic_keys, on_event).await
 }
 
 #[tauri::command]
@@ -681,112 +681,6 @@ async fn check_balance(base_url: String, api_key: String, provider: String) -> R
             provider
         ))),
     }
-}
-
-#[tauri::command]
-async fn explain_file(file: File) -> Result<String> {
-    APP.explain_file(&file).await
-}
-
-#[tauri::command]
-async fn chat_with_file(file: File, messages: Vec<LLMChatMessage>) -> Result<String> {
-    APP.chat_with_file(&file, &messages).await
-}
-
-#[tauri::command]
-async fn start_file_chat_stream(
-    window: Window,
-    request_id: String,
-    file: File,
-    messages: Vec<LLMChatMessage>,
-) -> Result<()> {
-    tauri::async_runtime::spawn(async move {
-        let chunk_window = window.clone();
-        let request_id_for_chunk = request_id.clone();
-        let mut emit_chunk = move |chunk: String| {
-            let _ = chunk_window.emit(
-                "file_ai_chat://chunk",
-                FileChatStreamChunkPayload {
-                    request_id: request_id_for_chunk.clone(),
-                    chunk,
-                },
-            );
-        };
-
-        let result = APP
-            .chat_with_file_stream(&file, &messages, &mut emit_chunk)
-            .await;
-
-        match result {
-            Ok(content) => {
-                let _ = window.emit(
-                    "file_ai_chat://done",
-                    FileChatStreamDonePayload {
-                        request_id,
-                        content,
-                    },
-                );
-            }
-            Err(error) => {
-                let _ = window.emit(
-                    "file_ai_chat://error",
-                    FileChatStreamErrorPayload {
-                        request_id,
-                        error: error.to_string(),
-                    },
-                );
-            }
-        }
-    });
-    Ok(())
-}
-
-#[tauri::command]
-async fn start_subtitle_chat_stream(
-    window: Window,
-    request_id: String,
-    canvas_course_id: i64,
-    messages: Vec<LLMChatMessage>,
-) -> Result<()> {
-    tauri::async_runtime::spawn(async move {
-        let chunk_window = window.clone();
-        let request_id_for_chunk = request_id.clone();
-        let mut emit_chunk = move |chunk: String| {
-            let _ = chunk_window.emit(
-                "video_ai_chat://chunk",
-                FileChatStreamChunkPayload {
-                    request_id: request_id_for_chunk.clone(),
-                    chunk,
-                },
-            );
-        };
-
-        let result = APP
-            .chat_with_subtitle_stream(canvas_course_id, &messages, &mut emit_chunk)
-            .await;
-
-        match result {
-            Ok(content) => {
-                let _ = window.emit(
-                    "video_ai_chat://done",
-                    FileChatStreamDonePayload {
-                        request_id,
-                        content,
-                    },
-                );
-            }
-            Err(error) => {
-                let _ = window.emit(
-                    "video_ai_chat://error",
-                    FileChatStreamErrorPayload {
-                        request_id,
-                        error: error.to_string(),
-                    },
-                );
-            }
-        }
-    });
-    Ok(())
 }
 
 #[tauri::command]
@@ -1236,20 +1130,26 @@ async fn download_subtitle(canvas_course_id: i64, save_path: String) -> Result<(
 }
 
 #[tauri::command]
-async fn prepare_video_material(
-    request: app::video_library::RecordingRequest,
-    prefer_before: Option<bool>,
-    include_ocr: Option<bool>,
-    clean_up_ppt: Option<bool>,
-) -> Result<app::video_library::VideoMaterial> {
-    APP.prepare_video_material(request, prefer_before.unwrap_or(false), include_ocr.unwrap_or(true), clean_up_ppt).await
+async fn get_video_subtitle_versions(request: app::video_library::RecordingRequest) -> Result<app::video_library::VideoSubtitleVersions> {
+    APP.get_video_subtitle_versions(request).await
 }
 
 #[tauri::command]
-async fn chat_video_materials(text: String, messages: Vec<LLMChatMessage>, options: Option<model::VideoSummaryOptions>, prepared_context: Option<model::VideoPreparedContext>, on_chunk: tauri::ipc::Channel<String>, on_status: tauri::ipc::Channel<String>) -> Result<model::VideoChatResponse> {
-    let mut callback = move |chunk| { let _ = on_chunk.send(chunk); };
-    let mut status_callback = move |status| { let _ = on_status.send(status); };
-    APP.chat_video_materials(text, messages, options, prepared_context, Some(&mut callback), &mut status_callback).await
+async fn get_video_subtitle_srt(request: app::video_library::RecordingRequest) -> Result<String> {
+    APP.get_video_subtitle_srt(request).await
+}
+
+#[tauri::command]
+async fn reset_video_subtitle_proofread(request: app::video_library::RecordingRequest) -> Result<app::video_library::VideoMaterial> {
+    APP.reset_video_subtitle_proofread(request).await
+}
+
+#[tauri::command]
+async fn proofread_video_subtitles(
+    request: app::video_library::RecordingRequest,
+    on_status: tauri::ipc::Channel<String>,
+) -> Result<app::video_library::ProofreadVideoResult> {
+    APP.proofread_video_subtitles(request, &move |status| { let _ = on_status.send(status); }).await
 }
 
 #[tauri::command]
@@ -1270,11 +1170,6 @@ async fn export_video_materials(
 #[tauri::command]
 fn create_video_export_directory(directory: String, course: String) -> Result<String> {
     app::video_library::create_export_directory(&directory, &course)
-}
-
-#[tauri::command]
-async fn summarize_subtitle(canvas_course_id: i64) -> Result<String> {
-    APP.summarize_subtitle(canvas_course_id).await
 }
 
 #[tauri::command]
@@ -1387,11 +1282,6 @@ async fn main() -> Result<()> {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
-            get_video_subtitle_versions,
-            inspect_video_recording,
-            proofread_video_subtitles,
-            reset_video_subtitle_proofread,
-            transcribe_video_material,
             app_data,
             read_log_content,
             read_diagnostic_report,
@@ -1416,6 +1306,8 @@ async fn main() -> Result<()> {
             open_embedded_file_preview,
             resize_embedded_file_preview,
             close_embedded_file_preview,
+            open_file_preview_window,
+            get_file_preview_url,
             list_course_images,
             list_course_members,
             list_course_users,
@@ -1498,8 +1390,10 @@ async fn main() -> Result<()> {
             prepare_proxy,
             stop_proxy,
             download_subtitle,
-            prepare_video_material,
-            chat_video_materials,
+            get_video_subtitle_srt,
+            get_video_subtitle_versions,
+            proofread_video_subtitles,
+            reset_video_subtitle_proofread,
             export_video_materials,
             create_video_export_directory,
             download_ppt,
@@ -1513,12 +1407,18 @@ async fn main() -> Result<()> {
             // LLM
             chat,
             canvas_agent_chat,
+            agent_reference::list_agent_references,
+            agent_reference::get_agent_reference_file,
+            agent_reference::get_agent_reference_video,
+            external_agent::list_external_agents,
+            external_agent::probe_external_agent,
+            external_agent::start_external_agent,
+            external_agent::prepare_external_agent,
+            external_agent::set_external_agent_option,
+            external_agent::prompt_external_agent,
+            external_agent::stop_external_agent,
+            external_agent::close_external_agent,
             check_balance,
-            explain_file,
-            chat_with_file,
-            start_file_chat_stream,
-            start_subtitle_chat_stream,
-            summarize_subtitle,
             // MCP server
             start_mcp_server,
             stop_mcp_server
@@ -1531,6 +1431,7 @@ async fn main() -> Result<()> {
                 let handle = std::thread::spawn(|| {
                     let rt = tokio::runtime::Runtime::new().unwrap();
                     rt.block_on(async {
+                        external_agent::close_all().await;
                         APP.stop_mcp().await;
                         APP.stop_proxy().await;
                     });

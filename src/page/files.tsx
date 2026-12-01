@@ -9,7 +9,6 @@ import { enqueuePDFMerge } from "../lib/pdf_tasks";
 import TaskItem from "../components/task_item";
 import { invoke } from "@tauri-apps/api/core";
 import ArrowDropDownRoundedIcon from "@mui/icons-material/ArrowDropDownRounded";
-import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
 import DescriptionRoundedIcon from "@mui/icons-material/DescriptionRounded";
 import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
 import FolderOpenRoundedIcon from "@mui/icons-material/FolderOpenRounded";
@@ -18,6 +17,7 @@ import PictureAsPdfRoundedIcon from "@mui/icons-material/PictureAsPdfRounded";
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
 import UploadFileRoundedIcon from "@mui/icons-material/UploadFileRounded";
 import {
+  Alert,
   Box,
   Breadcrumbs,
   Button,
@@ -52,19 +52,27 @@ import {
   Typography,
 } from "@mui/material";
 import { alpha, useTheme } from "@mui/material/styles";
+import { useInRouterContext, useSearchParams } from "react-router-dom";
 import {
+  lazy,
   MouseEvent as ReactMouseEvent,
+  Suspense,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 
-import FileAIChatModal from "../components/file_ai_chat_modal";
 import BasicLayout from "../components/layout";
+import CanvasAgentDock, { CanvasAgentReferenceButton } from "../components/canvas_agent_dock";
+import { useCanvasAgentDock } from "../lib/use_canvas_agent_dock";
 import { WorkspaceHero } from "../components/workspace_hero";
 import CourseSelect from "../components/course_select";
 import FileDownloadTable from "../components/file_download_table";
 import FileOrderSelectModal from "../components/file_order_select_modal";
+import { useReferencedFile } from "../lib/agent_reference_resources";
+import { useReferenceLocation } from "../lib/agent_reference_location";
+import { positiveReferenceId } from "../lib/agent_references";
 import {
   useBaseURL,
   useCourses,
@@ -95,8 +103,7 @@ import {
   getFileIcon,
   isMergableFileType,
 } from "../lib/utils";
-import { useAISession } from "../lib/ai_session_store";
-import { fileAISession } from "../lib/file_ai_session";
+import type { FileSummaryReference } from "../lib/agent_summaries";
 import { surfaceCardSx } from "../lib/styles";
 
 interface FileActionMenuState {
@@ -158,16 +165,62 @@ const fileActionSx = {
   "& .MuiButton-endIcon": { display: { xs: "none", xl: "inherit" }, ml: 0.25 },
 };
 const fileActionLabelSx = { display: { xs: "none", xl: "inline" } };
+
+const PreviewModal = lazy(() => import("../components/preview_modal"));
+const FilePreviewContent = lazy(() => import("../components/preview_modal").then(({ FilePreviewContent }) => ({ default: FilePreviewContent })));
+
+function FileReferenceRoute() {
+  const [params, setParams] = useSearchParams();
+  const { agentConversationId } = useReferenceLocation();
+  const fileId = positiveReferenceId(params.get("fileId"));
+  const courseId = positiveReferenceId(params.get("courseId"));
+  const { setSelectedCourseId } = useSelectedCourse();
+  const result = useReferencedFile(fileId, courseId, params.get("moduleItem") === "1");
+  const files = useMemo(() => result?.data ? [result.data] : [], [result?.data]);
+  const inlinePreview = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (courseId && result?.data) setSelectedCourseId(courseId);
+  }, [courseId, result?.data, setSelectedCourseId]);
+  useEffect(() => {
+    inlinePreview.current?.scrollIntoView?.({ block: "start" });
+  }, [agentConversationId, fileId, result?.data]);
+  if (!fileId) return null;
+  const close = () => {
+    const next = new URLSearchParams(params);
+    next.delete("fileId");
+    next.delete("courseId");
+    next.delete("moduleItem");
+    setParams(next, { replace: true });
+  };
+  if (result?.error) return <Alert severity="error" onClose={close}>无法打开引用文件。{result.error}</Alert>;
+  if (!files.length) return <Alert severity="info" onClose={close}>正在打开引用文件…</Alert>;
+  if (agentConversationId) return <Card component="section" ref={inlinePreview} aria-label="引用文件预览"
+    sx={{ ...surfaceCardSx, mb: 2, scrollMarginTop: 12 }}>
+    <Stack direction="row" alignItems="center" justifyContent="space-between" gap={1} sx={{ p: 1.5 }}>
+      <Typography variant="subtitle2" sx={{ overflowWrap: "anywhere" }}>{files[0].display_name}</Typography>
+      <Button size="small" aria-label="关闭引用文件预览" onClick={close} sx={{ flexShrink: 0 }}>关闭</Button>
+    </Stack>
+    <Suspense fallback={<Alert severity="info">正在加载文件预览…</Alert>}>
+      <FilePreviewContent files={files} bodyStyle={{ height: "clamp(300px, 65dvh, 720px)" }} />
+    </Suspense>
+  </Card>;
+  return <Suspense fallback={<Alert severity="info">正在加载文件预览…</Alert>}>
+    <PreviewModal open files={files} title={files[0].display_name} handleCancelPreview={close} />
+  </Suspense>;
+}
+
 function isExplainableFile(file: File) {
   const dotPos = file.display_name.lastIndexOf(".");
   if (dotPos === -1) {
     return false;
   }
-  const ext = file.display_name.slice(dotPos);
-  return EXPLAINABLE_FILE_EXTS.includes(ext);
+  const ext = file.display_name.slice(dotPos).toLowerCase();
+  return file.id > 0 && EXPLAINABLE_FILE_EXTS.includes(ext);
 }
 
 export default function FilesPage() {
+  const inRouter = useInRouterContext();
+  const agentDock = useCanvasAgentDock();
   const theme = useTheme();
   const [section, setSection] = useState<typeof COURSE_FILES | typeof MY_FILES>(COURSE_FILES);
   const { selectedCourseId, setSelectedCourseId } = useSelectedCourse();
@@ -187,12 +240,17 @@ export default function FilesPage() {
   const [keyword, setKeyword] = useState<string>("");
   const [openFileOrderSelectModal, setOpenFileOrderSelectModal] =
     useState<boolean>(false);
-  const { open: chatOpen, file: chatFile, messages: chatMessages, loading: chatLoading, input: chatInput } = useAISession(fileAISession);
   const [fileActionMenu, setFileActionMenu] =
     useState<FileActionMenuState | null>(null);
   const [messageApi] = useAppMessage();
   const courses = useCourses();
   const selectedDownloadCourse = section === COURSE_FILES ? courses.data.find((course) => course.id === selectedCourseId) : undefined;
+  const fileReference = (file: File): FileSummaryReference => ({
+    id: file.external_type ? `ui-module-file-${selectedCourseId}-${file.id}` : `ui-file-${file.id}`,
+    kind: "file", fileId: file.id, label: file.display_name,
+    courseId: section === COURSE_FILES && selectedCourseId > 0 ? selectedCourseId : null,
+    ...(file.external_type === "File" && { moduleItem: true }),
+  });
   const downloadCourse = selectedDownloadCourse ? downloadCourseContext(selectedDownloadCourse) : undefined;
   const { previewer, onHoverEntry, onLeaveEntry, setPreviewEntry, setEntries } =
     usePreview();
@@ -278,9 +336,6 @@ export default function FilesPage() {
     });
     return () => { active = false; };
   }, [section, courseForFolders]);
-
-  const handleExplainFile = fileAISession.explain;
-  const handleSendChatMessage = fileAISession.send;
 
   const handleFolderOpen = (folderId: number) => {
     if (folderId === currentFolderId) return;
@@ -414,8 +469,12 @@ export default function FilesPage() {
   const transferableFiles = selectedFiles.filter((file) => file.url);
 
   return (
-    <BasicLayout>
-      <DownloadCourseContext.Provider value={downloadCourse}>{previewer}</DownloadCourseContext.Provider>
+    <BasicLayout><CanvasAgentDock {...agentDock} courses={courses.data}
+      priorityCourseId={section === COURSE_FILES && selectedCourseId > 0 ? selectedCourseId : undefined}>
+      <DownloadCourseContext.Provider value={downloadCourse}>
+        {previewer}
+        {inRouter && <FileReferenceRoute />}
+      </DownloadCourseContext.Provider>
 
       <Dialog open={!!syncCourse} onClose={() => setSyncCourse(undefined)} fullWidth maxWidth="xs">
         <DialogTitle>同步课程文件</DialogTitle>
@@ -441,17 +500,6 @@ export default function FilesPage() {
         }}
         handleCancel={() => setOpenFileOrderSelectModal(false)}
         files={supportedMergeFiles}
-      />
-
-      <FileAIChatModal
-        open={chatOpen}
-        title={chatFile?.display_name ?? ""}
-        messages={chatMessages}
-        loading={chatLoading}
-        onClose={() => fileAISession.update({ open: false })}
-        input={chatInput}
-        onInputChange={(input) => fileAISession.update({ input })}
-        onSend={handleSendChatMessage}
       />
 
       <Menu
@@ -585,7 +633,7 @@ export default function FilesPage() {
 
               <TableContainer sx={{ borderRadius: "8px", border: "1px solid", borderColor: "divider" }}>
                 <Table size="small" sx={{
-                  minWidth: 560,
+                  minWidth: agentDock.open ? 460 : 560,
                   tableLayout: "fixed",
                   "& .MuiTableCell-root": { px: { xs: 0.75, md: 1.25 } },
                   "& .MuiTableCell-paddingCheckbox": { width: 38, px: 0 },
@@ -630,6 +678,8 @@ export default function FilesPage() {
                         const file = entry;
                         const checked = selectedKeys.has(file.key);
                         const size = entrySize(file);
+                        const canReference = file.id > 0 && (!file.external_type || isExplainableFile(file));
+                        const dragging = canReference && agentDock.referenceDrag?.reference.id === fileReference(file).id;
                         const opensExternalSource = Boolean(file.external_type && !file.canvas_url);
                         const href = file.external_type
                           ? file.canvas_url || file.url
@@ -662,10 +712,13 @@ export default function FilesPage() {
                                     type="button"
                                     underline="hover"
                                     color="inherit"
-                                    onClick={() => setPreviewEntry(file)}
+                                    onClick={(event) => { if (!event.detail || !agentDock.isReferenceDragClick(event.currentTarget)) setPreviewEntry(file); }}
+                                    onPointerDown={canReference ? (event) => agentDock.beginReferenceDrag(event, fileReference(file)) : undefined}
                                     onMouseEnter={() => onHoverEntry(file)}
                                     onMouseLeave={onLeaveEntry}
-                                    sx={entryLinkSx}
+                                    sx={canReference ? {
+                                      ...entryLinkSx, userSelect: "none", cursor: dragging ? "grabbing" : "grab", opacity: dragging ? 0.5 : 1,
+                                    } : entryLinkSx}
                                   >
                                     {filePrefix}
                                     {file.display_name}
@@ -724,17 +777,7 @@ export default function FilesPage() {
                                     <OpenInNewRoundedIcon fontSize="small" />
                                   </IconButton>
                                 )}
-                                {isExplainableFile(file) ? (
-                                  <Button
-                                    size="small"
-                                    disabled={chatLoading && chatFile?.id !== file.id}
-                                    aria-label="AI 总结" title="AI 总结" sx={fileActionSx}
-                                    startIcon={<AutoAwesomeRoundedIcon />}
-                                    onClick={() => void handleExplainFile(file)}
-                                  >
-                                    <Box component="span" sx={fileActionLabelSx}>AI 总结</Box>
-                                  </Button>
-                                ) : null}
+                                {canReference && <CanvasAgentReferenceButton onClick={() => agentDock.show(fileReference(file))} />}
                               </Stack>
                             </TableCell>
                           </TableRow>
@@ -888,6 +931,6 @@ export default function FilesPage() {
           </Card>
         </PageTaskLists>
       </Stack>
-    </BasicLayout>
+    </CanvasAgentDock></BasicLayout>
   );
 }

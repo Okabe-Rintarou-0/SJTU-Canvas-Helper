@@ -58,6 +58,7 @@ import LogModal from "./log_modal";
 
 const drawerWidth = 248;
 const collapsedDrawerWidth = 76;
+const pagePadding = { xs: 1.5, md: 2.5 };
 const communityThreadUrl = "https://shuiyuan.sjtu.edu.cn/t/topic/245275";
 
 const utilityButtonSx = {
@@ -70,7 +71,7 @@ const utilityButtonSx = {
 const navigationTypography = { fontSize: 14.5, letterSpacing: "0.02em", lineHeight: 1.45, noWrap: true };
 
 const navigationItems = [
-  { key: "agent", label: "Canvas Agent", icon: <PsychologyRoundedIcon />, path: "/agent" },
+  { key: "agent", label: "Agents", icon: <PsychologyRoundedIcon />, path: "/agent" },
   { key: "files", label: "文件管理", icon: <FolderRoundedIcon />, path: "/files" },
   { key: "assignments", label: "作业列表", icon: <ChecklistRoundedIcon />, path: "/assignments" },
   { key: "calendar", label: "日程管理", icon: <CalendarMonthRoundedIcon />, path: "/calendar" },
@@ -88,7 +89,7 @@ const otherTools = [
 ];
 
 const pageTitleMap: Record<string, string> = {
-  agent: "Canvas Agent",
+  agent: "Agents",
   files: "文件管理",
   assignments: "作业列表",
   discussions: "讨论管理",
@@ -127,6 +128,7 @@ export function AppShell({ children }: PropsWithChildren) {
   const isCompactWindow = useMediaQuery(theme.breakpoints.down("sm"));
   const location = useLocation();
   const currentKey = location.pathname.split("/").filter(Boolean).pop() || "files";
+  const fitViewport = currentKey === "agent";
   const currentTitle = pageTitleMap[currentKey] || "Canvas";
   const [toolsAnchor, setToolsAnchor] = useState<HTMLElement | null>(null);
   const toolsMenuId = useId();
@@ -151,6 +153,7 @@ export function AppShell({ children }: PropsWithChildren) {
     setToolsAnchor(null);
     setSupportAnchor(null);
     setTaskAnchor(null);
+    setShowLogModal(false);
   }, [isDesktop, location.pathname]);
 
   const effectiveDrawerWidth = compactRail ? collapsedDrawerWidth : isCompactWindow ? 244 : drawerWidth;
@@ -370,7 +373,12 @@ export function AppShell({ children }: PropsWithChildren) {
     );
 
   return (
-    <Box sx={{ display: "flex", minHeight: "100vh", overflowX: "clip" }}>
+    <Box sx={{
+      display: "flex",
+      ...(fitViewport
+        ? { position: "fixed", inset: 0, overflow: "hidden", overscrollBehaviorY: "none" }
+        : { minHeight: "100vh", overflowX: "clip" }),
+    }}>
       {contextHolder}
 
       <Drawer
@@ -401,11 +409,12 @@ export function AppShell({ children }: PropsWithChildren) {
         sx={{
           flex: 1,
           minWidth: 0,
-          p: { xs: 1.5, md: 2.5 },
+          p: pagePadding,
+          ...(fitViewport && { display: "flex", flexDirection: "column", minHeight: 0, overflow: "hidden" }),
         }}
       >
         {!isDesktop ? (
-          <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 1.5 }}>
+          <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 1.5, flexShrink: 0 }}>
             <IconButton aria-label="打开导航" onClick={() => setMobileOpen(true)}>
               <MenuRoundedIcon />
             </IconButton>
@@ -430,20 +439,23 @@ export function AppShell({ children }: PropsWithChildren) {
   );
 }
 
-export default function BasicLayout({ children, contentKey }: PropsWithChildren<{ contentKey?: string }>) {
+export default function BasicLayout({ children, contentKey, fillHeight }: PropsWithChildren<{ contentKey?: string; fillHeight?: boolean }>) {
   const { pathname } = useLocation();
   return (
     <Box
       key={contentKey ?? pathname}
       className="page-enter"
-      sx={{
-        p: { xs: 1.5, md: 2.5 },
-        minHeight: "calc(100vh - 32px)",
+      sx={(theme) => ({
+        p: pagePadding,
+        "--page-desktop-inset": `calc(${theme.spacing(2 * pagePadding.md)} + 1px)`,
+        ...(fillHeight
+          ? { display: "flex", flexDirection: "column", flex: 1, minHeight: 0, overflow: "hidden" }
+          : { minHeight: "calc(100vh - 32px)" }),
         borderRadius: "16px",
         bgcolor: "background.paper",
         border: "1px solid",
         borderColor: "divider",
-      }}
+      })}
     >
       {children}
     </Box>
