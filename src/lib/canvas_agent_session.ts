@@ -602,6 +602,14 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
     void this.prepare();
   };
 
+  openSidebarReferenceDraft = async (reference: AgentReference) => {
+    const generation = this.generation;
+    await this.loadHistory();
+    if (this.generation !== generation || this.navigationBlocked || this.state.managingData) return false;
+    this.newConversation(undefined, { sidebar: true, reference, preservePending: true });
+    return true;
+  };
+
   openVideoQuestion = async (reference: Extract<AgentReference, { kind: "video" }>) => {
     const generation = this.generation;
     await this.loadHistory();

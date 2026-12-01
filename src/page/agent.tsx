@@ -537,7 +537,7 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
           gridTemplateRows: "auto auto minmax(0, 1fr) auto", minWidth: 0, minHeight: 0 }}>
           <Stack component="header" direction="row" alignItems="center" spacing={0.75} sx={{ pl: embedded ? 0.5 : { xs: 0, md: 2.5 }, pr: 0.5,
             pt: embedded ? 0.5 : 0, pb: embedded ? 0.25 : 1, minHeight: 40, minWidth: 0 }}>
-            <Tooltip title="返回会话列表">
+            {visible && !showHistory && <Tooltip title="返回会话列表">
               <IconButton size="small" aria-label="返回会话列表"
                 onClick={onBackToConversations ?? (() => {
                   setShowHistory(true);
@@ -545,7 +545,7 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
                 })} sx={{ display: embedded ? "inline-flex" : { md: "none" } }}>
                 <ArrowBackRoundedIcon fontSize="small" />
               </IconButton>
-            </Tooltip>
+            </Tooltip>}
             <Box sx={{ flex: 1, minWidth: 0 }}>
               <Typography variant="subtitle1" component="h1" fontWeight={650} noWrap>
                 {currentTitle ?? "新会话"}

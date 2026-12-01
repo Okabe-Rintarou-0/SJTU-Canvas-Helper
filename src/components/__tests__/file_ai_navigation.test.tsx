@@ -40,26 +40,39 @@ vi.mock("../draggable_list", () => ({ default: ({ items, onDragEnd }: { items: D
 
 afterEach(() => { cleanup(); canvasAgentSession.reset(); mocks.invoke.mockReset(); vi.restoreAllMocks(); });
 
-it("uses the file row to select a chat once and reuses its draft after collapsing the sidebar", async () => {
-  mocks.invoke.mockImplementation(async (command: string) => command === "read_account_info" ? { current_account: "Default" } : []);
+it("cites a file in the unsent draft when the sidebar has a collapsed saved conversation", async () => {
+  const data = createDataMock();
+  await data.invoke({ account: "Default", request: { op: "put", category: "history", collection: "canvas-agent",
+    key: "old", version: 1, value: { id: "old", provider: "canvas", title: "上次的会话", messages: [], updatedAt: "2026-11-28" } } });
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === "app_data") return data.invoke(args);
+    if (command === "read_account_info") return { current_account: "Default" };
+    return [];
+  });
+  await canvasAgentSession.loadHistory();
+  canvasAgentSession.update({ input: "原来的草稿" });
   render(<FilesPage />);
+  fireEvent.click(screen.getByRole("button", { name: "打开 Agents 侧栏" }));
+  const sidebar = within(screen.getByRole("complementary", { name: "Agents 侧栏" }));
+  fireEvent.click(await sidebar.findByRole("button", { name: "上次的会话 · Canvas Agent" }));
+  fireEvent.change(sidebar.getByRole("textbox", { name: "消息" }), { target: { value: "上次的草稿" } });
+  fireEvent.click(sidebar.getByRole("button", { name: "收起 Agents 侧栏" }));
+
   const add = within(screen.getByText("作业.pdf").closest("tr")!).getByRole("button", { name: "引用到 Agents" });
   expect(screen.queryByRole("complementary", { name: "Agents 侧栏" })).not.toBeInTheDocument();
   fireEvent.click(add);
-  const sidebar = within(screen.getByRole("complementary", { name: "Agents 侧栏" }));
-  const choose = sidebar.getByRole("heading", { name: "选择会话" });
-  expect(choose).toBeVisible();
-  expect(choose.closest("header")).toContainElement(sidebar.getByRole("button", { name: "收起 Agents 侧栏" }));
-  fireEvent.click(await sidebar.findByRole("button", { name: "新会话" }));
-  fireEvent.change(sidebar.getByRole("textbox", { name: "消息" }), { target: { value: "总结这份文件" } });
-  expect(sidebar.getByRole("heading", { name: "新会话" }).closest("header"))
-    .toContainElement(sidebar.getByRole("button", { name: "收起 Agents 侧栏" }));
-  fireEvent.click(sidebar.getByRole("button", { name: "收起 Agents 侧栏" }));
-  expect(screen.queryByRole("complementary", { name: "Agents 侧栏" })).not.toBeInTheDocument();
-  fireEvent.click(add);
-  const reopened = within(screen.getByRole("complementary", { name: "Agents 侧栏" }));
-  expect(reopened.getByRole("textbox", { name: "消息" })).toHaveValue("总结这份文件");
+  const reopened = within(await screen.findByRole("complementary", { name: "Agents 侧栏" }));
+  expect(reopened.getByRole("heading", { name: "新会话" })).toBeVisible();
+  expect(reopened.getByRole("textbox", { name: "消息" })).toHaveValue("原来的草稿");
   expect(reopened.getByRole("button", { name: "作业.pdf" })).toBeVisible();
+  const back = reopened.getByRole("button", { name: "返回会话列表" });
+  fireEvent.mouseOver(back);
+  expect(await screen.findByRole("tooltip", { name: "返回会话列表" })).toBeVisible();
+  fireEvent.click(back);
+  expect(screen.queryByRole("tooltip", { name: "返回会话列表" })).not.toBeInTheDocument();
+  fireEvent.click(reopened.getByRole("button", { name: "上次的会话 · Canvas Agent" }));
+  expect(reopened.getByRole("textbox", { name: "消息" })).toHaveValue("上次的草稿");
+  expect(reopened.queryByRole("button", { name: "作业.pdf" })).not.toBeInTheDocument();
   expect(mocks.invoke.mock.calls.map(([command]) => command)).not.toContain("canvas_agent_chat");
 });
 
@@ -190,8 +203,7 @@ it("reopens a regular chat with a file reference, streamed reply and draft", asy
   const view = render(<FilesPage />);
   expect(screen.queryByRole("button", { name: "AI 总结" })).not.toBeInTheDocument();
   fireEvent.click(within(screen.getByText("作业.pdf").closest("tr")!).getByRole("button", { name: "引用到 Agents" }));
-  const sidebar = within(screen.getByRole("complementary", { name: "Agents 侧栏" }));
-  fireEvent.click(await sidebar.findByRole("button", { name: "新会话" }));
+  const sidebar = within(await screen.findByRole("complementary", { name: "Agents 侧栏" }));
   expect(await sidebar.findByRole("button", { name: "作业.pdf" })).toBeVisible();
   fireEvent.change(sidebar.getByRole("textbox", { name: "消息" }), { target: { value: "总结这份文件" } });
   expect(mocks.invoke).not.toHaveBeenCalledWith("canvas_agent_chat", expect.anything());

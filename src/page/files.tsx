@@ -469,7 +469,8 @@ export default function FilesPage() {
   const transferableFiles = selectedFiles.filter((file) => file.url);
 
   return (
-    <BasicLayout><CanvasAgentDock {...agentDock} priorityCourseId={section === COURSE_FILES && selectedCourseId > 0 ? selectedCourseId : undefined}>
+    <BasicLayout><CanvasAgentDock {...agentDock} courses={courses.data}
+      priorityCourseId={section === COURSE_FILES && selectedCourseId > 0 ? selectedCourseId : undefined}>
       <DownloadCourseContext.Provider value={downloadCourse}>
         {previewer}
         {inRouter && <FileReferenceRoute />}

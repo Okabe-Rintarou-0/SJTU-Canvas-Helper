@@ -503,7 +503,7 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
     {runningIds.includes(latestSummary.id) ? "追问处理中" : "上次总结"}
   </Button>;
 
-  return <BasicLayout contentKey="video-workspace"><CanvasAgentDock {...agentDock} onVideoCitation={seekAgentCitation}
+  return <BasicLayout contentKey="video-workspace"><CanvasAgentDock {...agentDock} courses={canvas.data} onVideoCitation={seekAgentCitation}
     priorityCourseId={selectedCourse?.canvasId}>
     {contextHolder}
     {(linkedRecording || linkedLesson) && linkedCourseKey && openedReference.current !== locationKey &&

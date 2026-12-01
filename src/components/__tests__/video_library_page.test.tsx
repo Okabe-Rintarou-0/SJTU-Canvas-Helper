@@ -270,6 +270,7 @@ it("adds a video from the modern directory to the selected sidebar conversation"
   await canvasAgentSession.loadHistory();
   canvasAgentSession.newConversation("canvas", { sidebar: true });
   await load();
+  fireEvent.click(screen.getByRole("button", { name: "打开 Agents 侧栏" }));
   const day = screen.getByRole("listitem", { name: /2026-09-29/ });
   fireEvent.click(within(day).getByRole("button", { name: "引用到 Agents" }));
   const sidebar = within(screen.getByRole("complementary", { name: "Agents 侧栏" }));

@@ -423,7 +423,7 @@ export default function AssignmentsPage() {
   );
 
   return (
-    <BasicLayout><CanvasAgentDock {...agentDock} priorityCourseId={selectedCourseId > 0 ? selectedCourseId : undefined}>
+    <BasicLayout><CanvasAgentDock {...agentDock} courses={courses.data} priorityCourseId={selectedCourseId > 0 ? selectedCourseId : undefined}>
       {contextHolder}
       <DownloadCourseContext.Provider value={selectedCourse ? downloadCourseContext(selectedCourse) : undefined}>{previewer}</DownloadCourseContext.Provider>
       {assignmentToModify ? (

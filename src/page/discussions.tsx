@@ -213,7 +213,7 @@ export default function DiscussionsPage() {
   }, [fullDiscussion, linkedCourseId, linkedTopicId, selectedCourseId, selectedTopicId]);
 
   return (
-    <BasicLayout><ReferencedConversationDock priorityCourseId={selectedCourseId > 0 ? selectedCourseId : undefined}>
+    <BasicLayout><ReferencedConversationDock courses={courses.data} priorityCourseId={selectedCourseId > 0 ? selectedCourseId : undefined}>
       {contextHolder}
       <Stack spacing={2}>
         <WorkspaceHero

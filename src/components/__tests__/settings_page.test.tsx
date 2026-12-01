@@ -15,7 +15,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: mocks.open }));
 vi.mock("../../lib/config", () => ({ getConfig: mocks.getConfig, saveConfig: mocks.saveConfig, updateConfig: (data: unknown) => data }));
-vi.mock("../../lib/hooks", () => ({ useConfigDispatch: () => mocks.dispatch,
+vi.mock("../../lib/hooks", () => ({ useConfigDispatch: () => mocks.dispatch, useCourses: () => ({ data: [] }),
   useQRCode: () => ({ qrcode: null, showQRCode: mocks.showQRCode, refreshQRCode: vi.fn(), loading: false, error: "测试二维码" }) }));
 vi.mock("../../lib/utils", () => ({ consoleLog: vi.fn(), savePathValidator: mocks.validatePath }));
 vi.mock("../../lib/account_sessions", () => ({ changeSessionAccount: mocks.changeAccount }));

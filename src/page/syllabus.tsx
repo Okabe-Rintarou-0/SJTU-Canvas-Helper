@@ -26,7 +26,7 @@ export default function SyllabusPage() {
   }, [referencedCourseId, locationKey, setSelectedCourseId]);
 
   return (
-    <BasicLayout><ReferencedConversationDock priorityCourseId={syllabusCourseId}>
+    <BasicLayout><ReferencedConversationDock courses={courses} priorityCourseId={syllabusCourseId}>
       <Box sx={{ minHeight: "100%", color: "text.primary" }}>
         <WorkspaceHero
           chipLabel="教学大纲"

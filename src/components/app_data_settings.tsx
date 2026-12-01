@@ -11,6 +11,7 @@ import { useAISession } from "../lib/ai_session_store";
 import { surfaceCardSx } from "../lib/styles";
 import CanvasAgentDock from "./canvas_agent_dock";
 import { useCanvasAgentDock } from "../lib/use_canvas_agent_dock";
+import { useCourses } from "../lib/hooks";
 import VideoSummaryScope from "./video_summary_scope";
 
 function dataSize(bytes: number) {
@@ -30,6 +31,7 @@ export default function AppDataSettings({ active }: { active: boolean }) {
   const [working, setWorking] = useState(false);
   const [action, setAction] = useState<Action>();
   const dock = useCanvasAgentDock(active);
+  const { data: courses } = useCourses(dock.open);
   const { runningIds, configuring } = useAISession(canvasAgentSession);
   const aiBusy = !!runningIds.length || configuring || canvasAgentSession.busy();
   const blocked = working || aiBusy;
@@ -102,7 +104,7 @@ export default function AppDataSettings({ active }: { active: boolean }) {
     } catch (e) { setError(String(e)); }
   };
 
-  return <CanvasAgentDock {...dock} active={false}><Stack spacing={2}>
+  return <CanvasAgentDock {...dock} courses={courses} active={false}><Stack spacing={2}>
     <Card sx={surfaceCardSx}><CardContent><Stack spacing={2}>
       <Box><Typography variant="h5">应用数据</Typography>
         <Typography variant="body2" color="text.secondary">自动保存 AI 总结、精校字幕等内容与应用记录。清理缓存会保留这些内容。</Typography></Box>

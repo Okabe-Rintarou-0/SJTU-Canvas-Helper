@@ -6,16 +6,16 @@ import SmartToyOutlinedIcon from "@mui/icons-material/SmartToyOutlined";
 import InsertDriveFileOutlinedIcon from "@mui/icons-material/InsertDriveFileOutlined";
 import SmartDisplayOutlinedIcon from "@mui/icons-material/SmartDisplayOutlined";
 import { Alert, Box, Button, Chip, CircularProgress, IconButton, List, ListItemButton, ListItemText, Portal, Stack, Tooltip, Typography } from "@mui/material";
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, type ReactNode } from "react";
 import { CanvasAgentWorkspace } from "../page/agent";
 import { useReferenceLocation } from "../lib/agent_reference_location";
 import { canvasReferenceCourseId, type AgentReference } from "../lib/agent_references";
 import { conversationSummaryKind, SUMMARY_KIND_LABELS, summaryTitleWithoutCourse } from "../lib/agent_summaries";
-import { useCourses } from "../lib/hooks";
 import { useAISession } from "../lib/ai_session_store";
 import { canvasAgentSession as session } from "../lib/canvas_agent_session";
 import { EXTERNAL_AGENT_NAMES } from "../lib/external_agents";
 import { useCanvasAgentDock } from "../lib/use_canvas_agent_dock";
+import type { Course } from "../lib/model";
 import { AgentConversationProvider, AgentConversationTitle } from "./agent_provider_icon";
 
 export function CanvasAgentReferenceButton({ onClick, label = "引用到 Agents" }: { onClick: () => void; label?: string }) {
@@ -28,7 +28,8 @@ type OnVideoCitation = (reference: Extract<AgentReference, { kind: "video" }>) =
 const dockInset = "var(--page-desktop-inset, 12px)";
 const dockScrollBoundary = { overflow: "hidden", overscrollBehaviorY: "contain", overflowAnchor: "none" } as const;
 
-function SidebarConversationList({ referenceDrag, priorityCourseId, focusHeading, onNew, onSelect, headerAction }: {
+function SidebarConversationList({ courseNames, referenceDrag, priorityCourseId, focusHeading, onNew, onSelect, headerAction }: {
+  courseNames: ReadonlyMap<number, string>;
   priorityCourseId?: number;
   referenceDrag?: ReturnType<typeof useCanvasAgentDock>["referenceDrag"];
   focusHeading?: boolean;
@@ -37,12 +38,10 @@ function SidebarConversationList({ referenceDrag, priorityCourseId, focusHeading
   headerAction?: ReactNode;
 }) {
   const { conversations, historyLoading, historyError, managingData, runningIds, sidebarPending } = useAISession(session);
-  const { data: courses } = useCourses();
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     if (focusHeading) heading.current?.focus({ preventScroll: true });
   }, [focusHeading]);
-  const courseNames = new Map(courses.map(({ id, name }) => [id, name]));
   const references = referenceDrag ? [referenceDrag.reference] : sidebarPending;
   const reference = references[0];
   const courseId = priorityCourseId ?? (reference && canvasReferenceCourseId(reference));
@@ -97,9 +96,9 @@ function SidebarConversationList({ referenceDrag, priorityCourseId, focusHeading
   </Stack>;
 }
 
-function SidebarContent({ showList, composerFocus, showConversationList, startConversation, selectConversation, priorityCourseId, onVideoCitation, headerAction }: Pick<
+function SidebarContent({ showList, composerFocus, showConversationList, startConversation, selectConversation, courseNames, priorityCourseId, onVideoCitation, headerAction }: Pick<
   ReturnType<typeof useCanvasAgentDock>, "showList" | "composerFocus" | "showConversationList" | "startConversation" | "selectConversation"
-> & { priorityCourseId?: number; onVideoCitation?: OnVideoCitation; headerAction: ReactNode }) {
+> & { courseNames: ReadonlyMap<number, string>; priorityCourseId?: number; onVideoCitation?: OnVideoCitation; headerAction: ReactNode }) {
   useAISession(session);
   const hasConversation = session.sidebarIsActive();
   return <>
@@ -107,17 +106,19 @@ function SidebarContent({ showList, composerFocus, showConversationList, startCo
       <CanvasAgentWorkspace embedded visible={!showList} composerFocus={composerFocus} onVideoCitation={onVideoCitation}
         onBackToConversations={showConversationList} headerAction={!showList && headerAction} />
     </Box>}
-    {(showList || !hasConversation) && <SidebarConversationList priorityCourseId={priorityCourseId} focusHeading={showList}
+    {(showList || !hasConversation) && <SidebarConversationList courseNames={courseNames} priorityCourseId={priorityCourseId} focusHeading={showList}
       onNew={startConversation} onSelect={selectConversation} headerAction={headerAction} />}
   </>;
 }
 
 export default function CanvasAgentDock({ active, open, show, hide, showList, composerFocus, showConversationList, startConversation, selectConversation,
-  referenceDrag, setReferenceDragPreview, children, onVideoCitation, priorityCourseId }: ReturnType<typeof useCanvasAgentDock> & {
+  referenceDrag, setReferenceDragPreview, children, courses, onVideoCitation, priorityCourseId }: ReturnType<typeof useCanvasAgentDock> & {
   children: ReactNode;
+  courses: readonly Course[];
   onVideoCitation?: OnVideoCitation;
   priorityCourseId?: number;
 }) {
+  const courseNames = useMemo(() => new Map(courses.map(({ id, name }) => [id, name])), [courses]);
   const DragIcon = referenceDrag?.reference.kind === "file" ? InsertDriveFileOutlinedIcon
     : referenceDrag?.reference.kind === "assignment" ? AssignmentOutlinedIcon : SmartDisplayOutlinedIcon;
   return <Box sx={{ display: "grid", "--canvas-agent-dock-width": { xs: "0px", lg: open ? "400px" : "0px" },
@@ -138,7 +139,7 @@ export default function CanvasAgentDock({ active, open, show, hide, showList, co
         ...dockScrollBoundary,
         bgcolor: "background.paper", borderLeft: 1, borderColor: "divider", boxShadow: { xs: 4, lg: 0 } }}>
       <SidebarContent showList={showList} composerFocus={composerFocus} showConversationList={showConversationList} startConversation={startConversation}
-        selectConversation={selectConversation} priorityCourseId={priorityCourseId} onVideoCitation={onVideoCitation}
+        selectConversation={selectConversation} courseNames={courseNames} priorityCourseId={priorityCourseId} onVideoCitation={onVideoCitation}
         headerAction={<Tooltip title="收起侧栏">
           <IconButton size="small" aria-label="收起 Agents 侧栏" onClick={hide}><KeyboardDoubleArrowRightRoundedIcon fontSize="small" /></IconButton>
         </Tooltip>} />
@@ -148,7 +149,7 @@ export default function CanvasAgentDock({ active, open, show, hide, showList, co
         ...dockScrollBoundary,
         zIndex: "modal", width: "min(400px, 100%)", bgcolor: "background.paper", borderLeft: 1,
         borderColor: "divider", boxShadow: 4 }}>
-      <SidebarConversationList referenceDrag={referenceDrag} priorityCourseId={priorityCourseId} />
+      <SidebarConversationList courseNames={courseNames} referenceDrag={referenceDrag} priorityCourseId={priorityCourseId} />
     </Box>}
     {referenceDrag && <Portal>
       <Stack ref={setReferenceDragPreview} direction="row" gap={1} alignItems="center" aria-hidden="true"
@@ -163,8 +164,10 @@ export default function CanvasAgentDock({ active, open, show, hide, showList, co
   </Box>;
 }
 
-export function ReferencedConversationDock({ children, priorityCourseId }: { children: ReactNode; priorityCourseId?: number }) {
+export function ReferencedConversationDock({ children, courses, priorityCourseId }: {
+  children: ReactNode; courses: readonly Course[]; priorityCourseId?: number;
+}) {
   const { agentConversationId } = useReferenceLocation();
   const dock = useCanvasAgentDock(!!agentConversationId);
-  return <CanvasAgentDock {...dock} priorityCourseId={priorityCourseId}>{children}</CanvasAgentDock>;
+  return <CanvasAgentDock {...dock} courses={courses} priorityCourseId={priorityCourseId}>{children}</CanvasAgentDock>;
 }

@@ -137,6 +137,15 @@ export function useCanvasAgentDock(active = true) {
     isReferenceDragClick: (element: HTMLElement) => dragOrigin.current === element,
     show(reference?: AgentReference) {
       if (!available) return;
+      if (reference && !open) {
+        void canvasAgentSession.openSidebarReferenceDraft(reference).then((opened) => {
+          if (!opened) return;
+          setShowList(false);
+          setOpen(true);
+          setComposerFocus((value) => value + 1);
+        });
+        return;
+      }
       canvasAgentSession.openSidebar(reference);
       if (reference) setShowList(false);
       setOpen(true);
