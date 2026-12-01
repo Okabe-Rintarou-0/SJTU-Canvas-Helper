@@ -19,19 +19,19 @@ SJTU Canvas 小帮手基于 [Tauri](https://tauri.app/) 开发，助您更便捷
 
 | 操作系统类型 | 推荐下载（点击直接下载最新版） | 说明 |
 | :--- | :--- | :--- |
-| 🪟 **Windows 64 位** | [SJTU.Canvas.Helper_3.0.14_x64_en-US.msi](https://github.com/Okabe-Rintarou-0/SJTU-Canvas-Helper/releases/download/app-v3.0.14/SJTU.Canvas.Helper_3.0.14_x64_en-US.msi) | 首选，支持自动更新 |
-| 🪟 **Windows 32 位** | [SJTU.Canvas.Helper_3.0.14_x86_en-US.msi](https://github.com/Okabe-Rintarou-0/SJTU-Canvas-Helper/releases/download/app-v3.0.14/SJTU.Canvas.Helper_3.0.14_x86_en-US.msi) | 仅限老旧 32 位电脑 |
-| 🍎 **macOS Apple Silicon** | [SJTU.Canvas.Helper_3.0.14_aarch64.dmg](https://github.com/Okabe-Rintarou-0/SJTU-Canvas-Helper/releases/download/app-v3.0.14/SJTU.Canvas.Helper_3.0.14_aarch64.dmg) | M 系列芯片 |
-| 🍎 **macOS Intel** | [SJTU.Canvas.Helper_x64.app.tar.gz](https://github.com/Okabe-Rintarou-0/SJTU-Canvas-Helper/releases/download/app-v3.0.14/SJTU.Canvas.Helper_x64.app.tar.gz) | Intel 芯片 |
-| 🐧 **Linux Debian/Ubuntu** | [SJTU.Canvas.Helper_3.0.14_amd64.deb](https://github.com/Okabe-Rintarou-0/SJTU-Canvas-Helper/releases/download/app-v3.0.14/SJTU.Canvas.Helper_3.0.14_amd64.deb) | `dpkg` 安装 |
-| 🐧 **Linux RedHat/Fedora** | [SJTU.Canvas.Helper-3.0.14-1.x86_64.rpm](https://github.com/Okabe-Rintarou-0/SJTU-Canvas-Helper/releases/download/app-v3.0.14/SJTU.Canvas.Helper-3.0.14-1.x86_64.rpm) | `rpm` 安装 |
-| 🐧 **Linux 通用** | [SJTU.Canvas.Helper_3.0.14_amd64.AppImage](https://github.com/Okabe-Rintarou-0/SJTU-Canvas-Helper/releases/download/app-v3.0.14/SJTU.Canvas.Helper_3.0.14_amd64.AppImage) | 赋予权限后直接运行 |
+| 🪟 **Windows 64 位** | [SJTU.Canvas.Helper_3.0.15_x64_en-US.msi](https://github.com/Okabe-Rintarou-0/SJTU-Canvas-Helper/releases/download/app-v3.0.15/SJTU.Canvas.Helper_3.0.15_x64_en-US.msi) | 首选，支持自动更新 |
+| 🪟 **Windows 32 位** | [SJTU.Canvas.Helper_3.0.15_x86_en-US.msi](https://github.com/Okabe-Rintarou-0/SJTU-Canvas-Helper/releases/download/app-v3.0.15/SJTU.Canvas.Helper_3.0.15_x86_en-US.msi) | 仅限老旧 32 位电脑 |
+| 🍎 **macOS Apple Silicon** | [SJTU.Canvas.Helper_3.0.15_aarch64.dmg](https://github.com/Okabe-Rintarou-0/SJTU-Canvas-Helper/releases/download/app-v3.0.15/SJTU.Canvas.Helper_3.0.15_aarch64.dmg) | M 系列芯片 |
+| 🍎 **macOS Intel** | [SJTU.Canvas.Helper_x64.app.tar.gz](https://github.com/Okabe-Rintarou-0/SJTU-Canvas-Helper/releases/download/app-v3.0.15/SJTU.Canvas.Helper_x64.app.tar.gz) | Intel 芯片 |
+| 🐧 **Linux Debian/Ubuntu** | [SJTU.Canvas.Helper_3.0.15_amd64.deb](https://github.com/Okabe-Rintarou-0/SJTU-Canvas-Helper/releases/download/app-v3.0.15/SJTU.Canvas.Helper_3.0.15_amd64.deb) | `dpkg` 安装 |
+| 🐧 **Linux RedHat/Fedora** | [SJTU.Canvas.Helper-3.0.15-1.x86_64.rpm](https://github.com/Okabe-Rintarou-0/SJTU-Canvas-Helper/releases/download/app-v3.0.15/SJTU.Canvas.Helper-3.0.15-1.x86_64.rpm) | `rpm` 安装 |
+| 🐧 **Linux 通用** | [SJTU.Canvas.Helper_3.0.15_amd64.AppImage](https://github.com/Okabe-Rintarou-0/SJTU-Canvas-Helper/releases/download/app-v3.0.15/SJTU.Canvas.Helper_3.0.15_amd64.AppImage) | 赋予权限后直接运行 |
 
 1. 前往 [Release](https://github.com/Okabe-Rintarou-0/SJTU-Canvas-Helper/releases) 页面下载并安装一次即可，后续主版本更新将自动拉取，无需重复下载
 
 2. **Windows 系统**：
    - 推荐下载 `.msi` 安装包，支持自动更新功能
-   - 也可选择免安装便携版：`SJTU.Canvas.Helper_3.0.14_x64_portable.zip`
+   - 也可选择免安装便携版：`SJTU.Canvas.Helper_3.0.15_x64_portable.zip`
 
 3. **MacOS 系统**：
    - 下载对应版本安装包 
@@ -59,22 +59,9 @@ SJTU Canvas 小帮手基于 [Tauri](https://tauri.app/) 开发，助您更便捷
 
 ### Agents 外部接入
 
-课堂 AI 总结会在普通 Agents 草稿中预填录像引用和可编辑的问题。会话列表按课程分组。在文件管理、作业列表和视频中心可以添加 Canvas 引用，也可将文件、课堂小节或整堂课拖到 Agents 侧栏。
+支持 OpenCode V1/V2、Codex CLI、Grok Build 和 Claude Code CLI。安装所需的 CLI 或适配器并配置模型凭据，确保应用能通过 `PATH` 找到命令，然后在 **系统设置 → AI 与模型 → 外部 Agent** 启用并保存。
 
-首次设置时可选择要启用的外部 Agent，也可稍后前往 **系统设置 → AI 与模型 → 外部 Agent** 修改。应用会查找本机命令，启用时检查连接协议。请先安装对应 CLI，再配置模型与凭据。
-
-| Agent | 本机启动命令 | 安装或登录说明 |
-| :--- | :--- | :--- |
-| OpenCode V1 / V2 | `opencode acp` | [OpenCode ACP](https://opencode.ai/docs/cli/acp/) |
-| Codex CLI | `codex app-server` | [Codex CLI](https://developers.openai.com/codex/cli) |
-| Grok Build | `grok agent stdio` | [Grok Build ACP](https://docs.x.ai/build/cli/headless-scripting#ACP) |
-| Claude Code CLI | `claude-agent-acp` | [Claude ACP 适配器](https://github.com/agentclientprotocol/claude-agent-acp) |
-
-**Claude Code CLI** 通过本机安装的 ACP 适配器接入。安装 `npm install -g @agentclientprotocol/claude-agent-acp` 会带入 Claude Agent SDK，也可使用适配器项目提供的独立发行包。本接入仅使用 API 凭据。使用 Claude Console 时，在启动本应用的环境中设置 `ANTHROPIC_API_KEY`。使用兼容的 HTTPS API 时，设置 `ANTHROPIC_BASE_URL` 与其 `ANTHROPIC_AUTH_TOKEN`。DeepSeek 的地址为 `https://api.deepseek.com/anthropic`，可按其说明将模型和默认模型别名配置为 `deepseek-flash`，然后从同一环境启动应用。[Anthropic 凭据条款](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) · [DeepSeek 接入说明](https://api-docs.deepseek.com/quick_start/agent_integrations/claude_code/)
-
-若通过 npm 的自定义安装前缀安装 CLI，请把命令所在目录加入启动应用的环境的 `PATH`。Windows 上可在 PowerShell 中设置 `$env:Path = '<安装目录>;' + $env:Path` 后，从同一终端启动应用。
-
-SJTU Canvas Helper 沿用本机 OpenCode 的模型登录和会话数据库。应用按账号划分 OpenCode 的工作目录，并在应用内启动时接入 Canvas MCP。旧独立数据库中的会话仍可在应用内查看已保存的消息，继续对话时请新建会话。[OpenCode 登录与存储说明](https://opencode.ai/docs/cli/providers#storage)
+Claude Code CLI 需安装 ACP 适配器（`npm install -g @agentclientprotocol/claude-agent-acp`）。在应用启动环境中配置 `ANTHROPIC_API_KEY`，或为兼容的 HTTPS API 配置 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_AUTH_TOKEN`。[Claude ACP 适配器](https://github.com/agentclientprotocol/claude-agent-acp)
 
 ## 致谢
 
