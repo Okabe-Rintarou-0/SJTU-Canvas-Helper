@@ -4,7 +4,7 @@ export const EXTERNAL_AGENT_NAMES = {
   opencode: "OpenCode",
   codex: "Codex CLI",
   "grok-build": "Grok Build",
-  "claude-code": "Claude Agent",
+  "claude-code": "Claude Code CLI",
 } as const;
 
 export type ExternalAgentProvider = keyof typeof EXTERNAL_AGENT_NAMES;

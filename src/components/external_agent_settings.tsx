@@ -86,7 +86,7 @@ export default function ExternalAgentSettings({ config, onToggle }: {
       如果 CLI 或适配器装在自定义目录，请将该目录加入应用启动环境的 <code>PATH</code>，然后完全退出并重新打开应用。
     </Typography>
     <Typography variant="caption" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>
-      Claude Agent 通过 <code>claude-agent-acp</code> 适配器运行 Claude Code CLI。使用 Claude Console 时设置 <code>ANTHROPIC_API_KEY</code>。
+      Claude Code CLI 通过 <code>claude-agent-acp</code> 适配器接入。使用 Claude Console 时设置 <code>ANTHROPIC_API_KEY</code>。
       使用兼容的 HTTPS API 时，同时设置 <code>ANTHROPIC_BASE_URL</code> 与 <code>ANTHROPIC_AUTH_TOKEN</code>。
       配置后从同一环境启动应用。
     </Typography>

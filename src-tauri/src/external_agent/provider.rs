@@ -54,7 +54,7 @@ impl Provider {
             Self::OpenCode => "OpenCode",
             Self::Codex => "Codex CLI",
             Self::GrokBuild => "Grok Build",
-            Self::ClaudeCode => "Claude Agent",
+            Self::ClaudeCode => "Claude Code CLI",
         }
     }
 
@@ -200,7 +200,7 @@ pub(super) fn apply_claude_environment(
             })
     };
     if !valid {
-        return Err("请为 Claude Agent 设置 Claude Console 的 ANTHROPIC_API_KEY，或同时设置兼容服务的 HTTPS ANTHROPIC_BASE_URL 与 ANTHROPIC_AUTH_TOKEN。".to_owned());
+        return Err("请为 Claude Code CLI 设置 Claude Console 的 ANTHROPIC_API_KEY，或同时设置兼容服务的 HTTPS ANTHROPIC_BASE_URL 与 ANTHROPIC_AUTH_TOKEN。".to_owned());
     }
 
     crate::diagnostics::protect_secret(credential);

@@ -71,7 +71,7 @@ it("saves external Agent availability independently for each provider", async ()
   expect(opencode).toBeChecked();
   expect(codex).toBeChecked();
   expect(grok).not.toBeChecked();
-  expect(screen.getByRole("switch", { name: "Claude Agent" })).toBeDisabled();
+  expect(screen.getByRole("switch", { name: "Claude Code CLI" })).toBeDisabled();
   expect(screen.getByText("所有设置已同步")).toBeVisible();
   fireEvent.click(codex);
   expect(screen.getByText("修改尚未保存")).toBeVisible();

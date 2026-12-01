@@ -1,6 +1,7 @@
 import { Box } from "@mui/material";
 import anthropic from "@lobehub/icons-static-svg/icons/anthropic.svg?url";
 import baidu from "@lobehub/icons-static-svg/icons/baidu-color.svg?url";
+import claude from "@lobehub/icons-static-svg/icons/claude.svg?url";
 import codex from "@lobehub/icons-static-svg/icons/codex.svg?url";
 import cohere from "@lobehub/icons-static-svg/icons/cohere-color.svg?url";
 import deepseek from "@lobehub/icons-static-svg/icons/deepseek-color.svg?url";
@@ -25,6 +26,7 @@ import zhipu from "@lobehub/icons-static-svg/icons/zhipu-color.svg?url";
 const providerIcons: Record<string, { url: string; monochrome?: boolean }> = {
   anthropic: { url: anthropic, monochrome: true },
   baidu: { url: baidu },
+  claude: { url: claude, monochrome: true },
   codex: { url: codex, monochrome: true },
   cohere: { url: cohere },
   deepseek: { url: deepseek },
