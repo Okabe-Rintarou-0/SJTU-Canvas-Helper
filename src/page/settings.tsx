@@ -508,6 +508,7 @@ export default function SettingsPage() {
         compact_mode: config.compact_mode ?? false,
         file_preview_mode: config.file_preview_mode ?? "canvas",
         video_workspace_v2: config.video_workspace_v2 ?? false,
+        agent_auto_title: config.agent_auto_title ?? true,
         experimental_task_center_only: config.experimental_task_center_only ?? false,
         experimental_ppt_cleanup: config.experimental_ppt_cleanup ?? false,
         experimental_video_topics: config.experimental_video_topics ?? false,
@@ -1215,6 +1216,14 @@ export default function SettingsPage() {
                       <MenuItem value="enter">Enter 发送，{agentSendModifier} + Enter 换行</MenuItem>
                       <MenuItem value="modifier">{agentSendModifier} + Enter 发送，Enter 换行</MenuItem>
                     </TextField>
+                    <Box>
+                      <FormControlLabel label="自动生成会话标题" control={<Switch size="small"
+                        checked={formData?.agent_auto_title ?? true}
+                        onChange={(event) => updateField("agent_auto_title", event.target.checked)} />} />
+                      <Typography variant="body2" color="text.secondary">
+                        由当前 Agent 在首轮回复时拟定标题。
+                      </Typography>
+                    </Box>
 
                     <Box>
                       <Typography variant="subtitle1" sx={{ fontWeight: 700, mb: 1 }}>

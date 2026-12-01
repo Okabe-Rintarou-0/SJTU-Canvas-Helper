@@ -45,7 +45,7 @@ it.each(["ctrlKey", "metaKey"])("supports the configured send shortcut with %s a
     expect(input).toHaveValue("第一行\n续写");
     expect(send).not.toHaveBeenCalled();
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(send).toHaveBeenLastCalledWith("第一行\n续写", undefined);
+    expect(send).toHaveBeenLastCalledWith("第一行\n续写", true);
 
     send.mockClear();
     mocks.modifierToSend = true;

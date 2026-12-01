@@ -352,6 +352,7 @@ export interface AppConfig {
     file_preview_mode?: "canvas" | "inline";
     video_workspace_v2?: boolean;
     agent_send_with_modifier?: boolean;
+    agent_auto_title?: boolean;
     disabled_external_agents?: import("./external_agents").ExternalAgentProvider[];
     enabled_additional_external_agents?: import("./external_agents").ExternalAgentProvider[];
     experimental_task_center_only?: boolean;

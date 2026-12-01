@@ -31,7 +31,13 @@ const TITLE_GUIDANCE: &str = concat!(
     "subject name only when it helps identify the topic."
 );
 
-pub(crate) fn canvas_initial_instructions() -> String {
+pub(crate) fn canvas_initial_instructions(auto_title: bool) -> String {
+    if !auto_title {
+        return "On the first turn, call propose_conversation_update only when you can identify a \
+            Canvas course from the references or list_courses, or the user explicitly requests \
+            a metadata change. Only propose a title if the user directly asks to rename this conversation."
+            .to_owned();
+    }
     format!(
         "While answering the first user request, use propose_conversation_update once when you have \
         enough evidence, including after querying tools in that turn. Tool calls do not count as \
@@ -52,13 +58,18 @@ impl InitialMetadata {
         if !self.title && !self.course {
             return String::new();
         }
-        let mut instruction = "This is the first turn. Before finishing, use propose_conversation_update as part of this reply when you have enough evidence.".to_owned();
+        let mut instruction = "This is the first turn. After gathering evidence and before writing the final answer, call the SJTU Canvas MCP tool propose_conversation_update (use its qualified name if shown).".to_owned();
         if self.title {
-            instruction.push_str(" Propose a title based on the topic of your answer or summary. ");
+            instruction.push_str(" Pass a short title in the title argument, even if a Canvas course is already bound or unknown. Do not put the title proposal in the reply text. ");
             instruction.push_str(TITLE_GUIDANCE);
+        } else {
+            instruction.push_str(" Leave the title unchanged.");
         }
         if self.course {
             instruction.push_str(" Propose courseId only if this is clearly about one Canvas course. Use the Canvas course ID from the references or list_courses. Omit the field if uncertain.");
+            if !self.title {
+                instruction.push_str(" Skip the tool call if you cannot identify the course.");
+            }
         } else {
             instruction.push_str(" Omit course changes.");
         }

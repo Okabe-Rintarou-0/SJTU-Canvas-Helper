@@ -219,6 +219,8 @@ pub struct AppConfig {
     pub video_workspace_v2: bool,
     #[serde(default)]
     pub agent_send_with_modifier: bool,
+    #[serde(default = "default_agent_auto_title")]
+    pub agent_auto_title: bool,
     #[serde(default, deserialize_with = "crate::external_agent::Provider::deserialize_config_list")]
     pub(crate) disabled_external_agents: Vec<crate::external_agent::Provider>,
     #[serde(default, deserialize_with = "crate::external_agent::Provider::deserialize_config_list")]
@@ -241,6 +243,10 @@ pub struct AppConfig {
 
 fn default_mcp_port() -> u16 {
     3100
+}
+
+fn default_agent_auto_title() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -267,6 +273,7 @@ impl Default for AppConfig {
             file_preview_mode: Default::default(),
             video_workspace_v2: false,
             agent_send_with_modifier: false,
+            agent_auto_title: default_agent_auto_title(),
             disabled_external_agents: vec![
                 crate::external_agent::Provider::OpenCode,
                 crate::external_agent::Provider::Codex,
@@ -293,6 +300,15 @@ fn default_proxy_port() -> u16 {
 #[cfg(test)]
 mod onboarding_tests {
     use super::AppConfig;
+
+    #[test]
+    fn automatic_agent_titles_default_on_and_can_be_disabled() {
+        assert!(AppConfig::default().agent_auto_title);
+        let legacy: AppConfig = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(legacy.agent_auto_title);
+        let disabled: AppConfig = serde_json::from_str(r#"{"agent_auto_title":false}"#).unwrap();
+        assert!(!disabled.agent_auto_title);
+    }
 
     #[test]
     fn external_agent_preferences_survive_retired_providers() {

@@ -425,7 +425,7 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
   const send = () => {
     if (busy || providerDisabled || !canSend) return;
     stickToBottom.current = true;
-    void session.send(input);
+    void session.send(input, config?.agent_auto_title ?? true);
   };
   const changeInput = (event: React.ChangeEvent<HTMLTextAreaElement | HTMLInputElement>) => {
     const { value, selectionStart } = event.target;

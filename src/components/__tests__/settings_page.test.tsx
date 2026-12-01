@@ -100,6 +100,18 @@ it("shows the installed Agent version and leaves an incompatible Agent disabled"
   expect(screen.getByText("所有设置已同步")).toBeVisible();
 });
 
+it("defaults automatic conversation titles on and saves when switched off", async () => {
+  await openSettings();
+  section("AI 与模型");
+  const toggle = screen.getByRole("switch", { name: "自动生成会话标题" });
+  expect(toggle).toBeChecked();
+  fireEvent.click(toggle);
+  save();
+  await waitFor(() => expect(mocks.saveConfig).toHaveBeenCalledWith(expect.objectContaining({
+    agent_auto_title: false,
+  })));
+});
+
 it("defaults recording topics off and saves the experiment setting", async () => {
   await openSettings();
   section("高级与实验");

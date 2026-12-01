@@ -813,8 +813,9 @@ pub(crate) async fn chat(
         return Err(AppError::LLMError("Messages cannot be empty.".to_string()));
     }
 
+    let config = APP.get_config().await;
     let snapshot = match model_profile {
-        Some(name) => crate::client::LlmSnapshot::for_profile(&APP.get_config().await, name)?,
+        Some(name) => crate::client::LlmSnapshot::for_profile(&config, name)?,
         None => APP.llm_snapshot().await?,
     };
     let references = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
@@ -824,7 +825,7 @@ pub(crate) async fn chat(
         Only transcribe recordings if the user explicitly requests transcription or confirms sending audio to SJTU AI. \
         Answer in Chinese by default, summarize tool results clearly, and do not invent missing data.\n\n{}\n\n{}\n{}\n\n{MARKDOWN_ANSWER_FORMAT}",
         crate::agent_reference::INSTRUCTIONS, presentation::INSTRUCTIONS,
-        presentation::canvas_initial_instructions(),
+        presentation::canvas_initial_instructions(config.agent_auto_title),
     );
     let (prompt, history) = split_messages(messages)?;
     let presentation = presentation::TurnTools::for_request(recording_topic_keys).await;

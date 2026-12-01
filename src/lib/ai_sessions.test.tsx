@@ -180,6 +180,28 @@ describe("Canvas Agent lifetime", () => {
     expect(reopened.getSnapshot().conversations[0]).toMatchObject({ id, title: "上周笔记", courseId: 27 });
   });
 
+  it("keeps the first prompt as the title when automatic titles are off and still accepts a course", async () => {
+    const session = new CanvasAgentSession();
+    const update = { title: "绪论复习", courseId: 27 };
+    mocks.invoke.mockImplementation(async (command) => {
+      if (command === "start_external_agent") return "external";
+      if (command === "prepare_external_agent") return {
+        nativeSessionId: "ses_title", terminalCommand: "", models: [], model: null, efforts: [], effort: null, replay: null,
+      };
+      if (command === "prompt_external_agent") return {
+        text: "第一答", references: [], activities: [], stopped: false, sessionEnded: false, artifacts: { update },
+      };
+    });
+    await session.loadHistory();
+    session.newConversation("opencode");
+    await session.send("总结绪论", false);
+    expect(mocks.invoke).toHaveBeenCalledWith("prompt_external_agent", expect.objectContaining({
+      initialMetadata: { title: false, course: true },
+    }));
+    expect(session.getSnapshot().conversations[0]).toMatchObject({ title: "总结绪论", courseId: 27 });
+    expect(session.getSnapshot().messages[1].conversationUpdate).toBeUndefined();
+  });
+
   it("keeps errors after leaving and ignores old-account results", async () => {
     const session = new CanvasAgentSession();
     const failed = deferred<string>(); mocks.invoke.mockReturnValue(failed.promise);

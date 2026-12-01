@@ -944,7 +944,7 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
     this.patch(runtime, { progress: { ...progress, lastActivityAt: Date.now(), steps } });
   }
 
-  send = async (content: string, canvasModelIdentity?: string) => {
+  send = async (content: string, autoTitle = true) => {
     const runtime = this.active;
     const initial = this.conversation(runtime.view.currentId);
     const previousMessages = runtime.view.messages;
@@ -1075,7 +1075,7 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
         }
       };
       const initialMetadata: InitialMetadata | undefined = previousMessages.length === 0 && messages.length === 1
-        ? { title: !runtime.manualTitle, course: this.conversation(conversation.id)?.courseId === undefined } : undefined;
+        ? { title: autoTitle && !runtime.manualTitle, course: this.conversation(conversation.id)?.courseId === undefined } : undefined;
       try {
         const historyAccess = await this.conversationHistoryAccess(messages, conversation.id);
         if (!this.alive(runtime)) return;
