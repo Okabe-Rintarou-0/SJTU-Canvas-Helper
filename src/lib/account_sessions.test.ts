@@ -3,7 +3,6 @@ import { changeSessionAccount } from "./account_sessions";
 import { isAccountTransitioning } from "./account_transition";
 import { resetAISessions } from "./ai_sessions";
 import { canvasAgentSession } from "./canvas_agent_session";
-import { fileAISession } from "./file_ai_session";
 
 const mocks = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn(), releaseWorkspace: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke, Channel: class {} }));
@@ -14,11 +13,8 @@ afterEach(() => { resetAISessions(); vi.clearAllMocks(); });
 
 it("does not switch/delete accounts while any AI request is still active", async () => {
   const change = vi.fn();
-  for (const session of [canvasAgentSession, fileAISession]) {
-    session.update({ loading: true });
-    await expect(changeSessionAccount(change)).rejects.toThrow("AI 请求仍在处理中");
-    session.reset();
-  }
+  canvasAgentSession.update({ loading: true });
+  await expect(changeSessionAccount(change)).rejects.toThrow("AI 请求仍在处理中");
   expect(change).not.toHaveBeenCalled(); expect(mocks.releaseWorkspace).not.toHaveBeenCalled();
 });
 
@@ -28,7 +24,6 @@ it("blocks new requests and duplicate switches, then resets sessions on success"
   const changing = changeSessionAccount(() => new Promise<void>((resolve) => { finish = resolve; }));
   expect(isAccountTransitioning()).toBe(true);
   await canvasAgentSession.send("不应发送");
-  await fileAISession.explain({ id: 1 } as never);
   expect(mocks.invoke).not.toHaveBeenCalled(); expect(mocks.listen).not.toHaveBeenCalled();
   await expect(changeSessionAccount(vi.fn())).rejects.toThrow("账号正在切换");
   finish(); await changing;

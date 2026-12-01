@@ -8,7 +8,6 @@ import { surfaceCardSx } from "../lib/styles";
 import { getConfig } from "../lib/config";
 import { srtToVtt } from "../lib/utils";
 import { canSummarizeRecording, recordingKey, type SubtitleProofreadResult, type VideoMaterial, type VideoSession, type VideoSubtitleTrack, type VideoSubtitleVersions } from "../lib/video_library";
-import { clearVideoSummaryMaterials } from "../lib/video_summary_task";
 import { recordingRequest, resolveRecording, enqueueVideoTrack } from "../lib/video_library_tasks";
 import type { CanvasVideo, VideoPlayInfo } from "../lib/model";
 import { useMediaElement } from "../lib/media_element";
@@ -103,7 +102,6 @@ function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, 
     onStatus.onmessage = (message) => { if (mounted.current) setProofreading({ key, running: true, message }); };
     try {
       const { material, report, track } = await invoke<SubtitleProofreadResult>("proofread_video_subtitles", { request: recordingRequest(video), onStatus });
-      clearVideoSummaryMaterials();
       if (mounted.current) {
         if (validVideoTopic(report.topic)) onTopicChange?.(key, report.topic);
         if (activeRef.current === key) { setSubtitleSrt(material.srt); setSubtitleSource("local"); setShowChatter(false);

@@ -173,21 +173,6 @@ export type CanvasAgentActivity =
     | ({ kind: "tool" } & CanvasAgentToolCall)
     | ({ kind: "subagent" } & CanvasAgentSubagent);
 
-export interface FileChatStreamChunkPayload {
-    request_id: string;
-    chunk: string;
-}
-
-export interface FileChatStreamDonePayload {
-    request_id: string;
-    content: string;
-}
-
-export interface FileChatStreamErrorPayload {
-    request_id: string;
-    error: string;
-}
-
 export interface UserSubmissions {
     user_id: number;
     submissions: Submission[]
@@ -360,10 +345,8 @@ export interface AppConfig {
     llm_temperature: Option<number>;
     llm_api_keys: LlmApiKeyEntry[];
     llm_active_api_key: string;
-    video_summary_prompt?: string;
+    video_summary_prompt?: string | null;
     experimental_video_topics?: boolean;
-    video_summary_context_tokens?: number;
-    video_summary_output_tokens?: number;
     theme: Theme;
     compact_mode: boolean;
     file_preview_mode?: "canvas" | "inline";

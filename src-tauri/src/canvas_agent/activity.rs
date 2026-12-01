@@ -53,6 +53,7 @@ impl ToolActivity {
         let label = match name {
             "list_courses" => "读取课程列表",
             "propose_conversation_update" => "准备会话信息",
+            super::presentation::RECORDING_TOPICS_TOOL => "生成课堂主题",
             super::conversation_history::NAME => "读取引用会话",
             "get_course_syllabus" => "读取教学大纲",
             "list_video_space_courses" => "列出视频空间课程",

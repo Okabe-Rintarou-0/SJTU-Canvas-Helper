@@ -3,17 +3,14 @@ import { AISessionStore, aiMessage, aiPayload } from "./ai_session_store";
 import { currentDataAccount, defineDataCollection } from "./app_data";
 import type { CanvasAgentActivity, CanvasAgentChatMessage, CanvasAgentPlanStep, CanvasAgentSubagent, CanvasAgentToolCall } from "./model";
 import { isAccountTransitioning } from "./account_transition";
-import { canvasReferenceCourseId, isCourseScope, referenceAttachmentKey, referencePrompt, referenceWindowKey,
+import { canvasReferenceCourseId, isCourseScope, referenceAttachmentKey, referencePrompt,
   storedCanvasCourseId, type AgentReference, type AgentReferenceScope } from "./agent_references";
 import { EXTERNAL_AGENT_NAMES, isExternalAgentProvider, type ExternalAgentProvider } from "./external_agents";
-import { externalFileSummaryPrompt, externalVideoSummaryPrompt, fileSummaryOpening, isVideoSummaryPlaceholder,
-  videoSummaryFallbackTitle, videoSummaryId, videoSummaryReferences, type FileSummaryReference } from "./agent_summaries";
+import { isVideoSummaryPlaceholder, videoSummaryFallbackTitle, videoSummaryId, videoSummaryReferences, type FileSummaryReference } from "./agent_summaries";
 import { validConversationUpdate, type AgentArtifacts, type InitialMetadata } from "./agent_presentation";
-import { deleteSummaryCache, readSummaryCache, summaryAccount, summaryCourseIds, summaryCourseName, videoSummaryHistory, withSummaryModelIdentity, writeSummaryCache, type VideoPreparedContext, type VideoSummaryCache } from "./video_summary_cache";
-import { recordingKey } from "./video_library";
-import { clearVideoSummaryMaterials, prepareVideoSummary, restoreVideoSummaryContext, saveSummaryTopics, videoSummaryContext, type VideoSummaryContext, type VideoSummaryRequest } from "./video_summary_task";
-import { videoSummaryOptions } from "./video_summary_config";
-import { summaryBody } from "./video_topics";
+import { deleteSummaryCache, readSummaryCache, summaryAccount, summaryCourseIds, summaryCourseName, videoSummaryHistory, writeSummaryCache, type VideoSummaryCache } from "./video_summary_cache";
+import { RECORDING_TOPIC_PROMPT } from "./video_summary_prompt";
+import { validVideoTopic, videoTopicIndex } from "./video_topics";
 
 export type AgentProvider = "canvas" | ExternalAgentProvider;
 type OptionKind = "model" | "effort";
@@ -25,7 +22,7 @@ export type AgentEvent =
   | { type: "references"; references: AgentReference[] }
   | { type: "subagent"; subagent: CanvasAgentSubagent; replaces?: string | null }
   | { type: "plan"; steps: CanvasAgentPlanStep[] };
-type AgentReply = { text: string; references: AgentReference[]; preparedContext?: VideoPreparedContext; artifacts?: AgentArtifacts };
+type AgentReply = { text: string; references: AgentReference[]; artifacts?: AgentArtifacts };
 type AgentTurnResult = AgentReply & {
   activities: CanvasAgentActivity[]; stopped: boolean; sessionEnded: boolean;
   stopSource?: CanvasAgentChatMessage["stopSource"];
@@ -34,6 +31,7 @@ type Choice = { value: string; label: string; group?: { id: string; label: strin
 type AgentOptions = { model: string | null; effort: string | null };
 type AgentPreferences = { provider: AgentProvider; options: Partial<Record<ExternalAgentProvider, AgentOptions>>;
   canvasModelProfile?: string | null };
+export type PrefilledDraftOptions = { draftInstruction?: string; draftGenerateVideoTopics?: boolean };
 
 export interface ReplyProgress {
   startedAt: number;
@@ -65,9 +63,6 @@ export interface AgentConversation {
   messages: CanvasAgentChatMessage[];
 }
 
-export type SummaryDraft = { kind: "file"; file: FileSummaryReference }
-  | { kind: "video"; request: VideoSummaryRequest; account: string };
-
 interface AgentState {
   conversations: AgentConversation[];
   runningIds: string[];
@@ -79,8 +74,9 @@ interface AgentState {
   messages: CanvasAgentChatMessage[];
   input: string;
   draftReferences: AgentReference[];
+  draftInstruction?: string;
+  draftGenerateVideoTopics?: boolean;
   draftCourseId?: number | null;
-  summaryDraft?: SummaryDraft;
   sidebarPending: AgentReference[];
   loading: boolean;
   provider: AgentProvider;
@@ -91,7 +87,6 @@ interface AgentState {
   details?: AgentDetails;
   connectionError?: string;
   progress?: ReplyProgress;
-  videoSummary?: VideoSummaryContext;
 }
 
 function externalMessagePrompt(message: CanvasAgentChatMessage, legacyReplay = false) {
@@ -204,11 +199,14 @@ function restoreConversation({ courseScope, ...conversation }: StoredCanvasConve
     && replayedReply.content === originalReply.content
     && !replayedReply.activities?.length && !replayedReply.references?.length && !replayedReply.conversationUpdate) {
     return {
-      ...conversation, messages: conversation.messages.slice(2),
+      ...conversation, messages: conversation.fileSummary
+        ? restoreSourceReferences(conversation.messages.slice(2), [conversation.fileSummary]) : conversation.messages.slice(2),
       courseId: courseId !== undefined ? courseId : singleCanvasCourse([...(originalPrompt.references ?? []), ...(originalReply.references ?? [])]),
     };
   }
-  return { ...conversation, courseId };
+  const messages = conversation.fileSummary
+    ? restoreSourceReferences(conversation.messages, [conversation.fileSummary]) : conversation.messages;
+  return { ...conversation, messages, courseId };
 }
 
 const history = defineDataCollection({
@@ -239,14 +237,16 @@ const preferences = defineDataCollection({
 });
 
 type ConversationView = Pick<AgentState, "currentId" | "messages" | "input" | "loading" |
-  "provider" | "canvasModelProfile" | "canStop" | "connecting" | "configuring" | "details" | "connectionError" | "progress" | "draftReferences" | "draftCourseId" | "summaryDraft" | "videoSummary">;
+  "provider" | "canvasModelProfile" | "canStop" | "connecting" | "configuring" | "details" | "connectionError" | "progress" | "draftReferences" | "draftCourseId" |
+  "draftInstruction" | "draftGenerateVideoTopics">;
 
-function createConversationView(provider: AgentProvider, conversation?: AgentConversation, videoSummary?: VideoSummaryContext): ConversationView {
+function createConversationView(provider: AgentProvider, conversation?: AgentConversation): ConversationView {
   return {
     currentId: conversation?.id, messages: conversation?.messages ?? [], input: "", draftReferences: [], provider,
     canvasModelProfile: conversation?.canvasModelProfile ?? null,
     loading: false, canStop: false, connecting: false, configuring: false,
-    details: undefined, connectionError: undefined, progress: undefined, draftCourseId: undefined, summaryDraft: undefined, videoSummary,
+    details: undefined, connectionError: undefined, progress: undefined, draftCourseId: undefined,
+    draftInstruction: undefined, draftGenerateVideoTopics: undefined,
   };
 }
 
@@ -263,8 +263,16 @@ interface ConversationRuntime {
 }
 
 const defaultTitle = (message: string) => message.trim().split(/\r?\n/, 1)[0].slice(0, 60);
-const videoSummaryOpening = (request: VideoSummaryRequest) => `总结所选 ${request.scopes.reduce((total, { videos }) => total + videos.length, 0)} 小节`;
-const hasDraftContent = (runtime?: ConversationRuntime) => !!(runtime?.view.input || runtime?.view.draftReferences.length || runtime?.view.draftCourseId);
+const hasDraftContent = (runtime?: ConversationRuntime) => !!(runtime?.view.input || runtime?.view.draftReferences.length
+  || runtime?.view.draftCourseId || runtime?.view.draftInstruction);
+
+export function recordingTopicKeys(references: readonly AgentReference[]) {
+  return [...new Set(references.flatMap((reference) => {
+    if (reference.kind === "video" && reference.timeMs == null) return [reference.recordingKey];
+    if (reference.kind === "videoLesson") return reference.recordings.map(({ recordingKey }) => recordingKey);
+    return [];
+  }))];
+}
 type SidebarSelection = { sidebar?: boolean; reference?: AgentReference; preservePending?: boolean };
 
 function mergeDraftReferences(current: readonly AgentReference[], added: readonly AgentReference[]) {
@@ -279,7 +287,7 @@ function mergeDraftReferences(current: readonly AgentReference[], added: readonl
 export class CanvasAgentSession extends AISessionStore<AgentState> {
   private active: ConversationRuntime = { view: createConversationView("canvas"), epoch: 0 };
   private draft: ConversationRuntime | undefined = this.active;
-  private summaryDrafts = new Map<string, ConversationRuntime>();
+  private prefilledDrafts = new Map<string, ConversationRuntime>();
   private sidebarRuntime?: ConversationRuntime;
   private runtimes = new Map<string, ConversationRuntime>();
   private videoEntries = new Map<string, VideoSummaryCache>();
@@ -393,75 +401,15 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
     return this.state.conversations.find((item) => item.id === id);
   }
 
-  openSummaryDraft = async (summaryDraft: SummaryDraft, selection: SidebarSelection = {}) => {
+  openPrefilledDraft = async (input: string, references: AgentReference[], courseId?: number, selection?: SidebarSelection, options?: PrefilledDraftOptions) => {
     const generation = this.generation;
     await this.loadHistory();
     if (generation !== this.generation || this.navigationBlocked || this.state.managingData) return false;
-    const video = summaryDraft.kind === "video" ? summaryDraft : undefined;
-    if (video && (this.storage?.account !== video.account || summaryAccount(video.request.namespace) !== video.account)) return false;
-    const draftKey = summaryDraft.kind === "file" ? referenceWindowKey(summaryDraft.file)
-      : JSON.stringify([summaryCourseIds(summaryDraft.request.namespace), summaryDraft.request.scopes.map(({ videos }) => videos.map(recordingKey))]);
-    let runtime = this.summaryDrafts.get(draftKey);
-    if (!runtime?.view.summaryDraft) {
-      if (runtime) {
-        runtime.disposed = true;
-        this.closeExternalSession(runtime);
-      }
-      const view = createConversationView(this.preferredProvider());
-      view.canvasModelProfile = view.provider === "canvas" ? this.preferredCanvasModelProfile() : null;
-      view.summaryDraft = summaryDraft;
-      if (summaryDraft.kind === "file") {
-        view.input = fileSummaryOpening;
-        view.draftReferences = [summaryDraft.file];
-        view.draftCourseId = summaryDraft.file.courseId;
-      } else {
-        view.input = videoSummaryOpening(summaryDraft.request);
-        view.draftReferences = [...videoSummaryReferences(summaryDraft.request.namespace, summaryDraft.request.scopes).values()];
-        view.draftCourseId = summaryCourseIds(summaryDraft.request.namespace).canvasId ?? null;
-      }
-      runtime = { view, epoch: generation, draftKey };
-      this.summaryDrafts.set(draftKey, runtime);
-    }
-    this.activate(runtime, { ...selection, preservePending: true });
+    const draftKey = JSON.stringify([courseId, referencePrompt(input, references), options]);
+    const existing = this.prefilledDrafts.get(draftKey);
+    this.openDraft(existing?.view.provider ?? this.preferredProvider(), { ...selection, preservePending: true }, draftKey,
+      { input, draftReferences: references, draftCourseId: courseId, ...options });
     return true;
-  };
-
-  setVideoSummaryDraftOptions = (options: Partial<Pick<VideoSummaryRequest, "organization" | "transcribeMissing">>) => {
-    const draft = this.active.view.summaryDraft;
-    if (draft?.kind === "video" && !this.blocked) this.patch(this.active, { summaryDraft: {
-      ...draft, request: { ...draft.request, ...options },
-    } });
-  };
-
-  startVideoSummary = async (request: VideoSummaryRequest, account: string, selection: SidebarSelection = {}) => {
-    const generation = this.generation;
-    await this.loadHistory();
-    if (generation !== this.generation || this.navigationBlocked || this.state.managingData || !request.scopes.length || this.storage?.account !== account
-      || summaryAccount(request.namespace) !== account) return;
-    const context = videoSummaryContext(request);
-    const { key, namespace } = context;
-    const provider = context.provider ?? "canvas";
-    const id = videoSummaryId(key);
-    const existing = this.conversation(id);
-    const entry = this.videoEntries.get(key);
-    const runtime = this.runtimes.get(id);
-    if (runtime?.view.loading || runtime?.view.configuring || (entry && !request.force)) {
-      await this.selectConversation(id, selection);
-      return;
-    }
-    const canvasModelProfile = provider === "canvas" ? request.canvasModelProfile === undefined
-      ? this.preferredCanvasModelProfile() : request.canvasModelProfile : null;
-    const title = isVideoSummaryPlaceholder(request.title, summaryCourseName(namespace)) ? videoSummaryFallbackTitle(request.scopes) : request.title;
-    const conversation: AgentConversation = { ...(existing ?? { id, title, provider, videoSummaryKey: key,
-      courseId: summaryCourseIds(namespace).canvasId ?? null, updatedAt: new Date().toISOString(), messages: [] }),
-    videoSummaryNamespace: namespace, canvasModelProfile };
-    this.upsert(conversation);
-    const next = runtime ?? { view: createConversationView(provider, conversation, entry && restoreVideoSummaryContext(entry)), epoch: generation };
-    this.patch(next, { canvasModelProfile });
-    this.runtimes.set(id, next);
-    this.activate(next, { ...selection, preservePending: true });
-    if (request.force) clearVideoSummaryMaterials();
-    await this.runTurn(next, request.userPrompt ?? videoSummaryOpening(request), { context, cleanUpPpt: request.cleanUpPpt });
   };
 
   openVideoSummary = async (entry: VideoSummaryCache, account: string, selection: SidebarSelection = {}) => {
@@ -496,7 +444,7 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
     });
   }
 
-  private async save(conversation: AgentConversation, videoContext?: VideoSummaryContext) {
+  private async save(conversation: AgentConversation) {
     const generation = this.generation;
     this.upsert(conversation);
     const storage = this.storage;
@@ -507,27 +455,13 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
       if (storage !== this.storage) return;
       try {
         if (videoKey !== undefined) {
-          const previousVideo = this.videoEntries.get(videoKey);
-          const video = videoContext ?? previousVideo;
-          if (!video) return;
-          const entry: VideoSummaryCache & Pick<VideoSummaryContext, "cacheNotice" | "saved"> = {
-            ...video, title: conversation.title, courseId: conversation.courseId, canvasModelProfile: conversation.canvasModelProfile,
-            nativeSessionId: conversation.nativeSessionId, messages: conversation.messages,
-            savedAt: conversation.updatedAt,
-          };
-          delete entry.cacheNotice;
-          delete entry.saved;
-          delete entry.courseScope;
-          const saved = await writeSummaryCache(entry, storage.account);
-          if (storage !== this.storage) return;
-          if (saved) this.videoEntries.set(entry.key, entry);
-          const runtime = this.runtimes.get(id);
-          if (runtime && videoContext && runtime.view.videoSummary === videoContext) {
-            this.patch(runtime, { videoSummary: { ...videoContext, saved: saved || !!previousVideo, cacheNotice: saved
-              ? `已保存到本地 · ${new Date(entry.savedAt).toLocaleString("zh-CN")}`
-              : "本次结果保留在当前应用会话中，未能保存到应用数据目录" } });
-          }
-          if (!saved && !videoContext) throw new Error("无法更新课堂总结");
+          const previous = this.videoEntries.get(videoKey);
+          if (!previous) throw new Error("找不到课堂总结历史");
+          const entry = { ...previous, title: conversation.title, courseId: conversation.courseId,
+            canvasModelProfile: conversation.canvasModelProfile, nativeSessionId: conversation.nativeSessionId,
+            messages: conversation.messages, savedAt: conversation.updatedAt };
+          if (!await writeSummaryCache(entry, storage.account)) throw new Error("无法更新课堂总结历史");
+          if (storage === this.storage) this.videoEntries.set(videoKey, entry);
         } else {
           await (conversation.fileSummary ? storage.files : storage.history).set(id, conversation);
         }
@@ -540,10 +474,10 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
     if (this.writes.get(id) === write) this.writes.delete(id);
   }
 
-  private saveMessages(conversation: AgentConversation, videoContext?: VideoSummaryContext, update?: Partial<Pick<AgentConversation, "title" | "courseId">>) {
+  private saveMessages(conversation: AgentConversation, update?: Partial<Pick<AgentConversation, "title" | "courseId">>) {
     const latest = this.conversation(conversation.id);
     const metadata = latest && { title: latest.title, courseId: latest.courseId };
-    return this.save({ ...conversation, ...metadata, ...update }, videoContext);
+    return this.save({ ...conversation, ...metadata, ...update });
   }
 
   private async conversationHistoryAccess(messages: readonly CanvasAgentChatMessage[], currentId: string) {
@@ -602,12 +536,11 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
   }
 
   override reset() {
-    for (const runtime of new Set([this.active, this.draft, this.sidebarRuntime, ...this.summaryDrafts.values(), ...this.runtimes.values()])) {
+    for (const runtime of new Set([this.active, this.draft, this.sidebarRuntime, ...this.prefilledDrafts.values(), ...this.runtimes.values()])) {
       if (runtime) this.closeExternalSession(runtime);
     }
-    clearVideoSummaryMaterials();
     this.sidebarRuntime = undefined;
-    this.summaryDrafts.clear();
+    this.prefilledDrafts.clear();
     this.runtimes.clear();
     this.videoEntries.clear();
     this.storage = undefined;
@@ -660,9 +593,7 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
   openSidebar = (reference?: AgentReference) => {
     if (isAccountTransitioning()) return;
     const runtime = this.sidebarRuntime;
-    if (!runtime || !this.alive(runtime) || (this.removingId && this.removingId === runtime.view.currentId)
-      || (runtime.view.videoSummary && reference && reference.kind !== "file")) {
-      if (runtime?.view.videoSummary && reference && reference.kind !== "file") this.sidebarRuntime = undefined;
+    if (!runtime || !this.alive(runtime) || (this.removingId && this.removingId === runtime.view.currentId)) {
       if (reference) super.update({ sidebarPending: mergeDraftReferences(this.state.sidebarPending, [reference]) });
       void this.loadHistory();
       return;
@@ -679,7 +610,7 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
     const runtime = this.sidebarRuntime;
     const chat = this.conversation(runtime?.view.currentId);
     const matchesCourse = (boundCourse?: number | null) => !courseId || boundCourse == null || boundCourse === courseId;
-    if (runtime && this.alive(runtime) && !runtime.view.videoSummary && !runtime.view.summaryDraft && !chat?.fileSummary
+    if (runtime && this.alive(runtime)
       && (!chat || chat.id !== this.removingId) && matchesCourse(chat?.courseId ?? runtime.view.draftCourseId)) {
       this.activate(runtime, { sidebar: true, reference, preservePending: true });
       if (runtime === this.draft && courseId && runtime.view.draftCourseId === undefined) this.setDraftCourse(courseId);
@@ -706,50 +637,32 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
   };
 
   removeDraftReference = (id: string) => {
-    const { summaryDraft, input, draftReferences } = this.active.view;
-    const remaining = draftReferences.filter((reference) => reference.id !== id);
-    if (summaryDraft?.kind === "file" && id === summaryDraft.file.id) {
-      this.update({ draftReferences: remaining, summaryDraft: undefined, input: input === fileSummaryOpening ? "" : input });
-      return;
-    }
-    const reference = draftReferences.find((item) => item.id === id);
-    if (summaryDraft?.kind === "video" && reference?.kind === "video" && reference.timeMs == null
-      && summaryDraft.request.scopes.some(({ videos }) => videos.some((video) => recordingKey(video) === reference.recordingKey))) {
-      const { request } = summaryDraft;
-      const scopes = request.scopes.flatMap((scope) => {
-        const videos = scope.videos.filter((video) => recordingKey(video) !== reference.recordingKey);
-        if (videos.length === scope.videos.length) return [scope];
-        return videos.length ? [{ ...scope, videos, title: `${scope.title.replace(/（部分小节）$/, "")}（部分小节）` }] : [];
-      });
-      const next = { ...request, scopes, title: videoSummaryFallbackTitle(scopes), transcribeMissing: false };
-      const opening = scopes.length ? videoSummaryOpening(next) : "";
-      this.update({ draftReferences: remaining, summaryDraft: scopes.length ? { ...summaryDraft, request: next } : undefined,
-        input: input === videoSummaryOpening(request) ? opening : input });
-      return;
-    }
-    this.update({ draftReferences: remaining });
+    this.update({ draftReferences: this.active.view.draftReferences.filter((reference) => reference.id !== id) });
   };
 
   hasUnsentDraft = () => hasDraftContent(this.draft);
 
-  private openDraft(provider: AgentProvider, selection?: SidebarSelection, draftKey?: string) {
-    const previous = draftKey ? this.summaryDrafts.get(draftKey) : this.draft;
+  private openDraft(provider: AgentProvider, selection?: SidebarSelection, draftKey?: string,
+    initial?: Pick<ConversationView, "input" | "draftReferences" | "draftCourseId"> & PrefilledDraftOptions) {
+    const previous = draftKey ? this.prefilledDrafts.get(draftKey) : this.draft;
     if (previous?.view.provider === provider) {
       this.activate(previous, selection);
       return;
     }
     const view = createConversationView(provider);
     if (provider === "canvas") view.canvasModelProfile = this.preferredCanvasModelProfile();
+    if (!previous && initial) Object.assign(view, initial);
     if (previous) {
       view.input = previous.view.input;
       view.draftReferences = previous.view.draftReferences;
       view.draftCourseId = previous.view.draftCourseId;
-      view.summaryDraft = previous.view.summaryDraft;
+      view.draftInstruction = previous.view.draftInstruction;
+      view.draftGenerateVideoTopics = previous.view.draftGenerateVideoTopics;
       previous.disposed = true;
       this.closeExternalSession(previous);
     }
     const runtime = { view, epoch: this.generation, draftKey };
-    if (draftKey) this.summaryDrafts.set(draftKey, runtime);
+    if (draftKey) this.prefilledDrafts.set(draftKey, runtime);
     else this.draft = runtime;
     if (previous && this.sidebarRuntime === previous) this.sidebarRuntime = runtime;
     this.activate(runtime, selection);
@@ -789,8 +702,7 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
     if (!item) return;
     let runtime = this.runtimes.get(id);
     if (!runtime) {
-      const entry = item.videoSummaryKey === undefined ? undefined : this.videoEntries.get(item.videoSummaryKey);
-      runtime = { view: createConversationView(item.provider, item, entry && restoreVideoSummaryContext(entry)), epoch: this.generation };
+      runtime = { view: createConversationView(item.provider, item), epoch: this.generation };
       this.runtimes.set(id, runtime);
     }
     this.activate(runtime, selection);
@@ -828,7 +740,7 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
     if (!validConversationUpdate(update)) return;
     const next = messages.map((item) => item === message ? { ...item, conversationUpdate: undefined } : item);
     this.patch(runtime, { messages: next });
-    await this.saveMessages({ ...conversation, messages: next }, runtime.view.videoSummary,
+    await this.saveMessages({ ...conversation, messages: next },
       accept ? {
         ...(update.title !== undefined && { title: update.title }),
         ...(update.unbindCourse ? { courseId: null } : update.courseId !== undefined ? { courseId: update.courseId } : {}),
@@ -1026,57 +938,20 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
 
   send = async (content: string, canvasModelIdentity?: string) => {
     const runtime = this.active;
-    const { summaryDraft, provider, canvasModelProfile, draftCourseId: courseId, draftReferences } = runtime.view;
-    if (!summaryDraft) return this.runTurn(runtime, content);
-    if (this.blocked || !content.trim()) return;
-    let videoStart: { context: VideoSummaryContext; cleanUpPpt: boolean } | undefined;
-    let fields: Partial<AgentConversation>;
-    if (summaryDraft.kind === "video") {
-      const { request } = summaryDraft;
-      if (this.storage?.account !== summaryDraft.account) return;
-      const modelIdentity = provider === "canvas" ? canvasModelIdentity : provider;
-      const context = videoSummaryContext({ ...request, provider: provider === "canvas" ? undefined : provider,
-        namespace: modelIdentity ? withSummaryModelIdentity(request.namespace, modelIdentity) : request.namespace });
-      context.key = JSON.stringify([context.key, crypto.randomUUID()]);
-      videoStart = { context, cleanUpPpt: request.cleanUpPpt };
-      fields = { id: videoSummaryId(context.key), title: context.title, videoSummaryKey: context.key, videoSummaryNamespace: context.namespace };
-    } else {
-      const { file } = summaryDraft;
-      if (!draftReferences.some(({ id }) => id === file.id)) return this.runTurn(runtime, content);
-      fields = { title: file.label, fileSummary: file };
-    }
-    const id = fields.id ?? crypto.randomUUID();
-    this.upsert({ title: defaultTitle(content), ...fields, id, provider, courseId, updatedAt: new Date().toISOString(),
-      messages: [], ...(provider === "canvas" && { canvasModelProfile }) });
-    this.patch(runtime, { currentId: id });
-    return this.runTurn(runtime, content, videoStart);
-  };
-
-  private async runTurn(runtime: ConversationRuntime, content: string, videoStart?: { context: VideoSummaryContext; cleanUpPpt: boolean }) {
     const initial = this.conversation(runtime.view.currentId);
-    const source = initial?.fileSummary;
-    const previousVideo = runtime.view.videoSummary;
-    let video = videoStart?.context ?? previousVideo;
     const previousMessages = runtime.view.messages;
-    const { provider, canvasModelProfile } = runtime.view;
-    const videoOpening = !!(videoStart && video && provider !== "canvas");
-    const submittedDraft = !!runtime.draftKey;
-    const attached = videoStart && video ? submittedDraft ? runtime.view.draftReferences
-      : [...videoSummaryReferences(video.namespace, video.scopes).values()]
-      : source && (content === fileSummaryOpening || !previousMessages.some((message) => message.references?.some(({ id }) => id === source.id)))
-      ? mergeDraftReferences(runtime.view.draftReferences, [source]) : runtime.view.draftReferences;
-    if (!this.alive(runtime) || this.navigationBlocked || this.state.managingData || runtime.view.loading || runtime.view.configuring
-      || (!content.trim() && !attached.length) || (video && !videoStart && provider === "canvas" && !video.text)) return;
+    const { provider, canvasModelProfile, draftReferences: attached, draftInstruction, draftGenerateVideoTopics } = runtime.view;
+    const topicKeys = draftGenerateVideoTopics ? recordingTopicKeys(attached) : [];
+    const prompt = [content.trim(), draftInstruction?.trim(), topicKeys.length ? RECORDING_TOPIC_PROMPT : undefined].filter(Boolean).join("\n\n");
+    if (this.blocked || (!prompt && !attached.length)) return;
+    const turnOptions = topicKeys.length ? { recordingTopicKeys: topicKeys } : {};
+    const storage = this.storage;
     const needsConnection = provider !== "canvas" && (!!runtime.connectionTask || !runtime.externalId);
     const restoreHistory = !runtime.view.details || !!runtime.connectionTask;
     runtime.stopping = false;
-    const externalPrompt = videoOpening && video ? externalVideoSummaryPrompt(video, content)
-      : provider !== "canvas" && source && (content === fileSummaryOpening
-        || !previousMessages.some(({ role, content, error, stopped }) => role === "assistant" && !!content && !error && !stopped))
-        ? [externalFileSummaryPrompt, content === fileSummaryOpening ? "" : content.trim()].filter(Boolean).join("\n\n") : undefined;
-    const user = aiMessage("user", content.trim(), { ...(attached.length && { references: attached }), ...(externalPrompt && { externalPrompt }) });
+    const user = aiMessage("user", prompt, { ...(attached.length && { references: attached }) });
     const pending = aiMessage("assistant", "", { pending: true });
-    let messages = videoStart ? [user] : [...previousMessages, user];
+    let messages = [...previousMessages, user];
     let response = "";
     let activities: CanvasAgentActivity[] = [];
     const references = new Map<string, AgentReference>();
@@ -1098,33 +973,22 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
     this.runtimes.set(conversation.id, runtime);
     if (runtime === this.draft) this.draft = undefined;
     if (runtime.draftKey) {
-      this.summaryDrafts.delete(runtime.draftKey);
+      this.prefilledDrafts.delete(runtime.draftKey);
       runtime.draftKey = undefined;
     }
     if (!initial) this.upsert(conversation);
     this.patch(runtime, {
       currentId: conversation.id,
-      ...(!videoStart || submittedDraft ? { input: runtime.view.input.trim() === user.content ? "" : runtime.view.input, draftReferences: [] } : {}),
-      summaryDraft: undefined,
-      videoSummary: video,
+      input: runtime.view.input.trim() === content.trim() ? "" : runtime.view.input, draftReferences: [],
+      draftInstruction: undefined, draftGenerateVideoTopics: undefined,
       messages: [...messages, pending], loading: true, canStop: false, connectionError: undefined,
       progress: {
         startedAt, lastActivityAt: startedAt,
-        steps: [videoStart && provider === "canvas" ? "正在准备资料" : provider === "canvas" ? "正在分析 Canvas 数据…"
+        steps: [provider === "canvas" ? "正在分析 Canvas 数据…"
           : needsConnection ? `正在连接 ${EXTERNAL_AGENT_NAMES[provider]}…` : "正在发送消息…"],
       },
     });
     try {
-      let prepared: Awaited<ReturnType<typeof prepareVideoSummary>>;
-      if (videoStart && video && provider === "canvas") {
-        prepared = await prepareVideoSummary(video, videoStart.cleanUpPpt, () => this.alive(runtime), (step) => this.report(runtime, step));
-        if (!prepared || !this.alive(runtime)) return;
-        video = { ...video, text: prepared.text, coverage: prepared.coverage, sources: prepared.sources,
-          initialPrompt: [content.trim(), prepared.instructions].join("\n\n") };
-        this.patch(runtime, { videoSummary: video });
-        if (!video.text) throw new Error("所选小节均无可用字幕、音视频转录或 PPT OCR，无法生成总结");
-        this.report(runtime, "正在准备总结");
-      }
       let id = runtime.externalId;
       if (needsConnection) {
         const connected = await this.connect(runtime);
@@ -1140,7 +1004,7 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
         ...conversation, nativeSessionId: runtime.view.details?.nativeSessionId ?? conversation.nativeSessionId,
         updatedAt: user.createdAt, messages,
       };
-      if (!video) await this.saveMessages(conversation);
+      await this.saveMessages(conversation);
       if (!this.alive(runtime)) return;
       const setActivity = (activity: CanvasAgentActivity) => {
         const index = activities.findIndex(({ id }) => id === activity.id);
@@ -1159,7 +1023,7 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
         if (!this.alive(runtime) || !runtime.view.loading) return;
         const progress = runtime.view.progress;
         this.patch(runtime, {
-          messages: [...messages, { ...pending, content: videoStart ? summaryBody(response) : response, activities, references: referenceList }],
+          messages: [...messages, { ...pending, content: response, activities, references: referenceList }],
           progress: progress && { ...progress, lastActivityAt },
         });
       };
@@ -1178,7 +1042,7 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
         const firstText = event.type === "text" && !response;
         if (event.type === "text") {
           response += event.text;
-          if (firstText && provider === "canvas") this.report(runtime, video ? "正在生成正文" : "正在生成回复…");
+          if (firstText && provider === "canvas") this.report(runtime, "正在生成回复…");
         }
         if (event.type === "reasoning") {
           const previous = activities.find((item) => item.id === event.id);
@@ -1208,28 +1072,21 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
         const historyAccess = await this.conversationHistoryAccess(messages, conversation.id);
         if (!this.alive(runtime)) return;
         if (provider === "canvas") {
-          const payload = aiPayload(messages.map((item, index) => {
+          const payload = aiPayload(messages.map((item) => {
             const sources = item.role === "user" ? item.references
               : item.references?.filter(({ id }) => item.content.includes(`#ref=${id}`));
-            const question = index === 0 && video?.initialPrompt ? video.initialPrompt : item.content;
-            return { ...item, content: referencePrompt(question, sources, item.role) };
+            return { ...item, content: referencePrompt(item.content, sources, item.role) };
           }));
-          const task = video ? {
-            kind: "videoSummary", text: video.text, options: video.summaryOptions ?? videoSummaryOptions(),
-            preparedContext: video.preparedContext,
-            hasFileReferences: messages.some((message) => message.references?.some(({ kind }) => kind === "file")),
-          } : source ? { kind: "fileSummary" } : undefined;
           const result = await invoke<AgentReply>("canvas_agent_chat", {
-            messages: payload, options: source ? { max_turns: 12 } : null, onEvent, ...(task && { task }),
+            messages: payload, onEvent, ...turnOptions,
             ...(canvasModelProfile && { modelProfile: canvasModelProfile }), ...(historyAccess && { historyAccess }),
           });
           response = result.text;
           artifacts = result.artifacts;
           collectReferences(result.references);
-          if (video) video = { ...video, preparedContext: result.preparedContext };
         } else {
           const result = await invoke<AgentTurnResult>("prompt_external_agent", {
-            id, prompt: externalMessagePrompt(user), onEvent, ...(initialMetadata && { initialMetadata }),
+            id, prompt: externalMessagePrompt(user), onEvent, ...turnOptions, ...(initialMetadata && { initialMetadata }),
             ...(historyAccess && { historyAccess }),
           });
           if (!this.alive(runtime)) return;
@@ -1246,62 +1103,71 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
         onEvent.onmessage = () => {};
       }
       if (!this.alive(runtime)) return;
-      const body = videoStart ? summaryBody(response) : response;
-      if (video && !body.trim() && !stopped) throw new Error("模型未返回有效正文，请重试");
       const proposed = !stopped && validConversationUpdate(artifacts?.update) ? artifacts.update : undefined;
-      const answer = body || (stopped ? "" : "Agent 未返回文字回复。");
+      const answer = response || (stopped ? "" : "Agent 未返回文字回复。");
       const reply = {
         ...pending, content: answer, activities: finishActivities(activities), pending: false, stopped,
-        references: referenceList, stopSource, conversationUpdate: initialMetadata || videoStart ? undefined : proposed,
+        references: referenceList, stopSource, conversationUpdate: initialMetadata ? undefined : proposed,
       };
       const final = [...messages, reply];
       const restore = stopped && !response && !activities.length && !runtime.view.input.trim();
-      this.patch(runtime, { messages: final, videoSummary: video,
-        ...(restore ? { input: user.content, draftReferences: mergeDraftReferences(runtime.view.draftReferences, attached) } : {}),
+      this.patch(runtime, { messages: final,
+        ...(restore ? { input: content, draftInstruction, draftGenerateVideoTopics,
+          draftReferences: mergeDraftReferences(runtime.view.draftReferences, attached) } : {}),
       });
       const metadata: Partial<Pick<AgentConversation, "title" | "courseId">> = {};
-      if (!stopped && initialMetadata && body.trim()) {
-        if (initialMetadata.title && !runtime.manualTitle && proposed?.title
-          && (!video || !isVideoSummaryPlaceholder(proposed.title, summaryCourseName(video.namespace)))) {
+      if (!stopped && initialMetadata && response.trim()) {
+        if (initialMetadata.title && !runtime.manualTitle && proposed?.title) {
           metadata.title = proposed.title;
         }
         if (initialMetadata.course && this.conversation(conversation.id)?.courseId === undefined) {
           metadata.courseId = proposed?.courseId ?? singleCanvasCourse([...attached, ...referenceList]);
         }
       }
-      if (!videoStart || !stopped || body.trim()) {
-        await this.saveMessages({ ...conversation, updatedAt: video ? new Date().toISOString() : user.createdAt, messages: final }, video, metadata);
-      }
-      const account = this.storage?.account;
-      if (video && prepared?.topicKeys.size && account && this.alive(runtime)) {
-        const notice = await saveSummaryTopics(response, prepared.topicKeys, video, account, () => this.alive(runtime));
-        if (notice && runtime.view.videoSummary) this.patch(runtime, { videoSummary: {
-          ...runtime.view.videoSummary, cacheNotice: [runtime.view.videoSummary.cacheNotice, notice].filter(Boolean).join(" · "),
-        } });
+      await this.saveMessages({ ...conversation, messages: final }, metadata);
+      const recordingTopics = artifacts?.recordingTopics;
+      if (!stopped && response.trim() && topicKeys.length && recordingTopics && storage && storage === this.storage && this.alive(runtime)) {
+        const index = videoTopicIndex.forAccount(storage.account);
+        const results = await Promise.allSettled(topicKeys.flatMap((key) => {
+          const topic = recordingTopics[key];
+          return validVideoTopic(topic) ? [index.set(key, { topic, policy: "agent-conversation-topic-v1" })] : [];
+        }));
+        if (this.alive(runtime) && results.some((result) => result.status === "rejected")) {
+          super.update({ historyError: "部分课堂主题未能保存，可从视频中心重新发起总结。" });
+        }
       }
     } catch (error) {
       if (!this.alive(runtime)) return;
       if (provider !== "canvas") this.closeExternalSession(runtime);
       const detail = (provider === "canvas" ? "Canvas Agent" : "外部 Agent") + " 调用失败：" + String(error);
-      if (videoStart && previousVideo?.saved) {
-        this.patch(runtime, { messages: previousMessages, videoSummary: { ...previousVideo, cacheNotice: detail } });
-      } else if (provider !== "canvas" && !videoStart && !conversation.nativeSessionId) {
+      if (provider !== "canvas" && !conversation.nativeSessionId) {
         this.patch(runtime, { messages: messages.slice(0, -1), input: runtime.view.input || content,
+          draftInstruction, draftGenerateVideoTopics,
           draftReferences: mergeDraftReferences(runtime.view.draftReferences, attached), connectionError: detail });
       } else {
         const final = [...messages, {
-          ...pending, content: [videoStart ? summaryBody(response) : response, detail].filter(Boolean).join("\n\n"),
+          ...pending, content: [response, detail].filter(Boolean).join("\n\n"),
           activities: finishActivities(activities), pending: false, error: true,
           references: referenceList,
         }];
         this.patch(runtime, { messages: final });
-        if (!video) await this.saveMessages({ ...conversation, messages: final });
+        await this.saveMessages({ ...conversation, messages: final });
       }
     } finally {
       this.patch(runtime, { loading: false, canStop: false, progress: undefined });
       this.releaseInactive(runtime);
     }
+  };
+}
+
+function restoreSourceReferences(messages: CanvasAgentChatMessage[], references: readonly AgentReference[]) {
+  if (!references.length || !messages.length) return messages;
+  const first = messages[0];
+  if (first.role === "user") {
+    const restored = mergeDraftReferences(first.references ?? [], references);
+    return restored.length === (first.references?.length ?? 0) ? messages : [{ ...first, references: restored }, ...messages.slice(1)];
   }
+  return [{ ...aiMessage("user", "", { references: [...references] }), id: `${first.id}:sources`, createdAt: first.createdAt }, ...messages];
 }
 
 function videoConversation(entry: VideoSummaryCache): AgentConversation {
@@ -1315,7 +1181,8 @@ function videoConversation(entry: VideoSummaryCache): AgentConversation {
   return { id: videoSummaryId(entry.key), videoSummaryKey: entry.key, title, provider: entry.provider ?? "canvas",
     nativeSessionId: entry.nativeSessionId,
     videoSummaryNamespace: entry.namespace, courseId, canvasModelProfile: entry.canvasModelProfile,
-    updatedAt: entry.savedAt, messages: entry.messages };
+    updatedAt: entry.savedAt, messages: restoreSourceReferences(entry.messages,
+      [...videoSummaryReferences(entry.namespace, entry.scopes).values()]) };
 }
 
 function finishActivities(activities: CanvasAgentActivity[]): CanvasAgentActivity[] {

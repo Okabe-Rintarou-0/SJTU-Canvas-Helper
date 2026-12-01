@@ -311,13 +311,6 @@ it("returns to the invalid category when saving from another category", async ()
   expect(screen.getByRole("tab", { name: "账号与连接" })).toHaveAttribute("aria-selected", "true");
   expect(screen.getByLabelText("Canvas Token")).toHaveFocus();
   expect(mocks.saveConfig).not.toHaveBeenCalled();
-  fireEvent.change(screen.getByLabelText("Canvas Token"), { target: { value: "fixed-token" } });
-  section("AI 与模型");
-  fireEvent.change(screen.getByLabelText("输出预留（tokens）"), { target: { value: "200000" } });
-  section("界面偏好"); save();
-  await waitFor(() => expect(screen.getByRole("tab", { name: "AI 与模型" })).toHaveAttribute("aria-selected", "true"));
-  expect(screen.getByRole("alert")).toBeVisible();
-  expect(mocks.saveConfig).not.toHaveBeenCalled();
 });
 
 it("retains token visibility, token test, folder selection and account creation", async () => {

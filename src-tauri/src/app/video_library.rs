@@ -84,13 +84,6 @@ pub struct VideoSubtitleVersions {
     warnings: Vec<String>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VideoRecordingStatus {
-    subtitle_available: bool,
-    transcript_available: bool,
-}
-
 struct SelectedSubtitles {
     lines: Vec<crate::model::CanvasVideoSubTitle>,
     summary: Vec<crate::model::CanvasVideoSubTitle>,
@@ -264,20 +257,6 @@ impl App {
         })
     }
 
-    pub async fn inspect_video_recording(
-        &self,
-        request: RecordingRequest,
-    ) -> Result<VideoRecordingStatus> {
-        let versions = self.get_video_subtitle_versions(request.clone()).await?;
-        let account = self.video_data_account().await?;
-        Ok(VideoRecordingStatus {
-            subtitle_available: !versions.tracks.is_empty(),
-            transcript_available: self
-                .saved_video_transcript(&account, &request)
-                .await?
-                .is_some(),
-        })
-    }
     async fn recording_infos(
         &self,
         request: &RecordingRequest,
@@ -401,104 +380,9 @@ impl App {
         Ok(Vec::new())
     }
 
-    pub async fn prepare_video_material(
-        &self,
-        request: RecordingRequest,
-        prefer_before: bool,
-        include_ocr: bool,
-        clean_up_ppt: Option<bool>,
-    ) -> Result<VideoMaterial> {
-        let enabled = clean_up_ppt.unwrap_or(self.config.read().await.experimental_ppt_cleanup);
-        let mut material = VideoMaterial {
-            key: request.key.clone(),
-            title: request.title.clone(),
-            text: format!("## {}\n", request.title),
-            warnings: vec![],
-            srt: String::new(),
-            subtitle_available: false,
-            summary_subtitle_available: false,
-            ocr_available: false,
-            transcript_available: false,
-            proofread_available: false,
-            subtitle_source: None,
-        };
-        let (subtitles, slides) =
-            tokio::join!(self.recording_subtitle(&request, prefer_before), async {
-                if include_ocr {
-                    self.recording_slides_raw(&request).await
-                } else {
-                    Ok(Vec::new())
-                }
-            });
-        let lines = match subtitles {
-            Ok(selected) => {
-                material.proofread_available = selected.proofread;
-                material.subtitle_source = Some(if selected.canvas_optimized {
-                    "canvasAi"
-                } else if selected.proofread {
-                    "local"
-                } else {
-                    "canvas"
-                });
-                material.subtitle_available = !selected.lines.is_empty();
-                material.summary_subtitle_available = !selected.summary.is_empty();
-                material.srt = self.client.convert_to_srt(&selected.display)?;
-                material.warnings.extend(selected.warnings);
-                selected.summary
-            }
-            Err(e) => {
-                material.warnings.push(format!("{}：{e}", request.title));
-                Vec::new()
-            }
-        };
-        let slides = match slides {
-            Ok(slides) => slides,
-            Err(e) => {
-                material.warnings.push(format!("{}：{e}", request.title));
-                Vec::new()
-            }
-        };
-        let (slides, _) = super::ppt::clean_up_slides(slides, enabled);
-        let (timeline, ocr_available, untimed) =
-            super::ppt::material_timeline(&request.key, &lines, &slides);
-        material.ocr_available = ocr_available;
-        if include_ocr && !ocr_available && !slides.is_empty() {
-            material
-                .warnings
-                .push(format!("{}：PPT 未提供可用 OCR", request.title));
-        }
-        if untimed > 0 {
-            material.warnings.push(format!(
-                "{}：{untimed} 张 PPT OCR 缺少有效时间，无法定位",
-                request.title
-            ));
-        }
-        material.text.push_str(&timeline);
-        if include_ocr && !material.subtitle_available {
-            let account = self.video_data_account().await?;
-            match self.saved_video_transcript(&account, &request).await {
-                Ok(Some(text)) => {
-                    material
-                        .text
-                        .push_str(&untimed_transcript_material(&request, &text).text);
-                    material.transcript_available = true;
-                }
-                Ok(None) => {}
-                Err(error) => material.warnings.push(format!("本地转录读取失败：{error}")),
-            }
-        }
-        Ok(material)
-    }
-
-    pub async fn transcribe_video_material(
-        &self,
-        request: RecordingRequest,
-        on_status: &(dyn Fn(String) + Send + Sync),
-    ) -> Result<VideoMaterial> {
-        let (text, warnings) = self.recording_transcript(&request, on_status).await?;
-        let mut material = untimed_transcript_material(&request, &text);
-        material.warnings = warnings;
-        Ok(material)
+    pub async fn get_video_subtitle_srt(&self, request: RecordingRequest) -> Result<String> {
+        let subtitles = self.recording_subtitle(&request, true).await?;
+        self.client.convert_to_srt(&subtitles.display)
     }
 
     async fn recording_transcript(
@@ -906,25 +790,6 @@ fn recording_material_ids(request: &RecordingRequest) -> Vec<i64> {
     ids
 }
 
-fn untimed_transcript_material(request: &RecordingRequest, text: &str) -> VideoMaterial {
-    VideoMaterial {
-        key: request.key.clone(),
-        title: request.title.clone(),
-        text: format!(
-            "## {}\n### 校内 AI 音视频转录（无时间戳，仅供总结；不能据此生成视频跳转引用）\n{}\n",
-            request.title, text
-        ),
-        warnings: vec![],
-        srt: String::new(),
-        subtitle_available: false,
-        ocr_available: false,
-        summary_subtitle_available: false,
-        transcript_available: !text.trim().is_empty(),
-        proofread_available: false,
-        subtitle_source: None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1017,34 +882,6 @@ mod tests {
         assert!(!timeline.contains("周末私事闲聊"));
         assert!(timeline.contains("本周作业与考试安排"));
         assert!(timeline.contains("&t=1"));
-    }
-
-    #[test]
-    fn untimed_transcript_is_summary_material_never_srt() {
-        let request = RecordingRequest {
-            key: "canvas:1".into(),
-            title: "课堂".into(),
-            candidates: vec![],
-        };
-        let material = untimed_transcript_material(&request, "教师讲解原文");
-        assert!(material.transcript_available);
-        assert!(!material.subtitle_available);
-        assert!(material.srt.is_empty());
-        assert!(material.text.contains("无时间戳"));
-        assert!(material.text.contains("教师讲解原文"));
-        assert!(!material.text.contains("#video="));
-        let invalid = crate::model::CanvasVideoSubTitle {
-            res: "无时间戳内容".into(),
-            ..Default::default()
-        };
-        assert!(preferred_subtitles(
-            crate::model::CanvasVideoSubTitleResponseBody {
-                before_assembly_list: vec![invalid],
-                ..Default::default()
-            },
-            true
-        )
-        .is_empty());
     }
 
     fn offline_app() -> App {

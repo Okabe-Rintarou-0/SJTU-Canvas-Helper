@@ -7,7 +7,6 @@ import { appDataRequest, currentDataAccount, type DataOverview } from "../lib/ap
 import { displayLocalPath } from "../lib/downloads";
 import { canvasAgentSession, clearFileSummaryHistory } from "../lib/canvas_agent_session";
 import { deleteSummaryCache, readSummaryCache, videoSummaryHistory, type VideoSummaryCache } from "../lib/video_summary_cache";
-import { clearVideoSummaryMaterials } from "../lib/video_summary_task";
 import { useAISession } from "../lib/ai_session_store";
 import { surfaceCardSx } from "../lib/styles";
 import CanvasAgentDock from "./canvas_agent_dock";
@@ -82,12 +81,10 @@ export default function AppDataSettings({ active }: { active: boolean }) {
             ...["video-subtitle-proofreads", "video-transcripts", "video-recording-topics"].map((collection) =>
               appDataRequest(account, { op: "clear", category: "history", collection })),
           ]);
-          clearVideoSummaryMaterials();
           const errors = results.flatMap((result) => result.status === "rejected" ? [String(result.reason)] : []);
           if (errors.length) throw new Error(errors.join("；"));
         } else {
           await appDataRequest(account, { op: "clear", category: confirmed.category });
-          clearVideoSummaryMaterials();
         }
         setNotice("操作已完成。");
       }

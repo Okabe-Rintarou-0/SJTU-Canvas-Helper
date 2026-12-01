@@ -446,6 +446,7 @@ pub(crate) async fn prompt_external_agent(
     prompt: String,
     initial_metadata: Option<InitialMetadata>,
     history_access: Option<HistoryAccess>,
+    recording_topic_keys: Option<Vec<String>>,
     on_event: Channel<Event>,
 ) -> Result<TurnResult, String> {
     let session = session(&id).await?;
@@ -460,7 +461,7 @@ pub(crate) async fn prompt_external_agent(
     let _ = on_event.send(Event::Ready);
 
     let mut output = TurnResult::default();
-    let presentation = TurnTools::default();
+    let presentation = TurnTools::for_request(recording_topic_keys).await;
     let run = async {
         if connection.is_none() {
             let opened = tokio::select! {

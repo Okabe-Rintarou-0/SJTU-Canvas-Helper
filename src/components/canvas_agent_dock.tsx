@@ -47,11 +47,9 @@ function SidebarConversationList({ referenceDrag, priorityCourseId, focusHeading
   const reference = references[0];
   const courseId = priorityCourseId ?? (reference && canvasReferenceCourseId(reference));
   const matchesCourse = (chat: (typeof conversations)[number]) => chat.courseId === courseId;
-  const available = references.some(({ kind }) => kind !== "file")
-    ? conversations.filter((chat) => chat.videoSummaryKey === undefined) : conversations;
-  const ordered = !courseId ? available : [
-    ...available.filter(matchesCourse),
-    ...available.filter((chat) => !matchesCourse(chat)),
+  const ordered = !courseId ? conversations : [
+    ...conversations.filter(matchesCourse),
+    ...conversations.filter((chat) => !matchesCourse(chat)),
   ];
   return <Stack gap={0.75} sx={{ flex: 1, minHeight: 0, minWidth: 0, p: 1 }}>
     <Stack component="header" direction="row" alignItems="center" justifyContent="space-between" flexWrap="wrap" gap={0.5} sx={{ px: 0.5 }}>

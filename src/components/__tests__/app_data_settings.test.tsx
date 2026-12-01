@@ -44,7 +44,7 @@ it("opens a saved summary in Canvas Agent and removes it from history only after
   expect(await screen.findByText("完整总结正文")).toBeVisible();
   const preview = screen.getByRole("log", { name: "Agent 对话" });
   expect([...preview.querySelectorAll("math annotation")].map((node) => node.textContent)).toContain("P");
-  expect(within(preview).getByText("节2 · 00:00:12")).toBeVisible();
+  expect(within(preview).getByText("00:00:12")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "收起 Agents 侧栏" }));
   fireEvent.click(screen.getByRole("button", { name: /^删除$/ }));
   expect(await readSummaryCache()).toHaveLength(1);

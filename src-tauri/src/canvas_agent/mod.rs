@@ -17,8 +17,7 @@ use crate::{
     external_agent::Event,
     model::{
         Assignment, CalendarEvent, Colors, Course, DiscussionTopic, File, Folder, FullDiscussion,
-        LLMChatMessage, ModuleItem, Submission, User, UserSubmissions, VideoPreparedContext,
-        VideoSummaryOptions,
+        LLMChatMessage, ModuleItem, Submission, User, UserSubmissions,
     },
     APP,
 };
@@ -68,37 +67,9 @@ struct CourseIdArgs {
 #[derive(Deserialize)]
 struct EmptyArgs {}
 
-const DEFAULT_MAX_TURNS: usize = 6;
-const MIN_MAX_TURNS: usize = 1;
-const MAX_MAX_TURNS: usize = 12;
-
-const DEFAULT_MAX_TOKENS: u64 = 4096;
-const MIN_MAX_TOKENS: u64 = 256;
-const MAX_MAX_TOKENS: u64 = 8192;
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct CanvasAgentOptions {
-    pub max_turns: Option<usize>,
-    pub max_tokens: Option<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub(crate) enum SummaryTask {
-    FileSummary,
-    VideoSummary {
-        text: String,
-        options: VideoSummaryOptions,
-        prepared_context: Option<VideoPreparedContext>,
-        has_file_references: bool,
-    },
-}
-
-const FILE_SUMMARY_INSTRUCTIONS: &str = "以所引用文件的原文为依据。首次总结应覆盖全文，读取不完整时说明已读范围。对作业说明，整理原文明确列出的评分点、提交内容与格式、截止时间和容易遗漏的要求。追问以当前问题为准，必要时回查原文。";
+// One request may need several paged reads per attachment. Keep a ceiling for repeated tool calls.
+const MAX_TOOL_TURNS: usize = 32;
+const MAX_OUTPUT_TOKENS: u64 = 4096;
 
 #[derive(Deserialize)]
 struct FolderIdArgs {
@@ -824,37 +795,18 @@ fn split_messages(messages: &[LLMChatMessage]) -> Result<(&str, Vec<Message>)> {
     Ok((&current.content, history))
 }
 
-fn resolve_agent_options(options: Option<CanvasAgentOptions>) -> (usize, u64) {
-    let max_turns = options
-        .as_ref()
-        .and_then(|value| value.max_turns)
-        .unwrap_or(DEFAULT_MAX_TURNS)
-        .clamp(MIN_MAX_TURNS, MAX_MAX_TURNS);
-
-    let max_tokens = options
-        .as_ref()
-        .and_then(|value| value.max_tokens)
-        .unwrap_or(DEFAULT_MAX_TOKENS)
-        .clamp(MIN_MAX_TOKENS, MAX_MAX_TOKENS);
-
-    (max_turns, max_tokens)
-}
-
 #[derive(Serialize)]
 pub(crate) struct ChatReply {
     text: String,
     references: Vec<crate::agent_reference::AgentReference>,
-    #[serde(rename = "preparedContext", skip_serializing_if = "Option::is_none")]
-    prepared_context: Option<VideoPreparedContext>,
     artifacts: presentation::TurnArtifacts,
 }
 
 pub(crate) async fn chat(
     messages: &[LLMChatMessage],
-    options: Option<CanvasAgentOptions>,
-    task: Option<SummaryTask>,
     model_profile: Option<&str>,
     history_access: Option<conversation_history::HistoryAccess>,
+    recording_topic_keys: Option<Vec<String>>,
     events: Channel<Event>,
 ) -> Result<ChatReply> {
     if messages.is_empty() {
@@ -866,9 +818,7 @@ pub(crate) async fn chat(
         None => APP.llm_snapshot().await?,
     };
     let references = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
-    let (max_turns, mut max_tokens) = resolve_agent_options(options);
-    let video_task = matches!(task, Some(SummaryTask::VideoSummary { .. }));
-    let mut preamble = format!(
+    let preamble = format!(
         "You are Canvas Agent, an SJTU Canvas assistant. \
         Use the provided tools whenever the user asks for factual Canvas data. \
         Only transcribe recordings if the user explicitly requests transcription or confirms sending audio to SJTU AI. \
@@ -876,59 +826,12 @@ pub(crate) async fn chat(
         crate::agent_reference::INSTRUCTIONS, presentation::INSTRUCTIONS,
         presentation::canvas_initial_instructions(),
     );
-    let mut prepared_context = None;
-    let prepared_messages;
-    let mut use_file_tool = false;
-    let messages = match task {
-        Some(SummaryTask::VideoSummary {
-            text,
-            options,
-            prepared_context: cached,
-            has_file_references,
-        }) => {
-            use_file_tool = has_file_references;
-            preamble.push_str("\n\n");
-            preamble.push_str(crate::client::video_library::FIXED_RULES);
-            if use_file_tool {
-                preamble.push_str("\n若使用了引用的课程文件，请区分文件内容与课堂讲解。");
-            }
-            max_tokens = options.output_tokens.into();
-            let (prepared, cached) = crate::client::video_library::prepare_agent_context(
-                &snapshot,
-                crate::client::video_library::VideoContextRequest {
-                    text: &text,
-                    history: messages,
-                    options: &options,
-                    cached,
-                },
-                &preamble,
-                use_file_tool,
-                &mut |text| {
-                    let _ = events.send(Event::Status { text });
-                },
-            )
-            .await?;
-            prepared_context = cached;
-            prepared_messages = prepared;
-            let _ = events.send(Event::Status {
-                text: "等待模型回复".into(),
-            });
-            prepared_messages.as_slice()
-        }
-        Some(SummaryTask::FileSummary) => {
-            preamble.push_str("\n\n");
-            preamble.push_str(FILE_SUMMARY_INSTRUCTIONS);
-            messages
-        }
-        None => messages,
-    };
     let (prompt, history) = split_messages(messages)?;
-    let presentation = presentation::TurnTools::default();
+    let presentation = presentation::TurnTools::for_request(recording_topic_keys).await;
     let tools = boxed_tools()
         .into_iter()
         .chain(crate::mcp::built_in_tools())
-        .filter(|tool| !video_task || (use_file_tool && tool.name() == "read_course_file"))
-        .chain([presentation.built_in_tool()])
+        .chain(presentation.built_in_tools())
         .chain(history_access.map(|access| Box::new(access) as Box<dyn ToolDyn>))
         .map(|tool| {
             Box::new(TrackedTool {
@@ -943,8 +846,8 @@ pub(crate) async fn chat(
         .agent(&snapshot.model)
         .preamble(&preamble)
         .tools(tools)
-        .default_max_turns(max_turns)
-        .max_tokens(max_tokens);
+        .default_max_turns(MAX_TOOL_TURNS)
+        .max_tokens(MAX_OUTPUT_TOKENS);
     if let Some(temperature) = snapshot.temperature {
         builder = builder.temperature(f64::from(temperature));
     }
@@ -971,7 +874,7 @@ pub(crate) async fn chat(
             MultiTurnStreamItem::StreamAssistantItem(
                 StreamedAssistantContent::Reasoning(_)
                 | StreamedAssistantContent::ReasoningDelta { .. },
-            ) if video_task && !reasoning_reported && text.is_empty() => {
+            ) if !reasoning_reported && text.is_empty() => {
                 reasoning_reported = true;
                 let _ = events.send(Event::Status {
                     text: "正在思考".into(),
@@ -1002,7 +905,6 @@ pub(crate) async fn chat(
     Ok(ChatReply {
         text,
         references,
-        prepared_context,
         artifacts: presentation.artifacts(),
     })
 }

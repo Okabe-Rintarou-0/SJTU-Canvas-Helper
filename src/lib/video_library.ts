@@ -113,9 +113,6 @@ export interface VideoSubtitleTrack {
   chatterCount: number;
 }
 export interface VideoSubtitleVersions { tracks: VideoSubtitleTrack[]; warnings: string[] }
-export interface VideoRecordingStatus { subtitleAvailable: boolean; transcriptAvailable: boolean }
-
-export const hasVideoMaterial = (material: VideoMaterial) => (material.subtitleAvailable && material.summarySubtitleAvailable !== false) || material.ocrAvailable === true || material.transcriptAvailable === true;
 
 // Any playable source can supply the shared audio; only modern sources expose
 // Canvas transcript/PPT readiness hints.

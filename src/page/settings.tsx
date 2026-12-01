@@ -46,8 +46,7 @@ import LlmBrandIcon from "../components/llm_brand_icon";
 import PrimaryColorField, { DEFAULT_PRIMARY } from "../components/primary_color_field";
 import CanvasTokenGuideDialog from "../components/canvas_token_guide";
 import { changeSessionAccount } from "../lib/account_sessions";
-import VideoSummarySettings from "../components/video_summary_settings";
-import { videoSummaryOptions, videoSummaryOptionsError } from "../lib/video_summary_config";
+import { DEFAULT_VIDEO_SUMMARY_PROMPT } from "../lib/video_summary_prompt";
 import SettingsShell, { SettingsPanel, type SettingsSection } from "../components/settings_shell";
 import AppDataSettings from "../components/app_data_settings";
 import DownloadedFilesSettings from "../components/downloaded_files_settings";
@@ -517,9 +516,6 @@ export default function SettingsPage() {
         proxy_port: config.proxy_port || DEFAULT_PROXY_PORT,
         llm_api_keys: config.llm_api_keys ?? [],
         llm_active_api_key: config.llm_active_api_key ?? "",
-        video_summary_prompt: videoSummaryOptions(config).prompt,
-        video_summary_context_tokens: videoSummaryOptions(config).contextTokens,
-        video_summary_output_tokens: videoSummaryOptions(config).outputTokens,
       });
 
       setCurrentAccount(accountInfo.current_account);
@@ -628,9 +624,6 @@ export default function SettingsPage() {
       messageApi.error("请先修正表单中的错误，再保存设置。");
       return;
     }
-
-    const summaryError = videoSummaryOptionsError(videoSummaryOptions(formData));
-    if (summaryError) { setActiveSection("ai"); messageApi.error(summaryError); return; }
 
     if (proxyPortError) {
       setActiveSection("advanced");
@@ -1210,7 +1203,7 @@ export default function SettingsPage() {
                     <Box>
                       <Typography variant="h5">AI 与模型</Typography>
                       <Typography variant="body2" color="text.secondary">
-                        管理模型服务、API Key、外部 Agent 和课堂 AI 总结的生成偏好。
+                        管理模型服务、API Key、外部 Agent。
                       </Typography>
                     </Box>
 
@@ -1676,13 +1669,13 @@ export default function SettingsPage() {
                       />
                     </Box>
 
-                    <Divider />
-                    <VideoSummarySettings config={{ video_summary_prompt: formData?.video_summary_prompt,
-                      video_summary_context_tokens: formData?.video_summary_context_tokens,
-                      video_summary_output_tokens: formData?.video_summary_output_tokens }}
-                      onChange={(fields) => setFormData((previous) => previous ? { ...previous, ...fields } : previous)} />
-
-
+                    <Box>
+                      <TextField size="small" label="课堂总结提示词" multiline minRows={3} maxRows={8} fullWidth
+                        value={formData?.video_summary_prompt ?? DEFAULT_VIDEO_SUMMARY_PROMPT}
+                        onChange={(event) => updateField("video_summary_prompt", event.target.value)}
+                        helperText="点击视频中心的「AI 总结」时装填到草稿。留空可关闭提示词装填。" />
+                      <Button size="small" sx={{ mt: 0.5 }} onClick={() => updateField("video_summary_prompt", null)}>恢复默认提示词</Button>
+                    </Box>
                   </Stack>
                 </CardContent>
               </Card>
@@ -1845,7 +1838,7 @@ export default function SettingsPage() {
                     </Box>
                     <Box>
                       <FormControlLabel label="生成课堂主题" control={<Switch size="small" checked={formData?.experimental_video_topics ?? false} onChange={(event) => updateField("experimental_video_topics", event.target.checked)} />} />
-                      <Typography variant="body2" color="text.secondary">精校或总结时生成主题，并更新已有主题。</Typography>
+                      <Typography variant="body2" color="text.secondary">精校字幕或从视频中心发起课堂总结时生成主题，并更新已有主题。</Typography>
                     </Box>
                     <Box>
                       <FormControlLabel
@@ -1867,7 +1860,7 @@ export default function SettingsPage() {
                         label="导出 PPT 时去除无用页面"
                       />
                       <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5, pr: { sm: 6 } }}>
-                        根据 OCR 排除特征明确的桌面、签到和登录页面，并精简连续重复或内容基本被覆盖的动画切片；禁止跨页面回访合并。应用于 AI 总结与追问及 PDF 导出，字幕保持完整。文字不足或判断不明确时保留；仅凭 OCR 无法可靠区分图形变化。默认关闭，关闭后可重新导出全部切片。
+                        导出 PDF 时，根据 OCR 排除特征明确的桌面、签到和登录页面，并精简连续重复或内容基本被覆盖的动画切片；禁止跨页面回访合并。文字不足或判断不明确时保留；仅凭 OCR 无法可靠区分图形变化。默认关闭，关闭后可重新导出全部切片。
                       </Typography>
                     </Box>
                   </Stack>

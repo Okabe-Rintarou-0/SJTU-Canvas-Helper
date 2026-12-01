@@ -41,11 +41,11 @@ describe("batch video tasks", () => {
   });
   it("saves individual subtitles using BeforeAssembly", async () => {
     mocks.save.mockResolvedValue("D:/课程/subtitle.srt");
-    mocks.invoke.mockImplementation(async (command: string) => command === "download_directory" ? "D:/下载/2026-2027 秋/课程 [10]/字幕" : { srt: "字幕内容" });
+    mocks.invoke.mockImplementation(async (command: string) => command === "download_directory" ? "D:/下载/2026-2027 秋/课程 [10]/字幕" : "字幕内容");
     expect(await saveRecordingMaterial(video, "subtitle", course)).toBe(true);
     expect(mocks.invoke).toHaveBeenCalledWith("download_directory", { kind: "subtitle", course });
     await vi.waitFor(() => expect(taskManager.getSnapshot()[0].status).toBe("succeeded"));
-    expect(mocks.invoke).toHaveBeenCalledWith("prepare_video_material", { request: expect.objectContaining({ key: "canvas:a" }), preferBefore: true, includeOcr: false });
+    expect(mocks.invoke).toHaveBeenCalledWith("get_video_subtitle_srt", { request: expect.objectContaining({ key: "canvas:a" }) });
     expect(mocks.invoke).toHaveBeenCalledWith("save_path_file", { path: "D:/课程/subtitle.srt", content: Array.from(new TextEncoder().encode("字幕内容")) });
     await taskManager.action(taskManager.getSnapshot()[0].id, "open");
     expect(mocks.invoke).toHaveBeenCalledWith("open_local_path", { path: "D:/课程/subtitle.srt" });

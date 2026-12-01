@@ -24,7 +24,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
-use crate::{canvas_agent::activity::ToolActivity, model::File, APP};
+use crate::{canvas_agent::activity::ToolActivity, APP};
 use crate::canvas_agent::conversation_history::{self, HistoryAccess};
 use crate::canvas_agent::presentation::{self, TurnTools};
 
@@ -430,21 +430,6 @@ impl McpServer {
         Ok(tool_json(json!({ "response": response })))
     }
 
-    #[tool(description = "Get an AI explanation of a file's content")]
-    async fn explain_file(
-        &self,
-        Parameters(params): Parameters<Map<String, Value>>,
-    ) -> Result<CallToolResult, ErrorData> {
-        let file: File = params
-            .get("file")
-            .map(|v| serde_json::from_value(v.clone()))
-            .transpose()
-            .map_err(|e| invalid(e.to_string()))?
-            .ok_or_else(|| invalid("Missing file"))?;
-        let explanation = APP.explain_file(&file).await.map_err(internal)?;
-        Ok(tool_json(json!({ "explanation": explanation })))
-    }
-
     #[tool(description = "Test if a Canvas API token is valid and return the associated user")]
     async fn test_token(
         &self,
@@ -540,6 +525,9 @@ impl ServerHandler for AgentTools {
         if name == presentation::METADATA_TOOL {
             return Some(presentation::definition());
         }
+        if name == presentation::RECORDING_TOPICS_TOOL {
+            return Some(presentation::recording_topics_definition());
+        }
         if name == conversation_history::NAME {
             return Some(conversation_history::definition());
         }
@@ -558,6 +546,7 @@ impl ServerHandler for AgentTools {
         let mut result = McpServer.list_tools(request, context).await?;
         result.tools.retain(|tool| agent_tool_allowed(&tool.name));
         result.tools.push(presentation::definition());
+        result.tools.push(presentation::recording_topics_definition());
         result.tools.push(conversation_history::definition());
         Ok(result)
     }
@@ -568,8 +557,9 @@ impl ServerHandler for AgentTools {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let is_presentation = request.name == presentation::METADATA_TOOL;
+        let is_recording_topics = request.name == presentation::RECORDING_TOPICS_TOOL;
         let is_history = request.name == conversation_history::NAME;
-        if !is_presentation && !is_history && !agent_tool_allowed(&request.name) {
+        if !is_presentation && !is_recording_topics && !is_history && !agent_tool_allowed(&request.name) {
             return Err(invalid("This tool is unavailable in an external Agent session"));
         }
         let cancelled = context.ct.clone();
@@ -579,6 +569,11 @@ impl ServerHandler for AgentTools {
         let _ = self.activity.send(activity.clone());
         let turn = self.turn.lock().expect("active Agent turn").clone();
         let query = async {
+            if is_recording_topics {
+                let turn = turn.ok_or_else(|| invalid("This tool requires an active app reply"))?;
+                let text = turn.presentation.propose_recording_topics(&input.to_string()).map_err(invalid)?;
+                return Ok(CallToolResult::success(vec![Content::text(text)]));
+            }
             if is_presentation {
                 let turn = turn.ok_or_else(|| invalid("This tool requires an active app reply"))?;
                 let text = turn.presentation.call(&input.to_string()).await.map_err(invalid)?;

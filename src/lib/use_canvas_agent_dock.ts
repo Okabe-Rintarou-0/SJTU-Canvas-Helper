@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties, type Poin
 import { useAccountTransitioning } from "./account_transition";
 import { useReferenceLocation } from "./agent_reference_location";
 import type { AgentReference } from "./agent_references";
-import { canvasAgentSession, type SummaryDraft } from "./canvas_agent_session";
+import { canvasAgentSession, type PrefilledDraftOptions } from "./canvas_agent_session";
 import type { VideoSummaryCache } from "./video_summary_cache";
 
 function positionReferenceDragPreview(element: HTMLDivElement, { x, y }: { x: number; y: number }) {
@@ -151,9 +151,9 @@ export function useCanvasAgentDock(active = true) {
       });
       return true;
     },
-    showSummaryDraft(draft: SummaryDraft) {
+    showPrefilledDraft(input: string, references: AgentReference[], courseId?: number, options?: PrefilledDraftOptions) {
       if (!available || canvasAgentSession.getSnapshot().managingData) return;
-      void canvasAgentSession.openSummaryDraft(draft, { sidebar: true }).then((opened) => {
+      void canvasAgentSession.openPrefilledDraft(input, references, courseId, { sidebar: true }, options).then((opened) => {
         if (!opened) return;
         setShowList(false);
         setOpen(true);

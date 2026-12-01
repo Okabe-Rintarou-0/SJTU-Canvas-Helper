@@ -9,7 +9,6 @@ import { enqueuePDFMerge } from "../lib/pdf_tasks";
 import TaskItem from "../components/task_item";
 import { invoke } from "@tauri-apps/api/core";
 import ArrowDropDownRoundedIcon from "@mui/icons-material/ArrowDropDownRounded";
-import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
 import DescriptionRoundedIcon from "@mui/icons-material/DescriptionRounded";
 import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
 import FolderOpenRoundedIcon from "@mui/icons-material/FolderOpenRounded";
@@ -778,16 +777,6 @@ export default function FilesPage() {
                                   </IconButton>
                                 )}
                                 {canReference && <CanvasAgentReferenceButton onClick={() => agentDock.show(fileReference(file))} />}
-                                {isExplainableFile(file) && (
-                                  <Button
-                                    size="small"
-                                    aria-label="AI 总结" title="准备总结草稿" sx={fileActionSx}
-                                    startIcon={<AutoAwesomeRoundedIcon />}
-                                    onClick={() => agentDock.showSummaryDraft({ kind: "file", file: fileReference(file) })}
-                                  >
-                                    <Box component="span" sx={fileActionLabelSx}>AI 总结</Box>
-                                  </Button>
-                                )}
                               </Stack>
                             </TableCell>
                           </TableRow>

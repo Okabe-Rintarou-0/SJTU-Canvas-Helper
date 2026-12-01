@@ -3,7 +3,6 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 import FilesPage from "../../page/files";
-import { fileAISession } from "../../lib/file_ai_session";
 import { canvasAgentSession, type AgentEvent } from "../../lib/canvas_agent_session";
 import type { Course, DraggableItem } from "../../lib/model";
 import { createDataMock } from "../../test/app_data_mock";
@@ -39,7 +38,7 @@ vi.mock("../draggable_list", () => ({ default: ({ items, onDragEnd }: { items: D
   <button onClick={() => onDragEnd([...items].reverse())}>调换顺序</button>
 </div> }));
 
-afterEach(() => { cleanup(); fileAISession.reset(); canvasAgentSession.reset(); mocks.invoke.mockReset(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); canvasAgentSession.reset(); mocks.invoke.mockReset(); vi.restoreAllMocks(); });
 
 it("uses the file row to select a chat once and reuses its draft after collapsing the sidebar", async () => {
   mocks.invoke.mockImplementation(async (command: string) => command === "read_account_info" ? { current_account: "Default" } : []);
@@ -177,7 +176,7 @@ it("keeps the user's PDF merge order across unrelated file page updates", () => 
   }
 }, 15_000);
 
-it("reopens the file summary in Canvas Agent with its streamed reply, draft and saved history", async () => {
+it("reopens a regular chat with a file reference, streamed reply and draft", async () => {
   Object.defineProperty(HTMLElement.prototype, "scrollTo", { configurable: true, value: vi.fn() });
   const data = createDataMock();
   let emit!: (event: AgentEvent) => void;
@@ -189,12 +188,12 @@ it("reopens the file summary in Canvas Agent with its streamed reply, draft and 
     return [];
   });
   const view = render(<FilesPage />);
-  fireEvent.click(screen.getByRole("button", { name: "AI 总结" }));
-  expect(await screen.findByRole("textbox", { name: "消息" })).toHaveValue("总结这份文件");
+  expect(screen.queryByRole("button", { name: "AI 总结" })).not.toBeInTheDocument();
+  fireEvent.click(within(screen.getByText("作业.pdf").closest("tr")!).getByRole("button", { name: "引用到 Agents" }));
   const sidebar = within(screen.getByRole("complementary", { name: "Agents 侧栏" }));
-  expect(sidebar.getByRole("button", { name: "作业.pdf" })).toBeVisible();
-  fireEvent.click(sidebar.getByText("发送时附加总结指令"));
-  expect(sidebar.getByText(/首次总结应覆盖全文/)).toBeVisible();
+  fireEvent.click(await sidebar.findByRole("button", { name: "新会话" }));
+  expect(await sidebar.findByRole("button", { name: "作业.pdf" })).toBeVisible();
+  fireEvent.change(sidebar.getByRole("textbox", { name: "消息" }), { target: { value: "总结这份文件" } });
   expect(mocks.invoke).not.toHaveBeenCalledWith("canvas_agent_chat", expect.anything());
   const send = sidebar.getByRole("button", { name: "发送" });
   expect(send).not.toHaveTextContent("发送");
@@ -202,7 +201,8 @@ it("reopens the file summary in Canvas Agent with its streamed reply, draft and 
   await waitFor(() => expect(emit).toBeDefined());
   const request = mocks.invoke.mock.calls.find(([command]) => command === "canvas_agent_chat")![1];
   expect(request.messages[0].content).toContain('"file_id":12');
-  expect(request.task).toEqual({ kind: "fileSummary" });
+  expect(request).not.toHaveProperty("task");
+  expect(request).not.toHaveProperty("options");
   expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
   view.unmount();
   act(() => emit({ type: "text", text: "后台片段\n\n$$\n\\frac{1}{" }));
@@ -226,54 +226,11 @@ it("reopens the file summary in Canvas Agent with its streamed reply, draft and 
   canvasAgentSession.reset();
   render(<FilesPage />);
   fireEvent.click(screen.getByRole("button", { name: "打开 Agents 侧栏" }));
-  fireEvent.click(await screen.findByRole("button", { name: "不变量与分式推导 · 文件总结" }));
+  fireEvent.click(await screen.findByRole("button", { name: "不变量与分式推导 · Canvas Agent" }));
   expect(await screen.findByText("完整文件总结")).toBeVisible();
   expect(await screen.findByRole("heading", { name: "不变量与分式推导" })).toBeVisible();
   expect(mocks.invoke.mock.calls.filter(([command]) => command === "canvas_agent_chat")).toHaveLength(1);
   expect(canvasAgentSession.getSnapshot().conversations).toHaveLength(1);
-});
-
-it("starts and reopens a file summary with the selected external Agent", async () => {
-  const data = createDataMock();
-  mocks.invoke.mockImplementation(async (command, args) => {
-    if (command === "read_account_info") return { current_account: "Default" };
-    if (command === "app_data") return data.invoke(args);
-    if (command === "list_external_agents") return ["opencode"];
-    if (command === "start_external_agent") return "external";
-    if (command === "prepare_external_agent") return { nativeSessionId: "native-file", models: [], efforts: [], replay: null };
-    if (command === "prompt_external_agent") return { text: "外部 Agent 文件总结", references: [], activities: [], stopped: false };
-    return [];
-  });
-  await canvasAgentSession.loadHistory();
-  canvasAgentSession.update({ input: "原有草稿" });
-  render(<FilesPage />);
-  fireEvent.click(screen.getByRole("button", { name: "AI 总结" }));
-  const input = await screen.findByRole("textbox", { name: "消息" });
-  expect(input).toHaveValue("总结这份文件");
-  fireEvent.change(input, { target: { value: "重点总结作业的提交要求" } });
-  fireEvent.mouseDown(screen.getByRole("combobox", { name: "Agent" }));
-  fireEvent.click(await screen.findByRole("option", { name: "OpenCode" }));
-  expect(input).toHaveValue("重点总结作业的提交要求");
-  expect(mocks.invoke).not.toHaveBeenCalledWith("prompt_external_agent", expect.anything());
-  fireEvent.click(screen.getByRole("button", { name: "发送" }));
-  expect(await screen.findByText("外部 Agent 文件总结")).toBeVisible();
-  await waitFor(() => expect(canvasAgentSession.getSnapshot().loading).toBe(false));
-  expect(mocks.invoke).toHaveBeenCalledWith("prompt_external_agent", expect.objectContaining({
-    id: "external", prompt: expect.stringMatching(/read_course_file[\s\S]*重点总结作业的提交要求[\s\S]*"file_id":12/),
-  }));
-  fireEvent.click(screen.getByRole("button", { name: "返回会话列表" }));
-  fireEvent.click(screen.getByRole("button", { name: "继续草稿" }));
-  expect(screen.getByRole("textbox", { name: "消息" })).toHaveValue("原有草稿");
-  cleanup();
-  canvasAgentSession.reset();
-  render(<FilesPage />);
-  fireEvent.click(screen.getByRole("button", { name: "打开 Agents 侧栏" }));
-  fireEvent.click(await screen.findByRole("button", { name: "作业.pdf · 文件总结" }));
-  expect(await screen.findByText("外部 Agent 文件总结")).toBeVisible();
-  expect(mocks.invoke.mock.calls.filter(([command]) => command === "prompt_external_agent")).toHaveLength(1);
-  expect(canvasAgentSession.getSnapshot().conversations[0]).toMatchObject({
-    provider: "opencode", nativeSessionId: "native-file", fileSummary: { fileId: 12 },
-  });
 });
 
 it("only queues course-wide synchronization after confirming the course and scope", async () => {

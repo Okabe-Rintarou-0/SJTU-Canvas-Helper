@@ -10,6 +10,7 @@ import TerminalRoundedIcon from "@mui/icons-material/TerminalRounded";
 import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
 import AttachFileRoundedIcon from "@mui/icons-material/AttachFileRounded";
 import ChatBubbleOutlineRoundedIcon from "@mui/icons-material/ChatBubbleOutlineRounded";
+import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
 import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
 import SchoolOutlinedIcon from "@mui/icons-material/SchoolOutlined";
 import MemoryRoundedIcon from "@mui/icons-material/MemoryRounded";
@@ -33,18 +34,12 @@ import AgentConversationPicker from "../components/agent_conversation_picker";
 import AgentModelMenu from "../components/agent_model_menu";
 import MarkdownContent from "../components/markdown_content";
 import InlineCitation from "../components/inline_citation";
-import SummaryDraftControls from "../components/summary_draft_controls";
-import VideoSummarySources from "../components/video_summary_sources";
-import { videoSummaryMarkdownComponents } from "../components/video_summary_citations";
 import AgentProviderIcon, { AgentConversationProvider, AgentConversationTitle } from "../components/agent_provider_icon";
 import { useAccountTransitioning } from "../lib/account_transition";
 import { useAISession } from "../lib/ai_session_store";
-import { conversationSummaryKind, fileSummaryOpening, fileSummarySuggestions, SUMMARY_KIND_LABELS, summaryTitleWithoutCourse,
-  videoSummaryReferences } from "../lib/agent_summaries";
-import { summaryAccount, withSummaryModelIdentity } from "../lib/video_summary_cache";
-import { videoSummaryModelIdentity, videoSummaryOptions } from "../lib/video_summary_config";
+import { conversationSummaryKind, SUMMARY_KIND_LABELS, summaryTitleWithoutCourse } from "../lib/agent_summaries";
 import {
-  canvasAgentSession as session,
+  canvasAgentSession as session, recordingTopicKeys,
   type AgentConversation, type AgentProvider, type ReplyProgress,
 } from "../lib/canvas_agent_session";
 import { externalAgentEnabled, EXTERNAL_AGENT_NAMES, type ExternalAgentProvider } from "../lib/external_agents";
@@ -52,7 +47,8 @@ import { useConfigSelector } from "../lib/hooks";
 import { useAppMessage } from "../lib/message";
 import { DEFAULT_LLM_BASE_URL, normalizeLlmModel } from "../lib/llm_config";
 import type { CanvasAgentChatMessage } from "../lib/model";
-import { referenceAttachmentKey, referenceWindowKey, resolveReferenceLink, type AgentReference } from "../lib/agent_references";
+import { referenceWindowKey, resolveReferenceLink, type AgentReference } from "../lib/agent_references";
+import { formatVideoTimestamp, parseVideoCitation } from "../lib/video_library";
 import { useAgentCourses } from "../lib/use_agent_courses";
 import { validConversationUpdate } from "../lib/agent_presentation";
 
@@ -110,13 +106,19 @@ const ReferenceContext = createContext<{
 
 function ReferenceLink({ href, children }: { href: string; children: React.ReactNode }) {
   const context = useContext(ReferenceContext);
-  const reference = context && resolveReferenceLink(href, context.references);
+  const legacyVideo = parseVideoCitation(href);
+  const recording = legacyVideo && [...(context?.references.values() ?? [])].find((ref): ref is Extract<AgentReference, { kind: "video" }> =>
+    ref.kind === "video" && ref.recordingKey === legacyVideo.key);
+  const reference = context && (recording && legacyVideo
+    ? { ...recording, timeMs: legacyVideo.seconds * 1000 } : resolveReferenceLink(href, context.references));
   if (!context || !reference) return <>{children}</>;
-  return <InlineCitation title={reference.label} onClick={() => context.open(reference)}>{children}</InlineCitation>;
+  const seekLabel = legacyVideo ? `跳转到 ${reference.label} · ${formatVideoTimestamp(legacyVideo.seconds)}` : undefined;
+  return <InlineCitation title={seekLabel ?? reference.label} ariaLabel={seekLabel}
+    onClick={() => context.open(reference)}>{children}</InlineCitation>;
 }
 
 const replyMarkdown: Components = {
-  a: ({ node: _node, href, children, ...props }) => href?.startsWith("#ref=")
+  a: ({ node: _node, href, children, ...props }) => href && (href.startsWith("#ref=") || href.startsWith("#video="))
     ? <ReferenceLink href={href}>{children}</ReferenceLink> : <a href={href} {...props}>{children}</a>,
   table: ({ children }: { children?: React.ReactNode }) => (
     <Box sx={{
@@ -156,10 +158,10 @@ function ReplyActivity({ progress, canStop }: { progress: ReplyProgress; canStop
   );
 }
 
-const AssistantText = memo(function AssistantText({ content, components, fileSummary, pending }: {
-  content: string; components?: Components; fileSummary?: boolean; pending?: boolean;
+const AssistantText = memo(function AssistantText({ content, pending }: {
+  content: string; pending?: boolean;
 }) {
-  return <MarkdownContent components={components ?? replyMarkdown} recoverWrappedMath recoverCjkStrong={fileSummary} renderMermaid={!pending}>{content}</MarkdownContent>;
+  return <MarkdownContent components={replyMarkdown} recoverWrappedMath renderMermaid={!pending}>{content}</MarkdownContent>;
 });
 
 function MessageReferences({ references, onOpenReference, afterText = false }: {
@@ -172,11 +174,10 @@ function MessageReferences({ references, onOpenReference, afterText = false }: {
   </Stack>;
 }
 
-const Message = memo(function Message({ message, progress, canStop, onOpenReference, markdown, fileSummary,
-  references = message.references, proposedCourseName, changesDisabled, onResolveUpdate }: {
+const Message = memo(function Message({ message, progress, canStop, onOpenReference,
+  proposedCourseName, changesDisabled, onResolveUpdate }: {
   message: CanvasAgentChatMessage; progress?: ReplyProgress; canStop: boolean;
   onOpenReference: (reference: AgentReference) => void;
-  markdown?: Components; fileSummary?: boolean; references?: readonly AgentReference[];
   proposedCourseName?: string; changesDisabled: boolean;
   onResolveUpdate: (messageId: string, accept: boolean) => void;
 }) {
@@ -187,7 +188,7 @@ const Message = memo(function Message({ message, progress, canStop, onOpenRefere
         borderRadius: "6px", bgcolor: "action.hover", whiteSpace: "pre-wrap", overflowWrap: "anywhere",
       }}>
         {message.content}
-        <MessageReferences references={references} onOpenReference={onOpenReference} afterText={!!message.content} />
+        <MessageReferences references={message.references} onOpenReference={onOpenReference} afterText={!!message.content} />
       </Box>
     );
   }
@@ -197,7 +198,7 @@ const Message = memo(function Message({ message, progress, canStop, onOpenRefere
       <AgentTurnActivity message={message} />
       {message.content && (
         <Box sx={{ color: message.error ? "error.main" : "text.primary" }}>
-          <AssistantText content={message.content} components={markdown} fileSummary={fileSummary} pending={message.pending} />
+          <AssistantText content={message.content} pending={message.pending} />
         </Box>
       )}
       {update && <Alert severity="info" variant="outlined" icon={false} sx={{ mt: 1.5 }}>
@@ -241,7 +242,7 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
 }) {
   const state = useAISession(session);
   const { messages, input, provider, currentId, conversations, details, connecting, configuring, loading, progress,
-    draftReferences, summaryDraft, videoSummary } = state;
+    draftReferences, draftInstruction, draftGenerateVideoTopics } = state;
   const changingAccount = useAccountTransitioning();
   const [message] = useAppMessage();
   const [available, setAvailable] = useState<ExternalAgentProvider[] | null>(null);
@@ -250,7 +251,7 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
   const [showHistory, setShowHistory] = useState(false);
   const [menuAnchor, setMenuAnchor] = useState<HTMLElement | null>(null);
   const [modelAnchor, setModelAnchor] = useState<HTMLElement | null>(null);
-  const [dialog, setDialog] = useState<"rename" | "remove" | "terminal" | "regenerate" | "course">();
+  const [dialog, setDialog] = useState<"rename" | "remove" | "terminal" | "course">();
   const [title, setTitle] = useState("");
   const [collapsedCourses, setCollapsedCourses] = useState(() => new Set<string>());
   const [courseToBind, setCourseToBind] = useState(UNBOUND_COURSE);
@@ -296,8 +297,6 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
     if (currentId) void session.setConversationCourse(currentId, courseId);
     else session.setDraftCourse(courseId);
   };
-  const fileSummary = current?.fileSummary;
-  const summaryOwner = videoSummary && summaryAccount(videoSummary.namespace);
   const returningToDraft = !!currentId && session.hasUnsentDraft();
   const navigationDisabled = state.historyLoading || changingAccount;
   const busy = loading || configuring || navigationDisabled || state.managingData;
@@ -334,32 +333,18 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
     option.value === "default" ? { ...option, label: "默认档位" } : option) ?? [];
   const selectedEffort = effortOptions.find(({ value }) => value === details?.effort);
   const effortLabel = selectedEffort?.label ?? "推理档位";
-  const externalSummaryReady = provider !== "canvas" && !!videoSummary && (videoSummary.saved
-    || messages.some(({ role, content, pending, error }) => role === "assistant" && !!content && !pending && !error));
   const timedVideoDraft = draftReferences.some((reference) => reference.kind === "video" && reference.timeMs != null);
-  const canSend = (!videoSummary || !!videoSummary.text || externalSummaryReady)
-    && (!!input.trim() || (!summaryDraft && !timedVideoDraft && draftReferences.length > 0));
-  const summaryNamespace = videoSummary?.namespace;
-  const summaryScopes = videoSummary?.scopes;
-  const summaryReferences = useMemo(() => summaryNamespace && summaryScopes ? videoSummaryReferences(summaryNamespace, summaryScopes) : undefined,
-    [summaryNamespace, summaryScopes]);
-  const firstAttachments = messages[0]?.role === "user" ? messages[0].references : undefined;
-  const summaryAttachments = useMemo(() => {
-    if (!summaryReferences?.size) return firstAttachments;
-    const existing = new Set(firstAttachments?.map(referenceAttachmentKey));
-    const missing = [...summaryReferences.values()].filter((reference) => !existing.has(referenceAttachmentKey(reference)));
-    return missing.length ? [...(firstAttachments ?? []), ...missing] : firstAttachments;
-  }, [firstAttachments, summaryReferences]);
+  const generateRecordingTopics = draftGenerateVideoTopics && recordingTopicKeys(draftReferences).length > 0;
+  const canSend = !!input.trim() || !!draftInstruction?.trim() || (!timedVideoDraft && draftReferences.length > 0);
   const knownReferences = useMemo(() => {
     const references = new Map<string, AgentReference>();
-    for (const reference of summaryAttachments ?? []) references.set(reference.id, reference);
     for (const item of messages) {
       for (const reference of item.references ?? []) {
         if (!references.has(reference.id)) references.set(reference.id, reference);
       }
     }
     return references;
-  }, [messages, summaryAttachments]);
+  }, [messages]);
   const openReference = useCallback((reference: AgentReference) => {
     if (reference.kind === "conversation") {
       if (session.getSnapshot().conversations.some(({ id }) => id === reference.conversationId)) {
@@ -381,20 +366,6 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
       return { windows, activeKey: key, visible: true };
     });
   }, [embedded, message, onVideoCitation]);
-  const summaryMarkdown = useMemo(() => {
-    if (!summaryScopes?.length) return undefined;
-    const markdown = videoSummaryMarkdownComponents(summaryScopes, summaryReferences?.size ? (_scope, key, seconds) => {
-      const recording = summaryReferences.get(key);
-      if (!recording) return;
-      openReference({ ...recording, timeMs: seconds * 1000 });
-    } : undefined);
-    const VideoCitation = markdown.a;
-    return {
-      ...replyMarkdown,
-      a: (props) => props.href?.startsWith("#ref=") && props.href
-        ? <ReferenceLink href={props.href}>{props.children}</ReferenceLink> : <VideoCitation {...props} />,
-    } satisfies Components;
-  }, [openReference, summaryReferences, summaryScopes]);
   const closeReference = (key: string) => setWorkspace((previous) => {
     const index = previous.windows.findIndex((window) => window.key === key);
     if (index === -1) return previous;
@@ -423,7 +394,7 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
   useEffect(() => {
     if (!currentId && provider !== "canvas" && !providerDisabled && !navigationDisabled
       && !state.connectionError && available?.includes(provider)) void session.prepare();
-  }, [available, currentId, navigationDisabled, provider, providerDisabled, state.connectionError, summaryDraft]);
+  }, [available, currentId, navigationDisabled, provider, providerDisabled, state.connectionError]);
   useLayoutEffect(() => {
     stickToBottom.current = true;
     setMenuAnchor(null);
@@ -454,23 +425,7 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
   const send = () => {
     if (busy || providerDisabled || !canSend) return;
     stickToBottom.current = true;
-    const modelIdentity = summaryDraft?.kind === "video" && provider === "canvas"
-      ? videoSummaryModelIdentity(config, state.canvasModelProfile) : undefined;
-    void session.send(input, modelIdentity);
-  };
-  const regenerate = (transcribeMissing: boolean) => {
-    if (!videoSummary || !summaryOwner || busy) return;
-    setDialog(undefined);
-    void session.startVideoSummary({ scopes: videoSummary.scopes, title: current?.title ?? videoSummary.title,
-      namespace: videoSummary.provider ? videoSummary.namespace
-        : withSummaryModelIdentity(videoSummary.namespace, videoSummaryModelIdentity(config, state.canvasModelProfile)),
-      provider: videoSummary.provider,
-      canvasModelProfile: state.canvasModelProfile,
-      userPrompt: messages.find(({ role }) => role === "user")?.content,
-      sessionKey: !videoSummary.provider || !videoSummary.saved ? videoSummary.key : undefined,
-      organization: videoSummary.organization, cleanUpPpt: config?.experimental_ppt_cleanup === true,
-      summaryOptions: videoSummaryOptions(config ?? undefined), generateTopics: config?.experimental_video_topics === true,
-      force: !videoSummary.provider || !!videoSummary.saved, transcribeMissing }, summaryOwner, { sidebar: embedded });
+    void session.send(input);
   };
   const changeInput = (event: React.ChangeEvent<HTMLTextAreaElement | HTMLInputElement>) => {
     const { value, selectionStart } = event.target;
@@ -593,13 +548,13 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
             </Tooltip>
             <Box sx={{ flex: 1, minWidth: 0 }}>
               <Typography variant="subtitle1" component="h1" fontWeight={650} noWrap>
-                {currentTitle ?? (summaryDraft?.kind === "file" ? "文件总结" : summaryDraft?.kind === "video" ? "课堂总结" : "新会话")}
+                {currentTitle ?? "新会话"}
               </Typography>
               {currentCourseLabel && <Typography variant="caption" color="text.secondary" display="block" title={currentCourseLabel} noWrap>
                 {currentCourseLabel}
               </Typography>}
             </Box>
-            {(currentId || videoSummary) && (
+            {currentId && (
               <Box sx={{ ...controlContentSx, color: "text.secondary", flexShrink: 0, px: 0.75 }}>
                 <AgentProviderIcon provider={provider} size={16} />
                 <Typography variant="caption" noWrap>{AGENT_NAMES[provider]}</Typography>
@@ -626,10 +581,6 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
                       <ListItemIcon><TerminalRoundedIcon fontSize="small" /></ListItemIcon>在终端继续
                     </MenuItem>
                   )}
-                  {videoSummary && summaryOwner && <MenuItem disabled={providerDisabled}
-                    onClick={() => { setMenuAnchor(null); setDialog("regenerate"); }}>
-                    重新生成总结
-                  </MenuItem>}
                   <MenuItem onClick={() => { setMenuAnchor(null); setTitle(current.title); setDialog("rename"); }}>
                     <ListItemIcon><EditOutlinedIcon fontSize="small" /></ListItemIcon>重命名会话
                   </MenuItem>
@@ -637,7 +588,7 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
                     <ListItemIcon><SchoolOutlinedIcon fontSize="small" /></ListItemIcon>设置会话课程
                   </MenuItem>
                   <MenuItem onClick={() => { setMenuAnchor(null); setDialog("remove"); }}>
-                    <ListItemIcon><DeleteOutlineRoundedIcon fontSize="small" /></ListItemIcon>{videoSummary || fileSummary ? "删除总结" : "从列表移除"}
+                    <ListItemIcon><DeleteOutlineRoundedIcon fontSize="small" /></ListItemIcon>从列表移除
                   </MenuItem>
                 </Menu>
               </>
@@ -665,30 +616,18 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
             {messages.length ? (
               <ReferenceContext.Provider value={{ references: knownReferences, open: openReference }}>
                 <Stack spacing={3} sx={{ maxWidth: chatWidth, mx: "auto" }}>
-                  {videoSummary && <Stack spacing={0.75} sx={{ pb: 1, borderBottom: 1, borderColor: "divider" }}>
-                    <Typography variant="caption" color="text.secondary">课堂总结 · {AGENT_NAMES[provider]}</Typography>
-                    {messages[0].role !== "user" && <MessageReferences references={summaryAttachments} onOpenReference={openReference} />}
-                    <VideoSummarySources sources={videoSummary.sources} legacyCoverage={videoSummary.coverage} />
-                    {videoSummary.cacheNotice && <Typography variant="caption" color="text.secondary">{videoSummary.cacheNotice}</Typography>}
-                  </Stack>}
-                  {messages.map((item, index) => <Message key={item.id} message={item} progress={item.pending ? progress : undefined}
-                    canStop={!!item.pending && state.canStop} onOpenReference={openReference} markdown={summaryMarkdown} fileSummary={!!fileSummary}
-                    references={index === 0 ? summaryAttachments : undefined}
+                  {messages.map((item) => <Message key={item.id} message={item} progress={item.pending ? progress : undefined}
+                    canStop={!!item.pending && state.canStop} onOpenReference={openReference}
                     proposedCourseName={knownCourses.get(String(item.conversationUpdate?.courseId))?.name}
                     changesDisabled={busy || connecting} onResolveUpdate={session.resolveConversationUpdate} />)}
-                  {videoSummary && (lastReply?.error || lastReply?.stopped) && !videoSummary.saved && summaryOwner && <Button size="small" disabled={busy || providerDisabled}
-                    onClick={() => setDialog("regenerate")} sx={{ alignSelf: "flex-start" }}>重试总结</Button>}
-                  {fileSummary && failedPrompt && (failedPrompt === messages[0] || failedPrompt.content === fileSummaryOpening)
-                    && <Button size="small" disabled={busy || providerDisabled}
-                      onClick={() => void session.send(failedPrompt.content)} sx={{ alignSelf: "flex-start" }}>重试总结</Button>}
-                  {failedPrompt && canChangeModel && !providerDisabled && (!videoSummary || videoSummary.saved) && (
+                  {failedPrompt && canChangeModel && !providerDisabled && (
                     <Button size="small" disabled={busy} onClick={changeModelAndRetry} sx={{ alignSelf: "flex-start" }}>
                       换模型重试
                     </Button>
                   )}
                 </Stack>
               </ReferenceContext.Provider>
-            ) : !summaryDraft && (
+            ) : (
               <Stack justifyContent="center" sx={{ minHeight: "100%", mx: "auto", maxWidth: 460, px: { xs: 1, sm: 2 } }}>
                 <Typography component="h2" variant="h5" fontWeight={650} sx={{ mb: 2 }}>想了解哪些课程或作业？</Typography>
                 <Stack sx={{ "& > :first-of-type": { borderTop: 1, borderColor: "divider" } }}>
@@ -706,9 +645,9 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
           <Box component="form" onSubmit={(event) => { event.preventDefault(); send(); }} sx={{
             px: { xs: 0, md: 3 }, pt: 1,
           }}>
-            {!currentId && !videoSummary && <Box sx={{ maxWidth: chatWidth, mx: "auto", mb: 0.5 }}>
+            {!currentId && <Box sx={{ maxWidth: chatWidth, mx: "auto", mb: 0.5 }}>
               <Select input={<InputBase />} inputProps={{ "aria-label": "Agent" }} MenuProps={{ disableScrollLock: embedded }}
-                value={provider} disabled={busy || (connecting && !summaryDraft)} sx={draftAgentSelectSx}
+                value={provider} disabled={busy || connecting} sx={draftAgentSelectSx}
                 renderValue={(value) => <Box component="span" sx={controlContentSx}>
                   <AgentProviderIcon provider={value} size={16} />{AGENT_NAMES[value]}
                 </Box>}
@@ -744,6 +683,27 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
                   label={reference.label} title={reference.label} sx={{ maxWidth: "100%", borderRadius: "4px", height: 22 }} onClick={() => openReference(reference)}
                   onDelete={() => session.removeDraftReference(reference.id)} />)}
               </Stack>}
+              {(draftInstruction !== undefined || generateRecordingTopics) && (
+                <Stack spacing={0.25} px={0.5}>
+                  {draftInstruction !== undefined && <Stack direction="row" alignItems="flex-start" spacing={0.5}>
+                    <Box component="details" sx={{ flex: 1, minWidth: 0 }}>
+                      <Typography component="summary" variant="caption" color="text.secondary" sx={{ cursor: "pointer", py: 0.5 }}>
+                        {draftInstruction.trim() ? "已附加课堂总结提示词 · 随消息发送" : "课堂总结提示词 · 当前为空"}
+                      </Typography>
+                      <TextField size="small" multiline minRows={2} maxRows={5} fullWidth disabled={busy}
+                        value={draftInstruction} slotProps={{ htmlInput: { "aria-label": "本次课堂总结提示词" } }}
+                        onChange={(event) => session.update({ draftInstruction: event.target.value })} />
+                    </Box>
+                    <IconButton type="button" size="small" aria-label="移除课堂总结提示词" disabled={busy}
+                      onClick={() => session.update({ draftInstruction: undefined })} sx={{ p: 0.25 }}>
+                      <CloseRoundedIcon fontSize="small" />
+                    </IconButton>
+                  </Stack>}
+                  {generateRecordingTopics && <Chip label="为所附录像生成课堂主题" size="small" variant="outlined"
+                    sx={{ alignSelf: "flex-start", borderRadius: "4px", maxWidth: "100%" }} disabled={busy}
+                    onDelete={() => session.update({ draftGenerateVideoTopics: false })} />}
+                </Stack>
+              )}
               <InputBase
                 inputRef={composerRef}
                 value={input} onChange={changeInput}
@@ -769,14 +729,7 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
                 placeholder={timedVideoDraft ? "想问这个时间点附近的什么？" : "描述你的需求，@ 引用资料，$ 引用会话"}
                 inputProps={{ "aria-label": "消息" }}
               />
-              {summaryDraft && <SummaryDraftControls draft={summaryDraft} provider={provider} onChange={session.setVideoSummaryDraftOptions} />}
               <Stack direction="row" flexWrap="wrap" alignItems="center" gap={0.5}>
-                {fileSummary && !busy && <Stack direction="row" flexWrap="wrap" gap={0.5} sx={{ width: "100%" }}>
-                  {fileSummarySuggestions.map((suggestion) => (
-                    <Chip key={suggestion} size="small" variant="outlined" label={suggestion}
-                      onClick={() => { session.update({ input: suggestion }); composerRef.current?.focus(); }} />
-                  ))}
-                </Stack>}
                 <Tooltip title="添加引用（@）">
                   <span><IconButton size="small" aria-label="添加引用" disabled={busy} onClick={() => setReferencePicker({ kind: "canvas", query: "" })}>
                     <AttachFileRoundedIcon fontSize="small" />
@@ -906,28 +859,17 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
         )}
         {dialog === "remove" && current && (
           <>
-            <DialogTitle>{videoSummary || fileSummary ? "删除总结和追问" : "从列表移除会话"}</DialogTitle>
+            <DialogTitle>从列表移除会话</DialogTitle>
             <DialogContent>
               <Typography>{current.title}</Typography>
               {current.nativeSessionId && <Typography variant="body2" color="text.secondary">原生 CLI 会话会保留。</Typography>}
             </DialogContent>
             <DialogActions>
               <Button onClick={() => setDialog(undefined)}>取消</Button>
-              <Button color="error" onClick={() => { void session.removeConversation(current.id); setDialog(undefined); }}>{videoSummary || fileSummary ? "删除" : "移除"}</Button>
+              <Button color="error" onClick={() => { void session.removeConversation(current.id); setDialog(undefined); }}>移除</Button>
             </DialogActions>
           </>
         )}
-        {dialog === "regenerate" && videoSummary && <>
-          <DialogTitle>重新生成课堂总结</DialogTitle>
-          <DialogContent><Typography variant="body2">{videoSummary.provider
-            ? "使用当前 Agent 重新读取所选小节，生成一条独立的总结会话。"
-            : "重新读取原来选择的小节，并使用当前模型和总结设置。新结果会替换这条会话的总结与追问记录。"}</Typography></DialogContent>
-          <DialogActions sx={{ flexWrap: "wrap" }}>
-            <Button onClick={() => setDialog(undefined)}>取消</Button>
-            <Button onClick={() => regenerate(false)}>仅用现有资料</Button>
-            <Button variant="contained" onClick={() => regenerate(true)}>缺少字幕时转录后总结</Button>
-          </DialogActions>
-        </>}
         {dialog === "terminal" && details && (
           <>
             <DialogTitle>在终端继续</DialogTitle>

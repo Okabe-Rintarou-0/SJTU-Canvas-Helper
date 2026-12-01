@@ -1159,8 +1159,6 @@ impl App {
         if config.proxy_port == 0 {
             return Err(AppError::VideoDownloadError("播放代理端口必须为 1–65535 之间的整数，请前往「设置 → 高级与实验 → 播放代理端口」修改".into()));
         }
-        crate::model::VideoSummaryOptions { prompt: config.video_summary_prompt.clone(),
-            context_tokens: config.video_summary_context_tokens, output_tokens: config.video_summary_output_tokens }.validate()?;
         let _agent_account = crate::external_agent::ACCOUNT_CHANGE.write().await;
         let agent_account_changed = {
             let previous = self.config.read().await;
@@ -1211,10 +1209,6 @@ impl App {
         self.client.llm_snapshot().await
     }
 
-    pub async fn explain_file(&self, file: &File) -> Result<String> {
-        self.client.explain_file(file).await
-    }
-
     pub(crate) async fn read_reference_file(
         &self,
         file_id: i64,
@@ -1225,34 +1219,6 @@ impl App {
             else { self.get_reference_file(file_id, course_id).await? };
         let text = self.client.read_file_content(&file).await?;
         Ok((file, text))
-    }
-
-    pub async fn chat_with_file(&self, file: &File, messages: &[LLMChatMessage]) -> Result<String> {
-        self.client.chat_with_file(file, messages).await
-    }
-
-    pub async fn chat_with_file_stream(
-        &self,
-        file: &File,
-        messages: &[LLMChatMessage],
-        on_chunk: &mut (dyn FnMut(String) + Send),
-    ) -> Result<String> {
-        self.client.chat_with_file_stream(file, messages, on_chunk).await
-    }
-
-    pub async fn summarize_subtitle(&self, canvas_course_id: i64) -> Result<String> {
-        self.client.summarize_subtitle(canvas_course_id).await
-    }
-
-    pub async fn chat_with_subtitle_stream(
-        &self,
-        canvas_course_id: i64,
-        messages: &[LLMChatMessage],
-        on_chunk: &mut (dyn FnMut(String) + Send),
-    ) -> Result<String> {
-        self.client
-            .chat_with_subtitle_stream(canvas_course_id, messages, on_chunk)
-            .await
     }
 
     pub fn check_path(path: &str) -> bool {

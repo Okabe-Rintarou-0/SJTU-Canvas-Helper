@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::{Arc, Mutex},
+};
 
 use rig::{
     completion::ToolDefinition,
@@ -10,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub(crate) const METADATA_TOOL: &str = "propose_conversation_update";
+pub(crate) const RECORDING_TOPICS_TOOL: &str = "propose_recording_topics";
 const INVALID: &str = "Invalid app presentation tool arguments.";
 
 pub(crate) const INSTRUCTIONS: &str = concat!(
@@ -78,10 +82,44 @@ pub(crate) struct ConversationUpdate {
 pub(crate) struct TurnArtifacts {
     #[serde(skip_serializing_if = "Option::is_none")]
     update: Option<ConversationUpdate>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    recording_topics: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct TurnTools(Arc<Mutex<TurnArtifacts>>);
+pub(crate) struct TurnTools {
+    artifacts: Arc<Mutex<TurnArtifacts>>,
+    recording_keys: Arc<HashSet<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordingTopicsArgs {
+    topics: Vec<RecordingTopic>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RecordingTopic {
+    recording_key: String,
+    topic: String,
+}
+
+pub(crate) fn recording_topics_definition() -> Tool {
+    let schema = json!({"type":"object", "required":["topics"], "additionalProperties":false, "properties":{
+        "topics":{"type":"array", "minItems":1, "items":{
+            "type":"object", "required":["recordingKey","topic"], "additionalProperties":false, "properties":{
+                "recordingKey":{"type":"string", "description":"Exact recording_key of an attached recording"},
+                "topic":{"type":"string", "minLength":1, "maxLength":24}
+            }
+        }}
+    }});
+    Tool::new(
+        RECORDING_TOPICS_TOOL,
+        "Propose short plain-text topics for recordings attached to a request that asks for classroom topics. Base each topic on material you actually read for that recording. Omit recordings without adequate evidence. This only submits a proposal to the app.",
+        schema.as_object().expect("tool schema").clone(),
+    ).with_annotations(ToolAnnotations::from_raw(None, Some(true), Some(false), Some(false), Some(false)))
+}
 
 pub(crate) fn definition() -> Tool {
     let schema = json!({"type":"object", "additionalProperties":false, "properties":{
@@ -105,6 +143,48 @@ fn plain_title(value: &str) -> bool {
 }
 
 impl TurnTools {
+    pub(crate) async fn for_request(recording_keys: Option<Vec<String>>) -> Self {
+        let mut turn = Self::default();
+        if let Some(keys) = recording_keys.filter(|keys| !keys.is_empty()) {
+            if crate::APP.get_config().await.experimental_video_topics {
+                turn.recording_keys = Arc::new(keys.into_iter().collect());
+            }
+        }
+        turn
+    }
+
+    pub(crate) fn propose_recording_topics(
+        &self,
+        args: &str,
+    ) -> Result<&'static str, &'static str> {
+        if self.recording_keys.is_empty() {
+            return Err("The app did not authorize classroom topics for this reply.");
+        }
+        if args.len() > 32_768 {
+            return Err(INVALID);
+        }
+        let args: RecordingTopicsArgs = serde_json::from_str(args).map_err(|_| INVALID)?;
+        if args.topics.is_empty() {
+            return Err(INVALID);
+        }
+        let mut proposals = BTreeMap::new();
+        for item in args.topics {
+            if !self.recording_keys.contains(&item.recording_key) {
+                return Err("Only propose topics for recordings authorized on this reply.");
+            }
+            let topic = crate::client::subtitle_proofread::valid_topic(&item.topic)
+                .filter(|topic| plain_title(topic))
+                .ok_or(INVALID)?;
+            proposals.insert(item.recording_key, topic);
+        }
+        self.artifacts
+            .lock()
+            .expect("presentation state")
+            .recording_topics
+            .extend(proposals);
+        Ok("Recording topic proposals received for this reply.")
+    }
+
     pub(crate) async fn call(&self, args: &str) -> Result<&'static str, &'static str> {
         if args.len() > 32_768 {
             return Err(INVALID);
@@ -134,7 +214,7 @@ impl TurnTools {
                 return Err("Choose a Canvas course available to the current account.");
             }
         }
-        let mut artifacts = self.0.lock().expect("presentation state");
+        let mut artifacts = self.artifacts.lock().expect("presentation state");
         let proposal = artifacts
             .update
             .get_or_insert_with(ConversationUpdate::default);
@@ -149,14 +229,18 @@ impl TurnTools {
     }
 
     pub(crate) fn artifacts(&self) -> TurnArtifacts {
-        self.0.lock().expect("presentation state").clone()
+        self.artifacts.lock().expect("presentation state").clone()
     }
 
-    pub(super) fn built_in_tool(&self) -> Box<dyn ToolDyn> {
-        Box::new(PresentationTool {
-            schema: definition(),
-            turn: self.clone(),
-        })
+    pub(super) fn built_in_tools(&self) -> impl Iterator<Item = Box<dyn ToolDyn>> + '_ {
+        std::iter::once(definition())
+            .chain((!self.recording_keys.is_empty()).then(recording_topics_definition))
+            .map(|schema| {
+                Box::new(PresentationTool {
+                    schema,
+                    turn: self.clone(),
+                }) as Box<dyn ToolDyn>
+            })
     }
 }
 
@@ -187,13 +271,44 @@ impl ToolDyn for PresentationTool {
 
     fn call(&self, args: String) -> WasmBoxedFuture<'_, Result<String, ToolError>> {
         Box::pin(async move {
-            self.turn
-                .call(&args)
-                .await
-                .map(str::to_owned)
-                .map_err(|message| {
-                    ToolError::ToolCallError(Box::new(std::io::Error::other(message)))
-                })
+            let result = if self.schema.name == RECORDING_TOPICS_TOOL {
+                self.turn.propose_recording_topics(&args)
+            } else {
+                self.turn.call(&args).await
+            };
+            result.map(str::to_owned).map_err(|message| {
+                ToolError::ToolCallError(Box::new(std::io::Error::other(message)))
+            })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recording_topic_proposals_are_scoped_and_staged() {
+        let turn = TurnTools {
+            recording_keys: Arc::new(HashSet::from(["canvas:allowed".to_owned()])),
+            ..Default::default()
+        };
+        let valid = json!({"recordingKey":"canvas:allowed", "topic":"语法分析"});
+        let args = |topics| json!({"topics":topics}).to_string();
+        assert!(TurnTools::default()
+            .propose_recording_topics(&args(vec![valid.clone()]))
+            .is_err());
+        assert!(turn
+            .propose_recording_topics(&args(vec![
+                valid.clone(),
+                json!({"recordingKey":"canvas:other","topic":"无关"})
+            ]))
+            .is_err());
+        assert!(turn.artifacts().recording_topics.is_empty());
+        assert!(turn.propose_recording_topics(&args(vec![valid])).is_ok());
+        assert_eq!(
+            json!(turn.artifacts())["recordingTopics"],
+            json!({"canvas:allowed":"语法分析"})
+        );
     }
 }

@@ -1,7 +1,5 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashMap;
-mod video_summary;
-pub use video_summary::*;
 mod subtitle_proofread;
 pub use subtitle_proofread::*;
 
@@ -195,12 +193,8 @@ pub struct AppConfig {
     pub llm_api_keys: Vec<LlmApiKeyEntry>,
     #[serde(default)]
     pub llm_active_api_key: String,
-    #[serde(default = "default_video_summary_prompt")]
-    pub video_summary_prompt: String,
-    #[serde(default = "default_video_context_tokens")]
-    pub video_summary_context_tokens: u32,
-    #[serde(default = "default_video_output_tokens")]
-    pub video_summary_output_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_summary_prompt: Option<String>,
     #[serde(default)]
     pub ja_auth_cookie: String,
     #[serde(default)]
@@ -287,9 +281,7 @@ impl Default for AppConfig {
             debug_mode: Default::default(),
             llm_api_keys: Default::default(),
             llm_active_api_key: Default::default(),
-            video_summary_prompt: default_video_summary_prompt(),
-            video_summary_context_tokens: default_video_context_tokens(),
-            video_summary_output_tokens: default_video_output_tokens(),
+            video_summary_prompt: None,
         }
     }
 }
@@ -405,24 +397,6 @@ pub struct CourseMembership {
 pub struct LLMChatMessage {
     pub role: String,
     pub content: String,
-}
-
-#[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FileChatStreamChunkPayload {
-    pub request_id: String,
-    pub chunk: String,
-}
-
-#[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FileChatStreamDonePayload {
-    pub request_id: String,
-    pub content: String,
-}
-
-#[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FileChatStreamErrorPayload {
-    pub request_id: String,
-    pub error: String,
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
