@@ -157,16 +157,24 @@ impl Provider {
 }
 
 pub(super) fn configure_claude(command: &mut Command, config_dir: &Path) -> Result<(), String> {
+    let env = |name| std::env::var(name).unwrap_or_default();
+    apply_claude_environment(command, config_dir, &env("ANTHROPIC_BASE_URL"),
+        &env("ANTHROPIC_API_KEY"), &env("ANTHROPIC_AUTH_TOKEN"))
+}
+
+pub(super) fn apply_claude_environment(
+    command: &mut Command,
+    config_dir: &Path,
+    base_url: &str,
+    api_key: &str,
+    auth_token: &str,
+) -> Result<(), String> {
     const BASE_URL: &str = "ANTHROPIC_BASE_URL";
     const API_KEY: &str = "ANTHROPIC_API_KEY";
     const AUTH_TOKEN: &str = "ANTHROPIC_AUTH_TOKEN";
     const CONSOLE_URL: &str = "https://api.anthropic.com";
 
-    let env = |name| std::env::var(name).unwrap_or_default();
-    let base_url = env(BASE_URL);
     let base_url = base_url.trim().trim_end_matches('/');
-    let api_key = env(API_KEY);
-    let auth_token = env(AUTH_TOKEN);
     let (base_url, credential_name, credential) = if base_url.is_empty() || base_url == CONSOLE_URL {
         (CONSOLE_URL, API_KEY, api_key.trim())
     } else {

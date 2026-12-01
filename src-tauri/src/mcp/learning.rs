@@ -82,6 +82,32 @@ impl VideoMaterialArgs {
     }
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn timeline_tool_validates_scope_and_bounds_before_fetching_materials() {
+    use serde_json::json;
+
+    let timeline = |arguments: Value| serde_json::from_value::<VideoMaterialArgs>(arguments).unwrap();
+    let all = timeline(json!({"course_id": 42, "recording_key": "canvas:demo"}));
+    assert!(matches!(all.course.scope(), Ok(VideoCourseScope::Canvas(42))));
+    assert!(all.time_window().unwrap().is_none());
+    let segment = timeline(json!({
+        "teaching_class_id": 42, "recording_key": "videoSpace:demo", "end_ms": 9000, "offset": 4,
+    }));
+    assert!(matches!(segment.course.scope(), Ok(VideoCourseScope::VideoSpace(42))));
+    assert_eq!(segment.time_window().unwrap(), Some(0..=9000));
+    assert_eq!(segment.offset, 4);
+    for input in [
+        json!({"course_id": 42, "teaching_class_id": 42, "recording_key": "canvas:demo"}),
+        json!({"course_id": 0, "recording_key": "canvas:demo"}),
+        json!({"course_id": 42, "recording_key": "canvas:demo", "start_ms": 9000, "end_ms": 8000}),
+    ] {
+        let tool = built_in_tools().find(|tool| tool.name() == "get_course_video_timeline").unwrap();
+        assert_eq!(tool.definition(String::new()).await.name, "get_course_video_timeline");
+        assert!(tool.call(input.to_string()).await.is_err());
+    }
+}
+
 pub(super) async fn subtitles(
     args: VideoMaterialArgs,
     transcribe: bool,

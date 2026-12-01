@@ -320,6 +320,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tool_results_link_to_the_same_course_resources_as_the_picker() {
+        let input = json!({"course_id": 12});
+        for (tool, output, kind, label) in [
+            ("list_course_files", json!([{"id": 7, "display_name": "Sample notes.pdf"}]), "file", "Sample notes.pdf"),
+            ("list_course_assignments", json!([{"id": 8, "name": "Sample design"}]), "assignment", "Sample design"),
+            ("list_discussion_topics", json!([{"id": 9, "title": "Sample review"}]), "discussion", "Sample review"),
+            ("get_course_syllabus", json!({"course_name": "Sample course"}), "syllabus", "Sample course · 教学大纲"),
+        ] {
+            let mut text = output.to_string();
+            let refs = serde_json::to_value(annotate_text(tool, &input, &mut text)).unwrap();
+            assert_eq!(refs.as_array().unwrap().len(), 1);
+            assert_eq!(refs[0]["kind"], kind);
+            assert_eq!(refs[0]["courseId"], 12);
+            assert_eq!(refs[0]["label"], label);
+            let annotated: Value = serde_json::from_str(&text).unwrap();
+            let item = if annotated.is_array() { &annotated[0] } else { &annotated };
+            assert_eq!(item["ref_id"], refs[0]["id"]);
+        }
+
+        let mut listing = json!([{"id": 7, "display_name": "Sample notes.pdf"}, {"id": -1}]);
+        let listed = annotate("list_course_files", &input, &mut listing);
+        assert_eq!(listed.len(), 1);
+        assert!(listing[1].get("ref_id").is_none());
+        let mut file = json!({"file_id": 7, "display_name": "Sample notes.pdf"});
+        annotate("read_course_file", &input, &mut file);
+        assert_eq!(listing[0]["ref_id"], file["ref_id"]);
+        let mut module = json!({"file_id": 7, "display_name": "Sample notes.pdf"});
+        annotate("read_course_file", &json!({"course_id": 12, "module_item": true}), &mut module);
+        assert_ne!(file["ref_id"], module["ref_id"]);
+
+        let mut invalid = "Not a structured Canvas response".to_owned();
+        assert!(annotate_text("read_course_file", &input, &mut invalid).is_empty());
+        assert_eq!(invalid, "Not a structured Canvas response");
+    }
+
+    #[test]
     fn video_tools_share_a_recording_reference_and_keep_timestamp_units() {
         let input = json!({"course_id": 12});
         let mut recordings = json!([{"recording_key": "canvas:recording", "title": "录像"}]);

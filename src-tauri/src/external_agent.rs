@@ -28,6 +28,8 @@ mod progress;
 mod provider;
 mod provider_errors;
 mod subagent;
+#[cfg(test)]
+mod protocol_tests;
 use catalog::{AcpTextBoundary, AgentDetails, Catalog, OptionKind, ReplayMessage};
 use progress::{Activity, PlanStep, TurnProgress};
 pub(crate) use provider::Provider;
@@ -594,10 +596,14 @@ impl SpawnedAgent {
                 command.env(MCP_BEARER_ENV, token);
             }
         }
+        Self::spawn(command, provider, &cwd)
+    }
+
+    fn spawn(mut command: Command, provider: Provider, cwd: &Path) -> Result<Self, String> {
         #[cfg(windows)]
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
         let mut process = command
-            .current_dir(&cwd)
+            .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(if provider == Provider::OpenCode {
@@ -638,7 +644,6 @@ struct Connection {
 
 impl Connection {
     async fn open(session: &Session) -> Result<Self, String> {
-        let cwd = session.cwd();
         let mcp = mcp::start_agent_mcp(session.closed.child_token())
             .await
             .map_err(io_error)?;
@@ -649,6 +654,11 @@ impl Connection {
             Some(&mcp.token),
         )
         .await?;
+        Self::initialize(session, agent, mcp).await
+    }
+
+    async fn initialize(session: &Session, agent: SpawnedAgent, mcp: AgentMcp) -> Result<Self, String> {
+        let cwd = session.cwd();
         let mut connection = Self {
             provider: session.provider,
             agent,
