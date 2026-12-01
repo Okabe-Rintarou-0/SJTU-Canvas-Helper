@@ -171,6 +171,9 @@ it("renders a completed Mermaid block and leaves its source accessible", async (
   fireEvent.click(screen.getByRole("button", { name: "放大图表" }));
   const preview = await screen.findByRole("dialog", { name: "Mermaid 图表预览" });
   expect(within(preview).getByRole("img", { name: "Mermaid 图表" })).toHaveAttribute("src", image);
+  fireEvent.click(within(preview).getByRole("button", { name: "缩小预览" }));
+  expect(within(preview).getByText("75%")).toBeVisible();
+  fireEvent.click(within(preview).getByRole("button", { name: "适应窗口" }));
   fireEvent.click(within(preview).getByRole("button", { name: "放大预览" }));
   expect(within(preview).getByText("125%")).toBeVisible();
   fireEvent.click(within(preview).getByRole("button", { name: "关闭图表" }));
