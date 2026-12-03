@@ -31,12 +31,11 @@ tracing-subscriber = "0.3"
 select = "0.6.0"
 md-5 = "0.10.6"
 base64 = "0.22.0"
-warp = "0.3.6"
 regex = "1.12.2"
 chrono = "0.4.42"
 bytes = "1.9"
 bardecoder = "0.5.0"
-image = "0.24"
+image = { version = "0.24", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff", "ico", "pnm", "tga", "qoi"] }
 printpdf = { version = "0.8.2", features = ["jpeg"] }
 async-trait = "0.1.88"
 pdf-extract = "0.10.0"
@@ -82,3 +81,9 @@ injectorpp = "0.4.0"
 [dev-dependencies]
 httpmock = "0.7"
 tauri = { version = "2", features = ["test"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = "s"
