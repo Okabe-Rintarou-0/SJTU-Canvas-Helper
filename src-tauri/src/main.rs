@@ -329,9 +329,26 @@ fn file_preview_label(preview_id: uuid::Uuid) -> String {
 
 const PREVIEW_SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 const PREVIEW_PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+const PREVIEW_LINK_SCRIPT: &str = include_str!("canvas_preview_links.js");
 
 fn allow_preview_navigation(url: &tauri::Url, app_url: &tauri::Url) -> bool {
     matches!(url.scheme(), "https" | "http") && url.origin() != app_url.origin()
+}
+
+fn open_preview_link<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    url: &tauri::Url,
+    app_url: &tauri::Url,
+) -> tauri::webview::NewWindowResponse<R> {
+    use tauri_plugin_shell::ShellExt;
+
+    if allow_preview_navigation(url, app_url) {
+        #[allow(deprecated)]
+        if let Err(error) = app.shell().open(url.as_str(), None) {
+            tracing::warn!("Could not open Canvas preview link: {error}");
+        }
+    }
+    tauri::webview::NewWindowResponse::Deny
 }
 
 fn is_loaded_preview_page(event: tauri::webview::PageLoadEvent, url: &tauri::Url) -> bool {
@@ -347,7 +364,7 @@ async fn get_file_preview_url(file_id: i64) -> Result<String> {
 
 #[tauri::command]
 async fn open_file_preview_window(
-    app: tauri::AppHandle,
+    webview: Webview,
     file_id: i64,
     title: String,
 ) -> Result<()> {
@@ -356,12 +373,19 @@ async fn open_file_preview_window(
         .parse()
         .map_err(|error| AppError::FilePreview(format!("Invalid preview URL: {error}")))?;
     let label = format!("file-preview-{}", uuid::Uuid::new_v4());
+    let app_url = webview
+        .url()
+        .map_err(|error| AppError::FilePreview(error.to_string()))?;
+    let app = webview.app_handle();
+    let browser = app.clone();
 
-    tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::External(url))
+    tauri::WebviewWindowBuilder::new(app, label, tauri::WebviewUrl::External(url))
         .title(title)
         .inner_size(1280.0, 820.0)
         .min_inner_size(720.0, 480.0)
         .center()
+        .initialization_script_for_all_frames(format!("({PREVIEW_LINK_SCRIPT})(true);"))
+        .on_new_window(move |url, _| open_preview_link(&browser, &url, &app_url))
         .build()
         .map_err(|error| AppError::FilePreview(error.to_string()))?;
     Ok(())
@@ -397,6 +421,8 @@ async fn mount_embedded_file_preview<R: Runtime>(
     let app_url = webview
         .url()
         .map_err(|error| AppError::FilePreview(error.to_string()))?;
+    let navigation_app_url = app_url.clone();
+    let browser = webview.app_handle().clone();
     let (page_loaded, finished) = tokio::sync::oneshot::channel();
     let page_loaded = std::sync::Mutex::new(Some(page_loaded));
     let builder = tauri::webview::WebviewBuilder::new(
@@ -404,7 +430,9 @@ async fn mount_embedded_file_preview<R: Runtime>(
         tauri::WebviewUrl::External(url),
     )
     .focused(false)
-    .on_navigation(move |url| allow_preview_navigation(url, &app_url))
+    .initialization_script_for_all_frames(format!("({PREVIEW_LINK_SCRIPT})(true);"))
+    .on_navigation(move |url| allow_preview_navigation(url, &navigation_app_url))
+    .on_new_window(move |url, _| open_preview_link(&browser, &url, &app_url))
     .on_page_load(move |_, payload| {
         if is_loaded_preview_page(payload.event(), payload.url()) {
             if let Some(sender) = page_loaded.lock().ok().and_then(|mut sender| sender.take()) {
@@ -1281,6 +1309,11 @@ async fn main() -> Result<()> {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_process::init())
+        .plugin(
+            tauri::plugin::Builder::<_, ()>::new("canvas-preview-links")
+                .js_init_script_on_all_frames(format!("({PREVIEW_LINK_SCRIPT})(false);"))
+                .build(),
+        )
         .invoke_handler(tauri::generate_handler![
             app_data,
             read_log_content,

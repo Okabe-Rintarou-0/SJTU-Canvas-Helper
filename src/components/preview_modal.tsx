@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { open as openExternal } from "@tauri-apps/plugin-shell";
 import DocViewer, { type IDocument } from "@cyntler/react-doc-viewer";
 import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
 import InsertDriveFileRoundedIcon from "@mui/icons-material/InsertDriveFileRounded";
@@ -15,7 +16,7 @@ import {
   Typography,
 } from "@mui/material";
 import { alpha, useTheme } from "@mui/material/styles";
-import { CSSProperties, ReactNode, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { CSSProperties, ReactNode, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { File } from "../lib/model";
 import { configStore } from "../lib/store";
@@ -160,6 +161,15 @@ export function FilePreviewContent({ files, bodyStyle, active = true }: { files:
   return <PreviewDialog key={key} compact open={active} files={files} bodyStyle={bodyStyle} />;
 }
 
+function isPreviewFrame(source: Window | null, preview: Window): boolean {
+  // The document service can put the actual viewer in a nested cross-origin frame.
+  while (source && source !== window && source.parent !== source) {
+    if (source === preview) return true;
+    source = source.parent;
+  }
+  return false;
+}
+
 function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodyStyle, compact = false }: PreviewModalProps & { compact?: boolean }) {
   const theme = useTheme();
   const primaryFile = files[0];
@@ -167,6 +177,7 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
   const onlineFile = preferredMode !== "inline" && files.length === 1 && isCanvasPreview(primaryFile) ? primaryFile : undefined;
   const [windowError, setWindowError] = useState("");
   const [canvasSlot, setCanvasSlot] = useState<HTMLDivElement | null>(null);
+  const canvasFrame = useRef<HTMLIFrameElement>(null);
   const [attempt, setAttempt] = useState<PreviewAttempt>(() => ({
     mode: onlineFile && (preferredMode === "canvas" || preferredMode === undefined && /\.doc$/i.test(onlineFile.display_name)) ? "canvas" : "local",
     failed: [],
@@ -194,10 +205,35 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
     if (!open || !showCanvas || !onlineFile) return;
     let active = true;
     if (compact) {
+      const onPreviewMessage = (event: MessageEvent) => {
+        const preview = canvasFrame.current?.contentWindow;
+        const source = event.source as Window | null;
+        if (!preview || !source || !/^https?:\/\//.test(event.origin) ||
+            !isPreviewFrame(source, preview)) return;
+
+        if (event.data?.type === "canvas-preview-links:ready") {
+          source.postMessage({ type: "canvas-preview-links:enable" }, event.origin);
+        } else if (event.data?.type === "canvas-preview-links:open" &&
+                   navigator.userActivation?.isActive && typeof event.data.url === "string") {
+          let url: URL;
+          try {
+            url = new URL(event.data.url);
+          } catch {
+            return;
+          }
+          if (/^https?:$/.test(url.protocol) && url.origin !== window.location.origin) {
+            void openExternal(url.href).catch((error) => console.warn("Could not open Canvas preview link", error));
+          }
+        }
+      };
+      window.addEventListener("message", onPreviewMessage);
       void invoke<string>("get_file_preview_url", { fileId: onlineFile.id }).then((canvasUrl) => {
         if (active) setLoaded({ attempt, docs: [], canvasUrl });
       }).catch(() => { if (active) fail("canvas"); });
-      return () => { active = false; };
+      return () => {
+        active = false;
+        window.removeEventListener("message", onPreviewMessage);
+      };
     }
     if (!canvasSlot) return;
     const canvas = mountCanvasPreview(onlineFile, canvasSlot);
@@ -251,9 +287,9 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
               : "正在准备预览…"}
         </Typography>
       </Stack>
-    ) : showCanvas && compact && loaded?.canvasUrl ? (
+    ) : open && showCanvas && compact && loaded?.canvasUrl ? (
       <Box component="iframe" title={`Canvas 在线预览：${onlineFile?.display_name ?? ""}`}
-        src={loaded.canvasUrl} referrerPolicy="no-referrer" sx={{ flex: 1, minHeight: 0, width: "100%", border: 0 }} />
+        ref={canvasFrame} src={loaded.canvasUrl} referrerPolicy="no-referrer" sx={{ flex: 1, minHeight: 0, width: "100%", border: 0 }} />
     ) : docs?.length ? (
       <PreviewErrorContext.Provider value={failLocal}>
         <DocViewer
