@@ -1,4 +1,3 @@
-import PDFMerger from "pdf-merger-js/browser";
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { open } from "@tauri-apps/plugin-shell";
@@ -14,6 +13,7 @@ export function enqueuePDFMerge(files: File[], name: string, course?: DownloadCo
     locks: ["pdf-merger"], stage: "准备合并",
     dispose: () => { if (resultUrl) URL.revokeObjectURL(resultUrl); },
     run: async ({ update, setSave }) => {
+      const { default: PDFMerger } = await import("pdf-merger-js/browser");
       const merger = new PDFMerger();
       for (let i = 0; i < files.length; i++) {
         const file = files[i];

@@ -1,5 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Alert, Box, Button, Card, CardContent, Chip, CircularProgress, InputAdornment, MenuItem, Stack, Step, StepLabel, Stepper, TextField, Typography } from "@mui/material";
@@ -27,38 +26,6 @@ const features = [
   ["课堂视频", "浏览直播与回放。优先使用 Canvas Token 鉴权，必要时使用额外登录态。"],
   ["AI 学习助手", "在 Agents 中和课程资料对话、生成课堂总结。之后可在「系统设置 → AI 与模型」调整模型服务。"],
 ];
-
-export default function FirstRunSetupGate({ children }: { children: ReactNode }) {
-  const replayRequested = useLocation().pathname === "/setup";
-  return <SetupGate key={String(replayRequested)} replayRequested={replayRequested}>{children}</SetupGate>;
-}
-
-function SetupGate({ children, replayRequested }: { children: ReactNode; replayRequested: boolean }) {
-  const [config, setConfig] = useState<AppConfig | null>(null);
-  const [error, setError] = useState(false);
-  const navigate = useNavigate();
-  const load = useCallback(async () => {
-    setError(false);
-    try { setConfig(await getConfig(true)); }
-    catch { setError(true); }
-  }, []);
-  useEffect(() => { void load(); }, [load]);
-
-  if (!config) return <Box sx={{ minHeight: "100dvh", display: "grid", placeItems: "center", p: 3 }}>
-    {error ? <Alert severity="error" action={<Button onClick={() => void load()}>重试</Button>}>无法读取应用配置，请重试。</Alert>
-      : <Stack spacing={2} alignItems="center"><CircularProgress /><Typography role="status">正在读取配置…</Typography></Stack>}
-  </Box>;
-
-  if (!config.token.trim() || config.onboarding_completed === false || replayRequested) {
-    const replay = replayRequested && Boolean(config.token.trim()) && config.onboarding_completed !== false;
-    return <FirstRunSetup initialConfig={config} replay={replay}
-      onExit={replay ? () => navigate("/settings?section=tools", { replace: true }) : undefined} onComplete={(next) => {
-      setConfig(next);
-      navigate(replay ? "/settings?section=tools" : "/files", { replace: true });
-    }} />;
-  }
-  return children;
-}
 
 function ExtraLogin({ onReady, onSavingChange }: { onReady: () => void; onSavingChange: (saving: boolean) => void }) {
   const [status, setStatus] = useState<"checking" | "ready" | "scan" | "error">("checking");

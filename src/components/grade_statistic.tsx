@@ -1,6 +1,6 @@
 import { ReactNode } from "react";
 import { GradeStatistic } from "../lib/model"
-import ReactEcharts from "echarts-for-react";
+import ReactEcharts from "./bar_chart";
 
 export default function GradeStatisticChart({ statistic, subTitleRenderer }: {
     statistic: GradeStatistic,

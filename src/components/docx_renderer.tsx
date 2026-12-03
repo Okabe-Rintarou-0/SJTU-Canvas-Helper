@@ -46,6 +46,3 @@ export default function DocxRenderer({
         </RendererShell>
     );
 }
-
-DocxRenderer.fileTypes = ["docx"];
-DocxRenderer.weight = 1;
