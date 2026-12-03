@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Datelike};
+use futures::{stream, StreamExt};
 
 use super::Client;
 use crate::{
@@ -31,8 +32,13 @@ impl Client {
         let mut active_days = HashSet::new();
         let mut first_submit_at: Option<String> = None;
         let mut last_submit_at: Option<String> = None;
-        for course in courses {
-            let assignments = self.list_course_assignments(course.id, token).await?;
+        let mut requests = stream::iter(courses.into_iter().map(|course| async move {
+            self.list_course_assignments(course.id, token)
+                .await
+                .map(|assignments| (course, assignments))
+        })).buffer_unordered(6);
+        while let Some(result) = requests.next().await {
+            let (course, assignments) = result?;
             let mut submit_time_list = vec![];
             let mut assignment_count = 0;
             let mut submitted_count = 0;
