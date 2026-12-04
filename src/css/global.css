@@ -16,7 +16,14 @@ body {
 }
 
 html {
+    background: #f5f9f7;
+    color-scheme: light;
     scroll-behavior: smooth;
+}
+
+html[data-theme="dark"] {
+    background: #0f1613;
+    color-scheme: dark;
 }
 
 /* Refined scrollbars that keep a low visual footprint */
