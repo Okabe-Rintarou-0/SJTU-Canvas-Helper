@@ -19,7 +19,7 @@ function App() {
   const config = useConfigSelector((state) => state.config.data);
 
   const muiTheme = useMemo(() => {
-    const mode = config?.theme === "dark" ? "dark" : "light";
+    const mode = (config?.theme ?? document.documentElement.dataset.theme) === "dark" ? "dark" : "light";
     const primary = config?.color_primary ?? "#00b96b";
 
     const divider =

@@ -1,4 +1,4 @@
-import DocViewer, { type DocRenderer, type DocRendererProps, type IDocument } from "@cyntler/react-doc-viewer";
+import DocViewer, { type DocRendererProps, type IDocument } from "@cyntler/react-doc-viewer";
 import { invoke } from "@tauri-apps/api/core";
 import ArticleRoundedIcon from "@mui/icons-material/ArticleRounded";
 import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
@@ -377,7 +377,3 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
     </>
   );
 }
-
-ArchiveRenderer.fileTypes = ["zip", "rar", "tar", "7z", "gz"];
-ArchiveRenderer.weight = 1;
-ArchiveRenderer.fileLoader = ({ fileLoaderComplete }: Parameters<NonNullable<DocRenderer["fileLoader"]>>[0]) => fileLoaderComplete();

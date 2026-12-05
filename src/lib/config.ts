@@ -1,5 +1,4 @@
 import { invoke } from "@tauri-apps/api/core";
-import { cloneDeep } from "lodash";
 import { AppConfig } from "./model";
 import { configSlice, configStore } from "./store";
 
@@ -7,11 +6,24 @@ export const { updateConfig } = configSlice.actions;
 
 let CONFIG: AppConfig | null = null;
 
+function publishConfig(config: AppConfig) {
+  const mode = config.theme === "dark" ? "dark" : "light";
+  try {
+    localStorage.setItem("sjtu-canvas-theme", mode);
+  } catch {
+    // The app can load when WebView storage is unavailable.
+  }
+  if (typeof document !== "undefined") document.documentElement.dataset.theme = mode;
+  configStore.dispatch(updateConfig(typeof structuredClone === "function"
+    ? structuredClone(config)
+    : JSON.parse(JSON.stringify(config)) as AppConfig));
+}
+
 // TODO: change it to redux
 export async function getConfig(revalidate = false) {
   if (!CONFIG || revalidate) {
     CONFIG = (await invoke("get_config")) as AppConfig;
-    configStore.dispatch(updateConfig(cloneDeep(CONFIG)));
+    publishConfig(CONFIG);
   }
   return CONFIG;
 }
@@ -20,7 +32,7 @@ export async function getConfig(revalidate = false) {
 export async function saveConfig(config: AppConfig) {
   await invoke("save_config", { config });
   CONFIG = config;
-  configStore.dispatch(updateConfig(cloneDeep(CONFIG)));
+  publishConfig(CONFIG);
 }
 
 export async function listNetworkLogs() {

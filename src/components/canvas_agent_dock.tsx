@@ -6,8 +6,7 @@ import SmartToyOutlinedIcon from "@mui/icons-material/SmartToyOutlined";
 import InsertDriveFileOutlinedIcon from "@mui/icons-material/InsertDriveFileOutlined";
 import SmartDisplayOutlinedIcon from "@mui/icons-material/SmartDisplayOutlined";
 import { Alert, Box, Button, Chip, CircularProgress, IconButton, List, ListItemButton, ListItemText, Portal, Stack, Tooltip, Typography } from "@mui/material";
-import { useEffect, useMemo, useRef, type ReactNode } from "react";
-import { CanvasAgentWorkspace } from "../page/agent";
+import { lazy, Suspense, useEffect, useMemo, useRef, type ReactNode } from "react";
 import { useReferenceLocation } from "../lib/agent_reference_location";
 import { canvasReferenceCourseId, type AgentReference } from "../lib/agent_references";
 import { conversationSummaryKind, SUMMARY_KIND_LABELS, summaryTitleWithoutCourse } from "../lib/agent_summaries";
@@ -17,6 +16,8 @@ import { EXTERNAL_AGENT_NAMES } from "../lib/external_agents";
 import { useCanvasAgentDock } from "../lib/use_canvas_agent_dock";
 import type { Course } from "../lib/model";
 import { AgentConversationProvider, AgentConversationTitle } from "./agent_provider_icon";
+
+const CanvasAgentWorkspace = lazy(() => import("../page/agent").then(({ CanvasAgentWorkspace }) => ({ default: CanvasAgentWorkspace })));
 
 export function CanvasAgentReferenceButton({ onClick, label = "引用到 Agents" }: { onClick: () => void; label?: string }) {
   return <Tooltip title={label}>
@@ -103,8 +104,12 @@ function SidebarContent({ showList, composerFocus, showConversationList, startCo
   const hasConversation = session.sidebarIsActive();
   return <>
     {hasConversation && <Box sx={{ display: showList ? "none" : "flex", flexDirection: "column", flex: 1, minHeight: 0, minWidth: 0 }}>
-      <CanvasAgentWorkspace embedded visible={!showList} composerFocus={composerFocus} onVideoCitation={onVideoCitation}
-        onBackToConversations={showConversationList} headerAction={!showList && headerAction} />
+      <Suspense fallback={<Box role="status" aria-label="正在加载 Agents" sx={{ flex: 1, display: "grid", placeItems: "center" }}>
+        <CircularProgress size={24} />
+      </Box>}>
+        <CanvasAgentWorkspace embedded visible={!showList} composerFocus={composerFocus} onVideoCitation={onVideoCitation}
+          onBackToConversations={showConversationList} headerAction={!showList && headerAction} />
+      </Suspense>
     </Box>}
     {(showList || !hasConversation) && <SidebarConversationList courseNames={courseNames} priorityCourseId={priorityCourseId} focusHeading={showList}
       onNew={startConversation} onSelect={selectConversation} headerAction={headerAction} />}

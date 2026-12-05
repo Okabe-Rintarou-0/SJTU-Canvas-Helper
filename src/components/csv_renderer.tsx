@@ -196,6 +196,3 @@ export default function CsvRenderer({
     </RendererShell>
   );
 }
-
-CsvRenderer.fileTypes = ["csv"];
-CsvRenderer.weight = 1;

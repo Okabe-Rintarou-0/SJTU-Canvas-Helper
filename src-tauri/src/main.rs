@@ -1,7 +1,7 @@
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use error::{AppError, Result};
 use model::{
@@ -664,18 +664,21 @@ async fn canvas_agent_chat(
 
 #[tauri::command]
 async fn check_balance(base_url: String, api_key: String, provider: String) -> Result<UserBalance> {
-    let cli = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(15))
-        .build()?;
+    static BALANCE_CLIENT: LazyLock<reqwest::Result<reqwest::Client>> = LazyLock::new(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+    });
+    let cli = BALANCE_CLIENT.as_ref().map_err(|error| AppError::LLMError(error.to_string()))?;
     let base = base_url.trim_end_matches('/');
     let auth = format!("Bearer {}", api_key);
 
     match provider.as_str() {
-        "deepseek" => check_deepseek_balance(&cli, base, &auth).await,
-        "moonshot" => check_moonshot_balance(&cli, base, &auth).await,
-        "zhipu" => check_zhipu_balance(&cli, &api_key).await,
-        "minimax" => check_minimax_balance(&cli, &auth).await,
+        "deepseek" => check_deepseek_balance(cli, base, &auth).await,
+        "moonshot" => check_moonshot_balance(cli, base, &auth).await,
+        "zhipu" => check_zhipu_balance(cli, &api_key).await,
+        "minimax" => check_minimax_balance(cli, &auth).await,
         _ => Err(AppError::LLMError(format!(
             "Provider '{}' does not support balance query yet.",
             provider
@@ -740,14 +743,14 @@ async fn delete_file_with_name(name: String, course: Option<utils::download::Dow
 
 #[tauri::command]
 async fn delete_path_file(path: String) -> Result<()> {
-    std::fs::remove_file(path)?;
+    tokio::fs::remove_file(path).await?;
     Ok(())
 }
 
 #[tauri::command]
 async fn save_path_file(path: String, content: Vec<u8>) -> Result<()> {
     let output = APP.download_output().await?;
-    std::fs::write(&path, content)?;
+    tokio::fs::write(&path, content).await?;
     output.register(std::path::Path::new(&path)).await?;
     Ok(())
 }
@@ -1269,6 +1272,11 @@ async fn main() -> Result<()> {
         tracing::error!(error = %error, "Application initialization failed");
         return Err(error);
     }
+    tokio::spawn(async {
+        if let Err(error) = APP.refresh_video_oauth_key().await {
+            tracing::debug!(%error, "Could not refresh the saved video login");
+        }
+    });
     if APP.get_config().await.mcp_enabled {
         if let Err(error) = APP.start_mcp().await {
             tracing::error!(error = %error, "MCP initialization failed");
