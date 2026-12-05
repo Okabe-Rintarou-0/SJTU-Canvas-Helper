@@ -102,3 +102,176 @@ impl Client {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Client;
+    use crate::model::{Assignment, Course, Submission, Term, WorkflowState};
+    use httpmock::prelude::*;
+
+    #[tokio::test]
+    async fn generate_annual_report_filters_year_and_aggregates_assignments_concurrently() {
+        let server = MockServer::start();
+        let courses_mock = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses")
+                .header("Authorization", "Bearer test-token");
+            then.status(200)
+                .header("Link", "</api/v1/courses>; rel=\"last\"")
+                .json_body(
+                    serde_json::to_value(vec![
+                        Course {
+                            id: 101,
+                            name: "Algorithms".to_owned(),
+                            term: Term {
+                                id: 1,
+                                name: "2025 Spring".to_owned(),
+                                start_at: Some("2025-02-20T00:00:00Z".to_owned()),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        Course {
+                            id: 102,
+                            name: "Compilers".to_owned(),
+                            term: Term {
+                                id: 2,
+                                name: "2025 Fall".to_owned(),
+                                start_at: Some("2025-09-01T00:00:00Z".to_owned()),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        Course {
+                            id: 103,
+                            name: "Previous Year".to_owned(),
+                            term: Term {
+                                id: 3,
+                                name: "2024 Fall".to_owned(),
+                                start_at: Some("2024-09-01T00:00:00Z".to_owned()),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        Course {
+                            id: 104,
+                            name: "Undated".to_owned(),
+                            term: Term {
+                                id: 4,
+                                name: "No Term".to_owned(),
+                                start_at: None,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    ])
+                    .unwrap(),
+                );
+        });
+        let course_101_mock = server.mock(|when, then| {
+            when.method(GET).path("/api/v1/courses/101/assignments");
+            then.status(200)
+                .header("Link", "</api/v1/courses/101/assignments>; rel=\"last\"")
+                .json_body(
+                    serde_json::to_value(vec![
+                        Assignment {
+                            id: 1,
+                            course_id: 101,
+                            name: "HW1".to_owned(),
+                            points_possible: Some(100.0),
+                            submission: Some(Submission {
+                                id: 11,
+                                assignment_id: 1,
+                                user_id: 1,
+                                submitted_at: Some("2025-03-01T10:00:00Z".to_owned()),
+                                grade: Some("95".to_owned()),
+                                late: false,
+                                workflow_state: WorkflowState::Graded,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                        Assignment {
+                            id: 2,
+                            course_id: 101,
+                            name: "HW2".to_owned(),
+                            points_possible: Some(50.0),
+                            submission: Some(Submission {
+                                id: 12,
+                                assignment_id: 2,
+                                user_id: 1,
+                                submitted_at: Some("2025-03-01T18:00:00Z".to_owned()),
+                                grade: Some("40".to_owned()),
+                                late: true,
+                                workflow_state: WorkflowState::Graded,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    ])
+                    .unwrap(),
+                );
+        });
+        let course_102_mock = server.mock(|when, then| {
+            when.method(GET).path("/api/v1/courses/102/assignments");
+            then.status(200)
+                .header("Link", "</api/v1/courses/102/assignments>; rel=\"last\"")
+                .json_body(
+                    serde_json::to_value(vec![Assignment {
+                        id: 3,
+                        course_id: 102,
+                        name: "Lab1".to_owned(),
+                        points_possible: Some(20.0),
+                        submission: Some(Submission {
+                            id: 13,
+                            assignment_id: 3,
+                            user_id: 1,
+                            submitted_at: Some("2025-10-15T12:00:00Z".to_owned()),
+                            grade: Some("18.5".to_owned()),
+                            late: false,
+                            workflow_state: WorkflowState::Graded,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }])
+                    .unwrap(),
+                );
+        });
+        let old_course_mock = server.mock(|when, then| {
+            when.method(GET).path("/api/v1/courses/103/assignments");
+            then.status(200)
+                .header("Link", "</api/v1/courses/103/assignments>; rel=\"last\"")
+                .json_body(serde_json::json!([]));
+        });
+
+        let client = Client::new_without_proxy(server.base_url().as_str(), "", "", "", None);
+        let report = client.generate_annual_report("test-token", 2025).await.unwrap();
+
+        courses_mock.assert_hits(1);
+        course_101_mock.assert_hits(1);
+        course_102_mock.assert_hits(1);
+        old_course_mock.assert_hits(0);
+
+        assert_eq!(report.year, 2025);
+        assert_eq!(report.active_day_count, 2);
+        assert_eq!(report.first_submit_at.as_deref(), Some("2025-03-01T10:00:00Z"));
+        assert_eq!(report.last_submit_at.as_deref(), Some("2025-10-15T12:00:00Z"));
+        assert_eq!(report.course_to_statistic.len(), 2);
+
+        let alg = &report.course_to_statistic[&101];
+        assert_eq!(alg.assignment_count, 2);
+        assert_eq!(alg.submitted_count, 2);
+        assert_eq!(alg.late_count, 1);
+        assert_eq!(alg.graded_count, 2);
+        assert_eq!(alg.total_points_possible, 150.0);
+        assert_eq!(alg.total_score, 135.0);
+
+        let comp = &report.course_to_statistic[&102];
+        assert_eq!(comp.assignment_count, 1);
+        assert_eq!(comp.submitted_count, 1);
+        assert_eq!(comp.late_count, 0);
+        assert_eq!(comp.graded_count, 1);
+        assert_eq!(comp.total_points_possible, 20.0);
+        assert_eq!(comp.total_score, 18.5);
+    }
+}

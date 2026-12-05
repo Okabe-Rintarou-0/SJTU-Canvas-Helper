@@ -1775,6 +1775,20 @@ mod live_proxy_tests {
         }
     }
 
+    fn app_with_base_url(base_url: &str, token: &str) -> App {
+        App {
+            client: Arc::new(Client::new_without_proxy(base_url, "", "", "", None)),
+            current_account: Default::default(),
+            config: RwLock::new(AppConfig {
+                token: token.to_owned(),
+                ..Default::default()
+            }),
+            handle: Default::default(),
+            mcp_handle: Default::default(),
+            cache: Default::default(),
+        }
+    }
+
     #[tokio::test]
     async fn video_proxy_preserves_range_requests_and_streams_partial_responses() {
         use httpmock::prelude::*;
@@ -1790,6 +1804,7 @@ mod live_proxy_tests {
             then.status(206)
                 .header("content-range", "bytes 0-2/10")
                 .header("content-type", "video/mp4")
+                .header("access-control-allow-origin", "https://v.sjtu.edu.cn")
                 .body("abc");
         });
         let mut headers = HeaderMap::new();
@@ -1813,6 +1828,253 @@ mod live_proxy_tests {
         assert_eq!(response.headers()["content-range"], "bytes 0-2/10");
         assert_eq!(response.headers()["access-control-allow-origin"], "*");
         assert_eq!(axum::body::to_bytes(response.into_body(), 10).await.unwrap(), "abc");
+    }
+
+    #[tokio::test]
+    async fn video_proxy_rewrites_live_playlists_and_reports_upstream_errors() {
+        use httpmock::prelude::*;
+
+        let server = MockServer::start();
+        let playlist_mock = server.mock(|when, then| {
+            when.method(GET)
+                .path("/live/a/index.m3u8")
+                .query_param("auth_key", "abc");
+            then.status(200)
+                .body("#EXTM3U\nhttps://mss2.sjtu.edu.cn/live/segment.ts?sig=1\n");
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = proxy_video_request(
+            &client,
+            VideoUpstream {
+                base: &server.base_url(),
+                referer: "https://v.sjtu.edu.cn/",
+                origin: "https://v.sjtu.edu.cn",
+            },
+            "live/a/index.m3u8",
+            Some("auth_key=abc"),
+            HeaderMap::new(),
+            Some("http://localhost:3030"),
+        )
+        .await;
+        playlist_mock.assert_hits(1);
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "application/vnd.apple.mpegurl");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(response.headers()["access-control-allow-origin"], "*");
+        let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        assert!(std::str::from_utf8(&body)
+            .unwrap()
+            .contains("http://localhost:3030/canvas-stream/mss2.sjtu.edu.cn/live/segment.ts?sig=1"));
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let dead_base = format!("http://127.0.0.1:{dead_port}");
+        let dead_upstream = VideoUpstream {
+            base: &dead_base,
+            referer: "https://v.sjtu.edu.cn/",
+            origin: "https://v.sjtu.edu.cn",
+        };
+        let live_err = proxy_video_request(
+            &client,
+            dead_upstream,
+            "live/index.m3u8",
+            None,
+            HeaderMap::new(),
+            Some("http://localhost:3030"),
+        )
+        .await;
+        assert_eq!(live_err.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            axum::body::to_bytes(live_err.into_body(), 256).await.unwrap(),
+            "Error connecting to live media"
+        );
+
+        let vod_err = proxy_video_request(
+            &client,
+            dead_upstream,
+            "video.mp4",
+            None,
+            HeaderMap::new(),
+            None,
+        )
+        .await;
+        assert_eq!(vod_err.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        let vod_body = axum::body::to_bytes(vod_err.into_body(), 1024).await.unwrap();
+        assert!(std::str::from_utf8(&vod_body)
+            .unwrap()
+            .starts_with("Error downloading video: "));
+    }
+
+    #[tokio::test]
+    async fn list_external_module_items_preserves_module_order_and_filters_types() {
+        use httpmock::prelude::*;
+        use serde_json::json;
+
+        let server = MockServer::start();
+        let modules_mock = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses/42/modules")
+                .header("Authorization", "Bearer test-token");
+            then.status(200)
+                .header("Link", "</api/v1/courses/42/modules>; rel=\"last\"")
+                .json_body(json!([
+                    {
+                        "id": 10,
+                        "position": 1,
+                        "name": "Module 1",
+                        "unlock_at": null,
+                        "require_sequential_progress": false,
+                        "prerequisite_module_ids": [],
+                        "items_count": 2,
+                        "items_url": "",
+                        "items": null,
+                        "state": null,
+                        "completed_at": null,
+                        "publish_final_grade": null,
+                        "published": true
+                    },
+                    {
+                        "id": 20,
+                        "position": 2,
+                        "name": "Module 2",
+                        "unlock_at": null,
+                        "require_sequential_progress": false,
+                        "prerequisite_module_ids": [],
+                        "items_count": 1,
+                        "items_url": "",
+                        "items": null,
+                        "state": null,
+                        "completed_at": null,
+                        "publish_final_grade": null,
+                        "published": true
+                    }
+                ]));
+        });
+        let module1_items = server.mock(|when, then| {
+            when.method(GET).path("/api/v1/courses/42/modules/10/items");
+            then.status(200)
+                .header("Link", "</api/v1/courses/42/modules/10/items>; rel=\"last\"")
+                .json_body(json!([
+                    {
+                        "id": 101,
+                        "module_id": 10,
+                        "position": 1,
+                        "title": "Internal File",
+                        "indent": 0,
+                        "type": "File",
+                        "content_id": 1,
+                        "html_url": "https://example.test/file",
+                        "url": null,
+                        "page_url": null,
+                        "external_url": null,
+                        "new_tab": false,
+                        "completion_requirement": null,
+                        "content_details": null,
+                        "published": true
+                    },
+                    {
+                        "id": 102,
+                        "module_id": 10,
+                        "position": 2,
+                        "title": "External PDF 1",
+                        "indent": 0,
+                        "type": "ExternalUrl",
+                        "content_id": null,
+                        "html_url": "https://example.test/item/102",
+                        "url": null,
+                        "page_url": null,
+                        "external_url": "https://example.test/a.pdf",
+                        "new_tab": true,
+                        "completion_requirement": null,
+                        "content_details": null,
+                        "published": true
+                    }
+                ]));
+        });
+        let module2_items = server.mock(|when, then| {
+            when.method(GET).path("/api/v1/courses/42/modules/20/items");
+            then.status(200)
+                .header("Link", "</api/v1/courses/42/modules/20/items>; rel=\"last\"")
+                .json_body(json!([
+                    {
+                        "id": 201,
+                        "module_id": 20,
+                        "position": 1,
+                        "title": "External PDF 2",
+                        "indent": 0,
+                        "type": "ExternalUrl",
+                        "content_id": null,
+                        "html_url": "https://example.test/item/201",
+                        "url": null,
+                        "page_url": null,
+                        "external_url": "https://example.test/b.pdf",
+                        "new_tab": true,
+                        "completion_requirement": null,
+                        "content_details": null,
+                        "published": true
+                    }
+                ]));
+        });
+
+        let app = app_with_base_url(&server.base_url(), "test-token");
+        let items = app.list_external_module_items(42).await.unwrap();
+        let ids: Vec<i64> = items.into_iter().map(|item| item.id).collect();
+        assert_eq!(ids, vec![102, 201]);
+        modules_mock.assert_hits(1);
+        module1_items.assert_hits(1);
+        module2_items.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn get_me_caches_user_and_invalidates_on_token_change() {
+        use httpmock::prelude::*;
+
+        let server = MockServer::start();
+        let first_user = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/users/self")
+                .header("Authorization", "Bearer token-1");
+            then.status(200).json_body(
+                serde_json::to_value(User {
+                    id: 1,
+                    name: "Alice".to_owned(),
+                    ..Default::default()
+                })
+                .unwrap(),
+            );
+        });
+        let second_user = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/users/self")
+                .header("Authorization", "Bearer token-2");
+            then.status(200).json_body(
+                serde_json::to_value(User {
+                    id: 2,
+                    name: "Bob".to_owned(),
+                    ..Default::default()
+                })
+                .unwrap(),
+            );
+        });
+
+        let app = app_with_base_url(&server.base_url(), "token-1");
+        assert_eq!(app.get_me().await.unwrap().id, 1);
+        assert_eq!(app.get_me().await.unwrap().id, 1);
+        first_user.assert_hits(1);
+
+        let mut updated = app.get_config().await;
+        updated.token = "token-2".to_owned();
+        app.update_runtime_config(updated).await.unwrap();
+        assert_eq!(app.get_me().await.unwrap().id, 2);
+        second_user.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn init_and_refresh_video_oauth_key_skip_network_when_video_cookies_empty() {
+        let app = proxy_app(3030);
+        app.init().await.unwrap();
+        app.refresh_video_oauth_key().await.unwrap();
     }
 
     #[tokio::test]
