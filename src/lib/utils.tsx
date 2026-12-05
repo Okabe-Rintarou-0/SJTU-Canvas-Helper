@@ -24,7 +24,7 @@ import {
   Option
 } from "./model";
 import { AppMessageApi } from "./message";
-import { consoleLog, logDiagnostic } from "./diagnostics";
+import { logDiagnostic } from "./diagnostics";
 export { consoleLog } from "./diagnostics";
 
 export function isMergableFileType(fileType: string): boolean {
@@ -402,7 +402,6 @@ function detectExternalType(item: ModuleItem) {
     return [fileName, "Link"];
   }
   const ext = fileName.slice(idx);
-  consoleLog(LOG_LEVEL_ERROR, "ext", ext);
   if (supportedExt.indexOf(ext) !== -1) {
     return [fileName, "File"];
   }

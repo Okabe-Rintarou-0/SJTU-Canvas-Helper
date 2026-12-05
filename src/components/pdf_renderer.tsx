@@ -1,5 +1,5 @@
 ﻿import PictureAsPdfRoundedIcon from "@mui/icons-material/PictureAsPdfRounded";
-import type { DocRenderer, DocRendererProps } from "@cyntler/react-doc-viewer";
+import type { DocRendererProps } from "@cyntler/react-doc-viewer";
 import ZoomInRoundedIcon from "@mui/icons-material/ZoomInRounded";
 import ZoomOutRoundedIcon from "@mui/icons-material/ZoomOutRounded";
 import {
@@ -326,7 +326,3 @@ function PdfViewer({ currentDocument, fileData }: {
         </RendererShell>
     );
 }
-
-PdfRenderer.fileTypes = ['pdf'];
-PdfRenderer.weight = 1;
-PdfRenderer.fileLoader = (({ fileLoaderComplete }) => fileLoaderComplete()) satisfies NonNullable<DocRenderer["fileLoader"]>;

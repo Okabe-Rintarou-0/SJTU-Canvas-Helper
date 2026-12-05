@@ -6,6 +6,14 @@ import { consoleLog, installGlobalErrorHandlers } from "./lib/diagnostics";
 import { LOG_LEVEL_INFO } from "./lib/model";
 import { configStore } from "./lib/store";
 
+try {
+  if (localStorage.getItem("sjtu-canvas-theme") === "dark") {
+    document.documentElement.dataset.theme = "dark";
+  }
+} catch {
+  // WebView storage may be unavailable.
+}
+
 const removeErrorHandlers = installGlobalErrorHandlers();
 if (import.meta.hot) import.meta.hot.dispose(removeErrorHandlers);
 consoleLog(LOG_LEVEL_INFO, "Canvas Helper frontend started");

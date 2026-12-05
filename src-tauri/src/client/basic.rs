@@ -369,36 +369,27 @@ impl Client {
         Ok(())
     }
 
-    pub async fn list_items_with_page<T: DeserializeOwned>(
-        &self,
-        url: &str,
-        token: &str,
-        page: u64,
-    ) -> Result<Vec<T>> {
-        let items = self
-            .get_json_with_token(
-                url,
-                Some(&vec![
-                    ("page", page.to_string()),
-                    ("per_page", "100".to_owned()),
-                ]),
-                token,
-            )
-            .await?;
-        Ok(items)
-    }
-
     pub async fn list_items<T: DeserializeOwned>(&self, url: &str, token: &str) -> Result<Vec<T>> {
-        let mut all_items = vec![];
-        let mut page = 1;
-
-        loop {
-            let items = self.list_items_with_page(url, token, page).await?;
-            if items.is_empty() {
+        let mut all_items = Vec::new();
+        for page in 1_u64.. {
+            let query = [("page", page.to_string()), ("per_page", "100".to_owned())];
+            let response = self.get_request_with_token(url, Some(&query), token).await?;
+            let links = response.headers().get_all(reqwest::header::LINK);
+            let has_link_header = links.iter().next().is_some();
+            let has_next_page = links.iter().filter_map(|value| value.to_str().ok()).any(|value| {
+                value.split('<').filter_map(|link| link.split_once('>')).any(|(_, params)| {
+                    params.split(';').filter_map(|param| param.trim().split_once('=')).any(|(name, value)| {
+                        name.eq_ignore_ascii_case("rel") && value.trim().trim_end_matches(',').trim().trim_matches('"')
+                            .split_ascii_whitespace().any(|rel| rel.eq_ignore_ascii_case("next"))
+                    })
+                })
+            });
+            let items: Vec<T> = self.parse_response_json(response).await?;
+            let empty = items.is_empty();
+            all_items.extend(items);
+            if (has_link_header && !has_next_page) || (!has_link_header && empty) {
                 break;
             }
-            page += 1;
-            all_items.extend(items);
         }
         Ok(all_items)
     }
@@ -1117,6 +1108,46 @@ mod mock_tests {
 
     fn create_test_client(mock_server_url: &str) -> Client {
         Client::new_without_proxy(mock_server_url, "", "", "", None)
+    }
+
+    #[tokio::test]
+    async fn canvas_pagination_stops_when_link_has_no_next_relation() {
+        let server = MockServer::start();
+        let first_page = server.mock(|when, then| {
+            when.method(GET).path("/items").query_param("page", "1");
+            then.status(200).header("Link", "</items?page=2>; rel=\"next\", </items?page=2>; rel=\"last\"")
+                .json_body(json!([1, 2]));
+        });
+        let last_page = server.mock(|when, then| {
+            when.method(GET).path("/items").query_param("page", "2");
+            then.status(200).header("Link", "</items?page=1>; rel=\"prev\"").json_body(json!([3]));
+        });
+        let extra_page = server.mock(|when, then| {
+            when.method(GET).path("/items").query_param("page", "3");
+            then.status(200).json_body(json!([]));
+        });
+        let client = create_test_client(&server.base_url());
+        assert_eq!(client.list_items::<u64>(&server.url("/items"), "token").await.unwrap(), vec![1, 2, 3]);
+        first_page.assert_hits(1);
+        last_page.assert_hits(1);
+        extra_page.assert_hits(0);
+    }
+
+    #[tokio::test]
+    async fn canvas_pagination_without_link_stops_on_an_empty_page() {
+        let server = MockServer::start();
+        let first_page = server.mock(|when, then| {
+            when.method(GET).path("/items").query_param("page", "1");
+            then.status(200).json_body(json!([1]));
+        });
+        let empty_page = server.mock(|when, then| {
+            when.method(GET).path("/items").query_param("page", "2");
+            then.status(200).json_body(json!([]));
+        });
+        let client = create_test_client(&server.base_url());
+        assert_eq!(client.list_items::<u64>(&server.url("/items"), "token").await.unwrap(), vec![1]);
+        first_page.assert_hits(1);
+        empty_page.assert_hits(1);
     }
 
     #[tokio::test]

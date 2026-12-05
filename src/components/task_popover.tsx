@@ -1,11 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
 import { Box, Button, Divider, IconButton, Popover, Stack, Tooltip, Typography } from "@mui/material";
 import { useTasks } from "../lib/task_hooks";
 import { isTaskActive, taskManager, type Task } from "../lib/task_manager";
 import type { File } from "../lib/model";
-import PreviewModal from "./preview_modal";
 import TaskItem from "./task_item";
+
+const PreviewModal = lazy(() => import("./preview_modal"));
 
 export default function TaskPopover({ anchorEl, onClose }: { anchorEl: HTMLElement | null; onClose: () => void }) {
   const tasks = useTasks();
@@ -50,6 +51,8 @@ export default function TaskPopover({ anchorEl, onClose }: { anchorEl: HTMLEleme
         <Tooltip title="保留已保存的文件和未保存的合并预览"><span><Button size="small" color="inherit" sx={{ px: 0.75, py: 0.25, minHeight: 26, fontSize: 12, fontWeight: 400, borderRadius: "5px" }} disabled={!completed.length} onClick={() => completed.forEach((task) => taskManager.remove(task.id))}>清除已完成记录</Button></span></Tooltip>
       </Stack></>}
     </Popover>
-    {preview && <PreviewModal open files={previewFiles} title={preview.name} handleCancelPreview={() => setPreviewId(undefined)} />}
+    {preview && <Suspense fallback={null}>
+      <PreviewModal open files={previewFiles} title={preview.name} handleCancelPreview={() => setPreviewId(undefined)} />
+    </Suspense>}
   </>;
 }

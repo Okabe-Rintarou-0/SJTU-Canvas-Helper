@@ -1,7 +1,6 @@
 import G6, { Graph, GraphData } from "@antv/g6";
 import { Box, CircularProgress, Typography } from "@mui/material";
-import { createRef, useEffect, useState } from "react";
-import ReactDOM from "react-dom";
+import { useEffect, useRef } from "react";
 
 import { useRelationship } from "../lib/hooks";
 
@@ -30,16 +29,37 @@ const graphOpt = {
 };
 
 export default function RelationshipGraph() {
-  const ref = createRef<HTMLDivElement>();
-  const [graph, setGraph] = useState<any>(undefined);
+  const ref = useRef<HTMLDivElement>(null);
+  const graph = useRef<Graph | null>(null);
   const relationship = useRelationship();
 
   useEffect(() => {
-    let g: Graph = graph;
-    if (!g) {
-      g = constructGraph();
-      setGraph(g);
-    }
+    const container = ref.current;
+    if (!container) return;
+    const g = new G6.Graph({
+      container,
+      width: container.clientWidth,
+      height: container.clientHeight,
+      ...graphOpt,
+    });
+    g.get("canvas").set("localRefresh", false);
+    graph.current = g;
+
+    const resize = () => g.changeSize(container.clientWidth, container.clientHeight);
+    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(resize);
+    if (observer) observer.observe(container);
+    else window.addEventListener("resize", resize);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", resize);
+      g.destroy();
+      graph.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const g = graph.current;
+    if (!g) return;
     g.clear();
     const topo = relationship.data;
     if (topo) {
@@ -65,29 +85,7 @@ export default function RelationshipGraph() {
       g.data({ nodes, edges: topo.edges } as GraphData);
       g.render();
     }
-  }, [graph, ref, relationship.data]);
-
-  const constructGraph = () => {
-    const container = ReactDOM.findDOMNode(ref.current) as HTMLElement;
-    const width = container.clientWidth;
-    const height = container.clientHeight;
-
-    const g = new G6.Graph({
-      container,
-      width,
-      height,
-      ...graphOpt,
-    });
-
-    if (typeof window !== "undefined") {
-      window.onresize = () => {
-        g.changeSize(container.clientWidth, container.clientHeight);
-      };
-    }
-
-    g.get("canvas").set("localRefresh", false);
-    return g;
-  };
+  }, [relationship.data]);
 
   return (
     <Box sx={{ position: "relative", overflow: "hidden" }}>

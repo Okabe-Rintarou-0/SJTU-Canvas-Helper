@@ -13,9 +13,11 @@ import {
 } from "@mui/material";
 import { alpha, useTheme } from "@mui/material/styles";
 import { DocRendererProps } from "@cyntler/react-doc-viewer";
-import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
-import { coy, oneDark } from "react-syntax-highlighter/dist/cjs/styles/prism";
-import { CODE_LIKE_EXTENSIONS } from "../lib/constants";
+import type { SyntaxHighlighterProps } from "react-syntax-highlighter";
+import SyntaxHighlighter from "react-syntax-highlighter/dist/esm/prism-async-light";
+import createSyntaxElement from "react-syntax-highlighter/dist/esm/create-element";
+import coy from "react-syntax-highlighter/dist/esm/styles/prism/coy";
+import oneDark from "react-syntax-highlighter/dist/esm/styles/prism/one-dark";
 import { decodeBase64Data } from "../lib/utils";
 import RendererShell from "./renderer_shell";
 
@@ -23,60 +25,56 @@ const LAZY_THRESHOLD_LINES = 5_000;
 const LAZY_THRESHOLD_CHARS = 500_000;
 const VISIBLE_BUFFER = 20;
 
-function highlightDom(container: HTMLElement, query: string, activeIdx: number) {
-  container.querySelectorAll("mark.code-search-mark").forEach((el) => {
-    const parent = el.parentNode;
-    if (parent) {
-      parent.replaceChild(document.createTextNode(el.textContent ?? ""), el);
-      parent.normalize();
-    }
-  });
+type SyntaxRenderer = NonNullable<SyntaxHighlighterProps["renderer"]>;
+type SyntaxNode = Parameters<SyntaxRenderer>[0]["rows"][number];
 
-  if (!query.trim()) return;
+const languageAliases: Record<string, string> = {
+  py: "python", js: "javascript", ts: "typescript", md: "markdown", rb: "ruby",
+  sh: "bash", zsh: "bash", html: "markup", xml: "markup", cs: "csharp",
+  h: "c", hpp: "cpp", cc: "cpp", cxx: "cpp", rs: "rust", yml: "yaml",
+};
 
-  const q = query.toLowerCase();
-  let matchCount = 0;
-  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
-  const toWrap: { text: Text; startIdx: number }[] = [];
-  while (walker.nextNode()) {
-    const text = walker.currentNode as Text;
-    const content = text.textContent ?? "";
-    const lower = content.toLowerCase();
-    let pos = 0;
-    while (true) {
-      const idx = lower.indexOf(q, pos);
-      if (idx === -1) break;
-      toWrap.push({ text, startIdx: idx });
-      pos = idx + 1;
-    }
-  }
+const syntaxStyle = {
+  margin: 0, minHeight: "100%", borderRadius: 16, padding: "20px", background: "transparent",
+};
 
-  toWrap.sort((a, b) => b.startIdx - a.startIdx);
+function renderSearchMatches(matches: number[], length: number): SyntaxRenderer {
+  return ({ rows, stylesheet, useInlineStyles }) => {
+    let offset = 0;
+    let matchIndex = 0;
+    const annotate = (node: SyntaxNode): SyntaxNode[] => {
+      if (node.type === "element") {
+        return [{ ...node, children: node.children?.flatMap(annotate) }];
+      }
 
-  for (const { text, startIdx } of toWrap) {
-    const content = text.textContent ?? "";
-    const endIdx = startIdx + query.length;
-    const after = content.slice(endIdx);
-    const match = content.slice(startIdx, endIdx);
-    const before = content.slice(0, startIdx);
-    const isActive = matchCount === activeIdx;
-
-    const mark = document.createElement("mark");
-    mark.className = "code-search-mark";
-    mark.textContent = match;
-    mark.style.backgroundColor = isActive ? "rgba(245,158,11,0.55)" : "rgba(245,158,11,0.28)";
-    mark.style.color = "inherit";
-    mark.style.borderRadius = "2px";
-    mark.style.padding = "0 1px";
-
-    const frag = document.createDocumentFragment();
-    if (before) frag.appendChild(document.createTextNode(before));
-    frag.appendChild(mark);
-    if (after) frag.appendChild(document.createTextNode(after));
-
-    text.parentNode?.replaceChild(frag, text);
-    matchCount++;
-  }
+      const text = String(node.value ?? "");
+      const tokenStart = offset;
+      let position = tokenStart;
+      offset += text.length;
+      const parts: SyntaxNode[] = [];
+      const appendText = (end: number) => {
+        if (end > position) parts.push({ type: "text", value: text.slice(position - tokenStart, end - tokenStart) });
+        position = end;
+      };
+      while (matchIndex < matches.length && matches[matchIndex] < offset) {
+        const start = Math.max(position, matches[matchIndex]);
+        const end = Math.min(offset, matches[matchIndex] + length);
+        appendText(start);
+        parts.push({
+          type: "element", tagName: "mark",
+          properties: { className: [], "data-code-match": matchIndex },
+          children: [{ type: "text", value: text.slice(start - tokenStart, end - tokenStart) }],
+        });
+        position = end;
+        if (end < matches[matchIndex] + length) break;
+        matchIndex++;
+      }
+      appendText(offset);
+      return parts;
+    };
+    return rows.flatMap(annotate).map((node, key) =>
+      createSyntaxElement({ node, key, stylesheet, useInlineStyles }));
+  };
 }
 
 export default function CodeRenderer({
@@ -86,6 +84,8 @@ export default function CodeRenderer({
   const searchRef = useRef<HTMLInputElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const syntaxRef = useRef<HTMLDivElement>(null);
+  const matchesByIndex = useRef(new Map<number, HTMLElement[]>());
+  const activeMarks = useRef<HTMLElement[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [currentMatch, setCurrentMatch] = useState(0);
   const [showHighlight, setShowHighlight] = useState(false);
@@ -110,7 +110,7 @@ export default function CodeRenderer({
       const idx = text.indexOf(q, pos);
       if (idx === -1) break;
       indices.push(idx);
-      pos = idx + 1;
+      pos = idx + q.length;
     }
     return indices;
   }, [data, searchQuery]);
@@ -121,26 +121,65 @@ export default function CodeRenderer({
     }
   }, [matches.length, currentMatch]);
 
-  // DOM-based search highlighting for SyntaxHighlighter mode
-  useEffect(() => {
-    if (isLarge || !syntaxRef.current) return;
-    highlightDom(syntaxRef.current, searchQuery, currentMatch);
-  }, [searchQuery, currentMatch, data, isLarge]);
+  const language = currentDocument?.fileType;
+  const code = useMemo(() => (
+    <SyntaxHighlighter
+      language={language && (languageAliases[language] ?? language)}
+      codeTagProps={language ? { className: "language-" + language } : undefined}
+      style={theme.palette.mode === "dark" ? oneDark : coy}
+      showLineNumbers
+      showInlineLineNumbers={matches.length === 0}
+      customStyle={syntaxStyle}
+      renderer={matches.length ? renderSearchMatches(matches, searchQuery.length) : undefined}
+    >
+      {data}
+    </SyntaxHighlighter>
+  ), [data, language, matches, searchQuery.length, theme.palette.mode]);
 
-  // scroll to current match for SyntaxHighlighter mode
+  const shownAsSyntax = !isLarge || showHighlight;
+  const activateMatch = useCallback((index: number) => {
+    activeMarks.current.forEach((mark) => mark.removeAttribute("data-active-match"));
+    const marks = matchesByIndex.current.get(index) ?? [];
+    marks.forEach((mark) => mark.setAttribute("data-active-match", ""));
+    activeMarks.current = marks;
+    marks[0]?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+  }, []);
+
+  const matchIndex = useRef(currentMatch);
   useEffect(() => {
-    if (matches.length === 0 || !syntaxRef.current) return;
-    const marks = syntaxRef.current.querySelectorAll("mark.code-search-mark");
-    const active = marks[currentMatch] as HTMLElement | undefined;
-    if (active) {
-      active.scrollIntoView({ block: "center", behavior: "smooth" });
-    }
-  }, [currentMatch, matches, data]);
+    const container = syntaxRef.current;
+    if (!shownAsSyntax || !container || !matches.length) return;
+    const indexMarks = () => {
+      const indexed = new Map<number, HTMLElement[]>();
+      container.querySelectorAll<HTMLElement>("mark[data-code-match]").forEach((mark) => {
+        const index = Number(mark.dataset.codeMatch);
+        const fragments = indexed.get(index) ?? [];
+        fragments.push(mark);
+        indexed.set(index, fragments);
+      });
+      matchesByIndex.current = indexed;
+      activateMatch(matchIndex.current);
+    };
+    indexMarks();
+    // Prism replaces its plaintext tree once the selected language arrives.
+    const observer = new MutationObserver(indexMarks);
+    observer.observe(container, { childList: true, subtree: true });
+    return () => {
+      observer.disconnect();
+      matchesByIndex.current.clear();
+      activeMarks.current = [];
+    };
+  }, [activateMatch, code, matches.length, shownAsSyntax]);
+
+  useEffect(() => {
+    matchIndex.current = currentMatch;
+    activateMatch(currentMatch);
+  }, [activateMatch, currentMatch]);
 
   // scroll to current match for virtual-scroll mode
   useEffect(() => {
-    if (matches.length === 0 || !containerRef.current) return;
     const idx = matches[currentMatch];
+    if (idx === undefined || !containerRef.current) return;
     const textBefore = data.slice(0, idx);
     const lineBreaks = (textBefore.match(/\n/g) || []).length;
     containerRef.current.scrollTop = Math.max(0, lineBreaks * lineHeight - 200);
@@ -152,15 +191,17 @@ export default function CodeRenderer({
         e.preventDefault();
         searchRef.current?.focus();
       }
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && (searchQuery.length > 0 || document.activeElement === searchRef.current)) {
+        e.preventDefault();
+        e.stopPropagation();
         setSearchQuery("");
         setCurrentMatch(0);
         searchRef.current?.blur();
       }
     };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, []);
+    window.addEventListener("keydown", handler, true);
+    return () => window.removeEventListener("keydown", handler, true);
+  }, [searchQuery]);
 
   const handleSearchNav = useCallback(
     (dir: "next" | "prev") => {
@@ -353,27 +394,15 @@ export default function CodeRenderer({
             </Box>
           </>
         ) : (
-          <Box ref={syntaxRef} sx={{ flex: 1, minHeight: 0, overflow: "auto" }}>
-            <SyntaxHighlighter
-              language={currentDocument.fileType}
-              style={theme.palette.mode === "dark" ? oneDark : coy}
-              showLineNumbers
-              customStyle={{
-                margin: 0,
-                minHeight: "100%",
-                borderRadius: 16,
-                padding: "20px",
-                background: "transparent",
-              }}
-            >
-              {data}
-            </SyntaxHighlighter>
+          <Box ref={syntaxRef} sx={{
+            flex: 1, minHeight: 0, overflow: "auto",
+            "& mark[data-code-match]": { backgroundColor: alpha("#f59e0b", 0.28), color: "inherit", borderRadius: "2px" },
+            "& mark[data-active-match]": { backgroundColor: alpha("#f59e0b", 0.55) },
+          }}>
+            {code}
           </Box>
         )}
       </Box>
     </RendererShell>
   );
 }
-
-CodeRenderer.fileTypes = CODE_LIKE_EXTENSIONS;
-CodeRenderer.weight = 1;

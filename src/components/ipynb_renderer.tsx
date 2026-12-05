@@ -24,6 +24,3 @@ export default function JupiterNotebookRenderer({
         </RendererShell>
     );
 }
-
-JupiterNotebookRenderer.fileTypes = ['ipynb'];
-JupiterNotebookRenderer.weight = 1;

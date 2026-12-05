@@ -223,6 +223,3 @@ export default function XlsxRenderer({
     </RendererShell>
   );
 }
-
-XlsxRenderer.fileTypes = ["xlsx", "xls"];
-XlsxRenderer.weight = 1;

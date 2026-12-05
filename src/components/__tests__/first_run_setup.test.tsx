@@ -1,7 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Link, MemoryRouter, useLocation } from "react-router-dom";
-import FirstRunSetupGate, { FirstRunSetup } from "../first_run_setup";
+import FirstRunSetupGate from "../first_run_setup_gate";
+import { FirstRunSetup } from "../first_run_setup";
 import type { AppConfig } from "../../lib/model";
 
 const mocks = vi.hoisted(() => ({ invoke: vi.fn(), getConfig: vi.fn(), saveConfig: vi.fn(), open: vi.fn(), validatePath: vi.fn(), showQRCode: vi.fn(), qr: { qrcode: "", loading: false, error: "" }, onScanSuccess: undefined as undefined | (() => void), onSavingChange: undefined as undefined | ((saving: boolean) => void) }));

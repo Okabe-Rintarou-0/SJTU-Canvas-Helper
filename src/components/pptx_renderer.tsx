@@ -1,4 +1,4 @@
-import type { DocRenderer, DocRendererProps } from "@cyntler/react-doc-viewer";
+import type { DocRendererProps } from "@cyntler/react-doc-viewer";
 import ChevronLeftRoundedIcon from "@mui/icons-material/ChevronLeftRounded";
 import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
 import { Box, CircularProgress, IconButton, Stack, Typography } from "@mui/material";
@@ -72,7 +72,3 @@ function SlidePreview({ uri }: { uri: string }) {
     </Stack>
   );
 }
-
-PptxRenderer.fileTypes = ["pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"];
-PptxRenderer.weight = 1;
-PptxRenderer.fileLoader = (({ fileLoaderComplete }) => fileLoaderComplete()) satisfies NonNullable<DocRenderer["fileLoader"]>;

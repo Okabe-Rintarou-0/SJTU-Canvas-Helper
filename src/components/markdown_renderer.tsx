@@ -33,6 +33,3 @@ export default function MarkdownRenderer({
     </RendererShell>
   );
 }
-
-MarkdownRenderer.fileTypes = ["md", "markdown", "text/markdown"];
-MarkdownRenderer.weight = 2;

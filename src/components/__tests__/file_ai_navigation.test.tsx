@@ -55,7 +55,7 @@ it("cites a file in the unsent draft when the sidebar has a collapsed saved conv
   fireEvent.click(screen.getByRole("button", { name: "打开 Agents 侧栏" }));
   const sidebar = within(screen.getByRole("complementary", { name: "Agents 侧栏" }));
   fireEvent.click(await sidebar.findByRole("button", { name: "上次的会话 · Canvas Agent" }));
-  fireEvent.change(sidebar.getByRole("textbox", { name: "消息" }), { target: { value: "上次的草稿" } });
+  fireEvent.change(await sidebar.findByRole("textbox", { name: "消息" }, { timeout: 5000 }), { target: { value: "上次的草稿" } });
   fireEvent.click(sidebar.getByRole("button", { name: "收起 Agents 侧栏" }));
 
   const add = within(screen.getByText("作业.pdf").closest("tr")!).getByRole("button", { name: "引用到 Agents" });
@@ -102,7 +102,7 @@ it("prioritizes the file page's course and keeps the conversation alongside the 
     expect(picker.getAllByRole("button").map((row) => row.getAttribute("aria-label")))
       .toEqual(["本课程会话 · Canvas Agent", "更近期的其他会话 · Canvas Agent"]);
     fireEvent.click(picker.getByRole("button", { name: "本课程会话 · Canvas Agent" }));
-    fireEvent.click(sidebar.getByRole("button", { name: "文件要求" }));
+    fireEvent.click(await sidebar.findByRole("button", { name: "文件要求" }, { timeout: 5000 }));
     fireEvent.click(sidebar.getByRole("link", { name: "在原页面打开" }));
     expect(await within(await screen.findByRole("region", { name: "引用文件预览" })).findByText("文件预览内容")).toBeVisible();
     expect(sidebar.getByRole("heading", { name: "本课程会话" })).toBeVisible();
