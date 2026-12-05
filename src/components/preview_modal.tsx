@@ -211,7 +211,17 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
     if (!open || !files.length || attempt.mode !== "local" || attempt.exhausted) return;
     const controller = new AbortController();
     const objectUrls: string[] = [];
-    void Promise.all(files.map((file) => resolveLocalDocument(file, controller.signal, objectUrls)))
+    // Share work only within this attempt; its cleanup owns every generated URL.
+    const pending = new Map<string, Promise<IDocument>>();
+    const documents = files.map((file) => {
+      const key = JSON.stringify([file.id, file.url, file.display_name, file.external_type, file["content-type"]]);
+      const existing = pending.get(key);
+      if (existing) return existing;
+      const document = resolveLocalDocument(file, controller.signal, objectUrls);
+      pending.set(key, document);
+      return document;
+    });
+    void Promise.all(documents)
       .then((docs) => { if (!controller.signal.aborted) setLoaded({ attempt, docs }); })
       .catch(() => { if (!controller.signal.aborted) failLocal(); });
     return () => {
