@@ -539,6 +539,16 @@ fn copy_name(name: &str, suffix: &str) -> String {
     }
 }
 
+fn same_local_path(a: &Path, b: &Path) -> bool {
+    let left = display_path(a);
+    let right = display_path(b);
+    if cfg!(windows) {
+        left.eq_ignore_ascii_case(&right)
+    } else {
+        left == right
+    }
+}
+
 pub(crate) fn write_atomic_bytes(path: &Path, content: &[u8]) -> io::Result<()> {
     let temporary = path.with_file_name(format!(".{}.part", uuid::Uuid::new_v4()));
     let result = fs::write(&temporary, content).and_then(|_| fs::rename(&temporary, path));
@@ -954,12 +964,24 @@ impl App {
             .to_string_lossy()
             .into_owned();
         let mut entry = ManifestFile::new(file, folder, name, format, fingerprint);
-        if destination.save_path.is_some() && path != expected_path {
+        if destination.save_path.is_some() && !same_local_path(&path, &expected_path) {
             entry.explicit_path = Some(display_path(&path));
         }
         store
             .record(SyncTarget::Local, &display_path(&root), entry)
             .await?;
+        Ok(display_path(&path))
+    }
+
+    pub async fn prepare_sync_target_dir(
+        &self,
+        course: Option<&Course>,
+        folder: &str,
+        target_dir: Option<&str>,
+    ) -> Result<String> {
+        let targets = self.get_file_sync_targets(course).await?;
+        let path = absolute(target_dir.unwrap_or(&targets.local_dir))?.join(relative_path(folder)?);
+        fs::create_dir_all(&path)?;
         Ok(display_path(&path))
     }
 
@@ -969,10 +991,10 @@ impl App {
         folder: &str,
         target_dir: Option<&str>,
     ) -> Result<()> {
-        let targets = self.get_file_sync_targets(course).await?;
-        let path = absolute(target_dir.unwrap_or(&targets.local_dir))?.join(relative_path(folder)?);
-        fs::create_dir_all(&path)?;
-        self.open_local_path(&display_path(&path))
+        let path = self
+            .prepare_sync_target_dir(course, folder, target_dir)
+            .await?;
+        self.open_local_path(&path)
     }
 
     pub async fn open_scoped_file(

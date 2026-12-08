@@ -8,9 +8,13 @@ import { enqueuePDFMerge } from "../lib/pdf_tasks";
 import TaskItem from "../components/task_item";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { open as openExternal } from "@tauri-apps/plugin-shell";
 import MoreHorizRoundedIcon from "@mui/icons-material/MoreHorizRounded";
+import OpenInNewRoundedIcon from "@mui/icons-material/OpenInNewRounded";
 import FileSyncDialog from "../components/file_sync_dialog";
 import JBoxDirPickerDialog from "../components/jbox_dir_picker_dialog";
+import JBoxUploadDialog, { type JBoxUploadConfirmation } from "../components/jbox_upload_dialog";
+import { WorkspaceHero } from "../components/workspace_hero";
 import { joinCloudPath, safeFileSegment, type LocalFileStatus, type ScopedFile, type SyncSelection, type SyncTarget, type SyncTargetSettings, type SyncTargets } from "../lib/file_sync";
 import ArrowDropDownRoundedIcon from "@mui/icons-material/ArrowDropDownRounded";
 import DescriptionRoundedIcon from "@mui/icons-material/DescriptionRounded";
@@ -100,12 +104,16 @@ import type { FileSummaryReference } from "../lib/agent_summaries";
 import { surfaceCardSx } from "../lib/styles";
 
 interface FileActionMenuState {
-  action: "row" | "download" | "upload";
-  href?: string;
-  opensExternalSource?: boolean;
+  action: "row" | "download";
   anchorEl: HTMLElement;
   files: File[];
 }
+
+const inlineBadgeSx = {
+  height: 20,
+  fontSize: "0.7rem",
+  "& .MuiChip-label": { px: 0.75 },
+} as const;
 
 type FileSortKey = "size" | "modified";
 type FileSort = { key: FileSortKey; direction: "asc" | "desc" };
@@ -233,7 +241,8 @@ export default function FilesPage() {
   const operating = loadingFolders || loadingEntries;
   const [currentFolderId, setCurrentFolderId] = useState(0);
   const [syncDialog, setSyncDialog] = useState<{ target: SyncTarget; folder?: string } | null>(null);
-  const [cloudPicker, setCloudPicker] = useState<{ files: File[]; batch: boolean } | "bind" | null>(null);
+  const [cloudPickerOpen, setCloudPickerOpen] = useState(false);
+  const [uploadDialog, setUploadDialog] = useState<{ files: File[]; batch: boolean } | null>(null);
   const [targetState, setTargetState] = useState<{ scope: string; value: SyncTargets }>();
   const [selectedFolderIds, setSelectedFolderIds] = useState<number[]>([]);
   const [searchTree, setSearchTree] = useState(false);
@@ -310,7 +319,8 @@ export default function FilesPage() {
     setSelectedFiles([]);
     setSelectedFolderIds([]);
     setSyncDialog(null);
-    setCloudPicker(null);
+    setCloudPickerOpen(false);
+    setUploadDialog(null);
     setTree(undefined);
     setTreeError("");
     setLoadingTree(false);
@@ -556,16 +566,73 @@ export default function FilesPage() {
   const transferableFiles = batchFiles.filter((file) => file.url);
   const batchBusy = selectedFolderIds.length > 0 && !treeFiles;
 
-  async function downloadElsewhere(files: File[], batch: boolean) {
+  async function prepareDefaultLocalDir(folder: string) {
+    const fallback = targets?.localDir ? joinCloudPath(targets.localDir, folder) : undefined;
+    try {
+      const prepared = await invoke<string>("prepare_sync_target_dir", {
+        course: selectedDownloadCourse,
+        folderPath: folder,
+      });
+      return typeof prepared === "string" && prepared.length > 0 ? prepared : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  async function promptDownloadFiles(
+    files: File[],
+    batch: boolean,
+    outputFormat: FileOutputFormat = "original",
+  ) {
     if (batch) {
-      const targetDir = await open({ directory: true, multiple: false, defaultPath: targets?.localDir });
-      if (typeof targetDir === "string") files.forEach((file) => enqueueDownload(file, "original", relativeFolder(file), { targetDir }));
+      const defaultPath = await prepareDefaultLocalDir("");
+      const targetDir = await open({ directory: true, multiple: false, defaultPath });
+      if (typeof targetDir !== "string") return;
+      const targetsToDownload = outputFormat === "pdf" ? files.filter(canConvertFileToPdf) : files;
+      targetsToDownload.forEach((file) =>
+        enqueueDownload(file, outputFormat, relativeFolder(file), { targetDir }),
+      );
       return;
     }
     const file = files[0];
     if (!file) return;
-    const savePath = await save({ defaultPath: joinCloudPath(targets?.localDir ?? "", relativeFolder(file), safeFileSegment(file.display_name || file.filename)) });
-    if (savePath) enqueueDownload(file, "original", relativeFolder(file), { savePath });
+    const folder = relativeFolder(file);
+    const dir = await prepareDefaultLocalDir(folder);
+    const outputName = safeFileSegment(
+      getOutputFile(file, outputFormat).display_name || file.filename,
+    );
+    const sep = dir?.includes("\\") ? "\\" : "/";
+    const defaultPath = dir ? `${dir.replace(/[/\\]+$/, "")}${sep}${outputName}` : outputName;
+    const savePath = await save({
+      defaultPath,
+      ...(outputFormat === "pdf" ? { filters: [{ name: "PDF", extensions: ["pdf"] }] } : {}),
+    });
+    if (savePath) enqueueDownload(file, outputFormat, folder, { savePath });
+  }
+
+  function confirmCloudUpload(result: JBoxUploadConfirmation) {
+    if (!uploadDialog || !targets) return;
+    const { files: targetFiles, batch } = uploadDialog;
+    setUploadDialog(null);
+    for (const file of targetFiles) {
+      const format: FileOutputFormat =
+        result.outputFormat === "pdf" && canConvertFileToPdf(file) ? "pdf" : "original";
+      const folder = batch
+        ? relativeFolder(file)
+        : result.customDir
+          ? ""
+          : relativeFolder(file);
+      const root = batch
+        ? result.targetDir
+        : result.customDir
+          ? result.targetDir
+          : targets.cloudDir;
+      enqueueUpload(file, format, {
+        root,
+        folder,
+        strategy: result.strategy,
+      });
+    }
   }
 
   function runMenu(action: (files: File[], batch: boolean) => void | Promise<unknown>) {
@@ -583,20 +650,28 @@ export default function FilesPage() {
         {inRouter && <FileReferenceRoute />}
       </DownloadCourseContext.Provider>
 
-
       {syncDialog && targets && (
         <FileSyncDialog course={selectedDownloadCourse} currentFolder={currentRelative}
           initialFolder={syncDialog.folder} initialTarget={syncDialog.target}
           targets={targets} changeTargets={changeTargets} close={() => setSyncDialog(null)} start={startSync} />
       )}
-      {cloudPicker && targets && (
-        <JBoxDirPickerDialog initialPath={targets.settings.cloudDir ?? ""} close={() => setCloudPicker(null)}
-          select={async (path) => {
-            if (cloudPicker === "bind") await changeTargets({ cloudDir: path });
-            else cloudPicker.files.forEach((file) => enqueueUpload(file, "original", {
-              root: path, folder: cloudPicker.batch ? relativeFolder(file) : "",
-            }));
-          }} />
+      {cloudPickerOpen && targets && (
+        <JBoxDirPickerDialog initialPath={targets.settings.cloudDir ?? ""} close={() => setCloudPickerOpen(false)}
+          select={async (path) => { await changeTargets({ cloudDir: path }); }} />
+      )}
+      {uploadDialog && targets && (
+        <JBoxUploadDialog
+          files={uploadDialog.files}
+          batch={uploadDialog.batch}
+          defaultDir={
+            uploadDialog.batch
+              ? targets.cloudDir
+              : joinCloudPath(targets.cloudDir, relativeFolder(uploadDialog.files[0]))
+          }
+          defaultStrategy={targets.settings.cloudConflictStrategy}
+          close={() => setUploadDialog(null)}
+          confirm={confirmCloudUpload}
+        />
       )}
 
       <FileOrderSelectModal
@@ -609,7 +684,6 @@ export default function FilesPage() {
         files={supportedMergeFiles}
       />
 
-
       <Menu
         anchorEl={fileActionMenu?.anchorEl}
         open={Boolean(fileActionMenu)}
@@ -617,36 +691,27 @@ export default function FilesPage() {
         anchorOrigin={{ vertical: "bottom", horizontal: "right" }}
         transformOrigin={{ vertical: "top", horizontal: "right" }}
       >
-        {fileActionMenu?.action !== "upload" && [
-          <MenuItem key="save-as" disabled={!fileActionMenu?.files.some((file) => file.url)}
-            onClick={() => runMenu((files, batch) => downloadElsewhere(files, batch))}>下载到其他位置…</MenuItem>,
-          fileActionMenu?.files.some((file) => file.url && canConvertFileToPdf(file)) &&
-            <MenuItem key="download-pdf" onClick={() => runMenu((files) => files.filter(canConvertFileToPdf).forEach((file) => enqueueDownload(file, "pdf")))}>
-              {fileActionMenu.action === "row" ? "转换为 PDF 后下载" : "Office 转 PDF 下载"}
-            </MenuItem>,
-        ]}
-        {fileActionMenu?.action !== "download" && [
-          <MenuItem key="upload-as" disabled={!targets || !fileActionMenu?.files.some((file) => file.url)}
-            onClick={() => runMenu((files, batch) => setCloudPicker({ files, batch }))}>
-            {fileActionMenu?.action === "row" ? "上传到其他云盘目录…" : "选择云盘目录…"}
-          </MenuItem>,
-          fileActionMenu?.files.some((file) => file.url && canConvertFileToPdf(file)) &&
-            <MenuItem key="upload-pdf" disabled={!targets} onClick={() => runMenu((files) => files.filter(canConvertFileToPdf).forEach((file) => enqueueUpload(file, "pdf")))}>
-              {fileActionMenu.action === "row" ? "转换为 PDF 后上传云盘" : "Office 转 PDF 上传"}
-            </MenuItem>,
-        ]}
+        {fileActionMenu?.files.some((file) => file.url && canConvertFileToPdf(file)) && (
+          <MenuItem
+            key="download-pdf"
+            onClick={() => runMenu((files, batch) => promptDownloadFiles(files, batch, "pdf"))}
+          >
+            {fileActionMenu.action === "row" ? "转换为 PDF 后下载" : "Office 转 PDF 下载"}
+          </MenuItem>
+        )}
         {fileActionMenu?.action === "row" && localStatus(fileActionMenu.files[0])?.path && [
           <MenuItem key="open-local" onClick={() => runMenu(([file]) => openLocal(file))}>打开本地文件</MenuItem>,
           <MenuItem key="open-folder" onClick={() => runMenu(([file]) => openLocal(file, true))}>打开所在目录</MenuItem>,
         ]}
-        {fileActionMenu?.href && <MenuItem component="a" href={fileActionMenu.href} target="_blank" rel="noreferrer" onClick={() => setFileActionMenu(null)}>
-          {fileActionMenu.opensExternalSource ? "打开外部来源" : "在 Canvas 打开"}
-        </MenuItem>}
       </Menu>
 
       <Stack spacing={2} sx={{ width: "100%" }}>
-        <Stack direction={{ xs: "column", md: "row" }} alignItems={{ md: "center" }} justifyContent="space-between" gap={1.5}>
-          <Typography variant="h4" component="h1" fontWeight={650}>文件管理</Typography>
+        <WorkspaceHero
+          chipLabel="文件管理"
+          chipIcon={<FolderOpenRoundedIcon />}
+          title="文件浏览与下载"
+          description="按目录浏览和预览 Canvas 文件，下载、上传云盘或按目录同步。"
+          aside={
             <Stack spacing={1} alignItems={{ xs: "stretch", sm: "flex-start", lg: "flex-end" }}
               sx={{ width: { xs: "100%", lg: 440 } }}>
               <ToggleButtonGroup
@@ -674,40 +739,45 @@ export default function FilesPage() {
                 />
               )}
             </Stack>
-        </Stack>
-
-
-        {targets && (
-          <Card sx={surfaceCardSx}>
-            <CardContent sx={{ p: 1.5, "&:last-child": { pb: 1.5 } }}>
-              <Stack spacing={1}>
-                <Stack direction={{ xs: "column", sm: "row" }} alignItems={{ sm: "center" }} gap={0.75}>
-                  <Box sx={{ flex: 1, minWidth: 0 }}>
-                    <Typography variant="caption" color="text.secondary">本地目录</Typography>
-                    <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>{targets.localDir}</Typography>
-                  </Box>
-                  <Stack direction="row" gap={0.5} flexWrap="wrap">
-                    <Button size="small" onClick={() => openDirectory("")}>打开目录</Button>
-                    <Button size="small" onClick={() => void selectLocalDirectory().catch(reportError)}>更改目录</Button>
-                    <Button size="small" variant="contained" startIcon={<DownloadRoundedIcon />}
-                      onClick={() => setSyncDialog({ target: "local" })}>同步到本地</Button>
-                  </Stack>
-                </Stack>
-                <Stack direction={{ xs: "column", sm: "row" }} alignItems={{ sm: "center" }} gap={0.75}>
-                  <Box sx={{ flex: 1, minWidth: 0 }}>
-                    <Typography variant="caption" color="text.secondary">交大云盘</Typography>
-                    <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>{targets.cloudDir || "云盘根目录"}</Typography>
-                  </Box>
-                  <Stack direction="row" gap={0.5} flexWrap="wrap">
-                    <Button size="small" onClick={() => setCloudPicker("bind")}>选择云盘目录</Button>
-                    <Button size="small" variant="outlined" startIcon={<UploadFileRoundedIcon />}
-                      onClick={() => setSyncDialog({ target: "cloud" })}>同步到云盘</Button>
-                  </Stack>
+          }
+          footer={targets ? (
+            <Stack
+              spacing={1}
+              sx={{
+                p: 1.5,
+                borderRadius: "12px",
+                border: "1px solid",
+                borderColor: "divider",
+                bgcolor: (t) =>
+                  t.palette.mode === "dark" ? "rgba(255,255,255,0.03)" : "rgba(31, 42, 36, 0.025)",
+              }}
+            >
+              <Stack direction={{ xs: "column", sm: "row" }} alignItems={{ sm: "center" }} gap={0.75}>
+                <Box sx={{ flex: 1, minWidth: 0, display: "flex", alignItems: "baseline", gap: 1, flexWrap: "wrap" }}>
+                  <Typography variant="caption" color="text.secondary" sx={{ flexShrink: 0, fontWeight: 600 }}>本地目录</Typography>
+                  <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>{targets.localDir}</Typography>
+                </Box>
+                <Stack direction="row" gap={0.5} flexWrap="wrap" sx={{ flexShrink: 0 }}>
+                  <Button size="small" onClick={() => openDirectory("")}>打开目录</Button>
+                  <Button size="small" onClick={() => void selectLocalDirectory().catch(reportError)}>更改目录</Button>
+                  <Button size="small" variant="contained" startIcon={<DownloadRoundedIcon />}
+                    onClick={() => setSyncDialog({ target: "local" })}>同步到本地</Button>
                 </Stack>
               </Stack>
-            </CardContent>
-          </Card>
-        )}
+              <Stack direction={{ xs: "column", sm: "row" }} alignItems={{ sm: "center" }} gap={0.75}>
+                <Box sx={{ flex: 1, minWidth: 0, display: "flex", alignItems: "baseline", gap: 1, flexWrap: "wrap" }}>
+                  <Typography variant="caption" color="text.secondary" sx={{ flexShrink: 0, fontWeight: 600 }}>交大云盘</Typography>
+                  <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>{targets.cloudDir || "云盘根目录"}</Typography>
+                </Box>
+                <Stack direction="row" gap={0.5} flexWrap="wrap" sx={{ flexShrink: 0 }}>
+                  <Button size="small" onClick={() => setCloudPickerOpen(true)}>选择云盘目录</Button>
+                  <Button size="small" variant="outlined" startIcon={<UploadFileRoundedIcon />}
+                    onClick={() => setSyncDialog({ target: "cloud" })}>同步到云盘</Button>
+                </Stack>
+              </Stack>
+            </Stack>
+          ) : undefined}
+        />
 
         <Card sx={surfaceCardSx}>
           <CardContent sx={{ p: { xs: 2, md: 2.5 } }}>
@@ -835,14 +905,24 @@ export default function FilesPage() {
                                 >
                                   {getFileIcon(file)}
                                 </Box>
-                                <Box sx={{ minWidth: 0 }}>
+                                <Box sx={{ minWidth: 0, display: "flex", alignItems: "center", flexWrap: "wrap", columnGap: 0.75, rowGap: 0.25 }}>
                                   <MuiLink
                                     component="button"
                                     type="button"
                                     underline="hover"
                                     color="inherit"
-                                    onClick={(event) => { if (!event.detail || !agentDock.isReferenceDragClick(event.currentTarget)) setPreviewEntry(file); }}
-                                    onPointerDown={canReference ? (event) => agentDock.beginReferenceDrag(event, fileReference(file)) : undefined}
+                                    title={href ? (opensExternalSource ? "单击预览 · Ctrl+单击打开外部来源" : "单击预览 · Ctrl+单击在 Canvas 打开") : "单击预览"}
+                                    onClick={(event) => {
+                                      if ((event.ctrlKey || event.metaKey) && href) {
+                                        event.preventDefault();
+                                        void openExternal(href).catch(reportError);
+                                        return;
+                                      }
+                                      if (!event.detail || !agentDock.isReferenceDragClick(event.currentTarget)) setPreviewEntry(file);
+                                    }}
+                                    onPointerDown={canReference ? (event) => {
+                                      if (!event.ctrlKey && !event.metaKey) agentDock.beginReferenceDrag(event, fileReference(file));
+                                    } : undefined}
                                     onMouseEnter={() => onHoverEntry(file)}
                                     onMouseLeave={onLeaveEntry}
                                     sx={canReference ? {
@@ -852,15 +932,30 @@ export default function FilesPage() {
                                     {filePrefix}
                                     {file.display_name}
                                   </MuiLink>
-
-                                  {searchTree && relativeFolder(file) && (
-                                    <Typography variant="caption" color="text.secondary" display="block" sx={{ overflowWrap: "anywhere" }}>{relativeFolder(file)}</Typography>
+                                  {status && status.status !== "not_synced" && (
+                                    <Chip
+                                      size="small"
+                                      variant="outlined"
+                                      label={localLabels[status.status]}
+                                      color={status.status === "synced" ? "success" : "warning"}
+                                      title={status.legacy ? "位于旧版下载目录" : undefined}
+                                      sx={inlineBadgeSx}
+                                    />
                                   )}
-                                  {status && <Stack direction="row" flexWrap="wrap" gap={0.5} sx={{ mt: status.status !== "not_synced" || status.cloudSynced ? 0.5 : 0 }}>
-                                    {status.status !== "not_synced" && <Chip size="small" variant="outlined" label={localLabels[status.status]}
-                                      color={status.status === "synced" ? "success" : "warning"} title={status.legacy ? "位于旧版下载目录" : undefined} />}
-                                    {status.cloudSynced && <Chip size="small" variant="outlined" label="云盘已同步" color="primary" />}
-                                  </Stack>}
+                                  {status?.cloudSynced && (
+                                    <Chip
+                                      size="small"
+                                      variant="outlined"
+                                      label="云盘已同步"
+                                      color="primary"
+                                      sx={inlineBadgeSx}
+                                    />
+                                  )}
+                                  {searchTree && relativeFolder(file) && (
+                                    <Typography component="span" variant="caption" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>
+                                      {relativeFolder(file)}
+                                    </Typography>
+                                  )}
                                 </Box>
                               </Stack>
                             </TableCell>
@@ -875,23 +970,38 @@ export default function FilesPage() {
                                 justifyContent="flex-end"
                                 useFlexGap
                               >
-
                                 {file.url && <>
                                   <Button size="small" aria-label="下载" title="下载" sx={fileActionSx}
-                                    startIcon={<DownloadRoundedIcon />} onClick={() => enqueueDownload(file)}>
+                                    startIcon={<DownloadRoundedIcon />} onClick={() => void promptDownloadFiles([file], false).catch(reportError)}>
                                     <Box component="span" sx={fileActionLabelSx}>下载</Box>
                                   </Button>
                                   <Button size="small" aria-label="上传云盘" title="上传云盘" sx={fileActionSx} disabled={!targets}
-                                    startIcon={<UploadFileRoundedIcon />} onClick={() => enqueueUpload(file)}>
+                                    startIcon={<UploadFileRoundedIcon />} onClick={() => setUploadDialog({ files: [file], batch: false })}>
                                     <Box component="span" sx={fileActionLabelSx}>上传云盘</Box>
                                   </Button>
                                 </>}
+                                {href && (
+                                  <IconButton
+                                    component="a"
+                                    href={href}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    size="small"
+                                    color="primary"
+                                    aria-label={opensExternalSource ? "打开外部来源" : "在 Canvas 打开"}
+                                    title={opensExternalSource ? "打开外部来源" : "在 Canvas 打开"}
+                                  >
+                                    <OpenInNewRoundedIcon fontSize="small" />
+                                  </IconButton>
+                                )}
                                 {status?.path && <IconButton size="small" color="primary" aria-label="打开本地" title="打开本地"
                                   onClick={() => openLocal(file)}><FolderOpenRoundedIcon fontSize="small" /></IconButton>}
-                                <IconButton size="small" aria-label="更多文件操作" title="更多文件操作"
-                                  onClick={(event) => setFileActionMenu({ action: "row", anchorEl: event.currentTarget, files: [file], href: href || undefined, opensExternalSource })}>
-                                  <MoreHorizRoundedIcon fontSize="small" />
-                                </IconButton>
+                                {((file.url && canConvertFileToPdf(file)) || Boolean(status?.path)) && (
+                                  <IconButton size="small" aria-label="更多文件操作" title="更多文件操作"
+                                    onClick={(event) => setFileActionMenu({ action: "row", anchorEl: event.currentTarget, files: [file] })}>
+                                    <MoreHorizRoundedIcon fontSize="small" />
+                                  </IconButton>
+                                )}
                                 {canReference && <CanvasAgentReferenceButton onClick={() => agentDock.show(fileReference(file))} />}
                               </Stack>
                             </TableCell>
@@ -1002,17 +1112,15 @@ export default function FilesPage() {
                   <Stack direction="row" gap={0.5} flexWrap="wrap">
                     <Button size="small" onClick={() => { setSelectedFiles([]); setSelectedFolderIds([]); }}>清空选择</Button>
                     <Button size="small" startIcon={<DownloadRoundedIcon />} disabled={batchBusy || !transferableFiles.length}
-                      onClick={() => transferableFiles.forEach((file) => enqueueDownload(file))}>批量下载</Button>
-                    <IconButton size="small" aria-label="批量下载选项" disabled={batchBusy || !transferableFiles.length}
-                      onClick={(event) => setFileActionMenu({ action: "download", anchorEl: event.currentTarget, files: transferableFiles })}>
-                      <ArrowDropDownRoundedIcon fontSize="small" />
-                    </IconButton>
+                      onClick={() => void promptDownloadFiles(transferableFiles, true).catch(reportError)}>批量下载</Button>
+                    {transferableFiles.some(canConvertFileToPdf) && (
+                      <IconButton size="small" aria-label="批量下载选项" disabled={batchBusy}
+                        onClick={(event) => setFileActionMenu({ action: "download", anchorEl: event.currentTarget, files: transferableFiles })}>
+                        <ArrowDropDownRoundedIcon fontSize="small" />
+                      </IconButton>
+                    )}
                     <Button size="small" startIcon={<UploadFileRoundedIcon />} disabled={batchBusy || !transferableFiles.length || !targets}
-                      onClick={() => transferableFiles.forEach((file) => enqueueUpload(file))}>批量上传云盘</Button>
-                    <IconButton size="small" aria-label="批量上传选项" disabled={batchBusy || !transferableFiles.length || !targets}
-                      onClick={(event) => setFileActionMenu({ action: "upload", anchorEl: event.currentTarget, files: transferableFiles })}>
-                      <ArrowDropDownRoundedIcon fontSize="small" />
-                    </IconButton>
+                      onClick={() => setUploadDialog({ files: transferableFiles, batch: true })}>批量上传云盘</Button>
                     <Button size="small" disabled={batchBusy || supportedMergeFiles.length < 2}
                       onClick={() => setOpenFileOrderSelectModal(true)}>合并 Word/PDF/PPTX</Button>
                   </Stack>

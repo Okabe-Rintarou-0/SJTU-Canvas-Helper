@@ -730,6 +730,11 @@ async fn delete_sync_local_files(course: Option<Course>, account: Option<String>
 }
 
 #[tauri::command]
+async fn prepare_sync_target_dir(course: Option<Course>, folder_path: Option<String>, target_dir: Option<String>) -> Result<String> {
+    APP.prepare_sync_target_dir(course.as_ref(), folder_path.as_deref().unwrap_or_default(), target_dir.as_deref()).await
+}
+
+#[tauri::command]
 async fn open_sync_target_dir(course: Option<Course>, folder_path: Option<String>, target_dir: Option<String>) -> Result<()> {
     APP.open_sync_target_dir(course.as_ref(), folder_path.as_deref().unwrap_or_default(), target_dir.as_deref()).await
 }
@@ -1403,6 +1408,7 @@ async fn main() -> Result<()> {
             plan_files_sync,
             inspect_files_local_status,
             delete_sync_local_files,
+            prepare_sync_target_dir,
             open_sync_target_dir,
             open_course_file,
             open_my_file,

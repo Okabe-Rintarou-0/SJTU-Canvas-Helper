@@ -8,13 +8,14 @@ import type { Course, DraggableItem } from "../../lib/model";
 import { createDataMock } from "../../test/app_data_mock";
 
 const mocks = vi.hoisted(() => ({
-  invoke: vi.fn(), save: vi.fn(), listen: vi.fn(), enqueueTask: vi.fn(), enqueuePDFMerge: vi.fn(), noop: vi.fn(), empty: [],
+  invoke: vi.fn(), save: vi.fn(), openDialog: vi.fn(), openExternal: vi.fn(), listen: vi.fn(), enqueueTask: vi.fn(), enqueuePDFMerge: vi.fn(), noop: vi.fn(), empty: [],
   courses: [] as Course[], selectedCourseId: -1,
   files: [{ id: 12, key: "file", uuid: "file", display_name: "作业.pdf", url: "https://example.com/file", size: 20 }],
   messages: { info: vi.fn(), error: vi.fn(), warning: vi.fn(), success: vi.fn() },
 }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke, Channel: class { onmessage = () => {}; } }));
-vi.mock("@tauri-apps/plugin-dialog", () => ({ save: mocks.save, open: vi.fn() }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ save: mocks.save, open: mocks.openDialog }));
+vi.mock("@tauri-apps/plugin-shell", () => ({ open: mocks.openExternal }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: mocks.listen }));
 vi.mock("../../lib/task_runtime", () => ({ enqueueTask: mocks.enqueueTask }));
 vi.mock("../../lib/task_hooks", () => ({ useLegacyTasks: () => mocks.empty, useTasks: () => mocks.empty }));
@@ -39,7 +40,7 @@ vi.mock("../draggable_list", () => ({ default: ({ items, onDragEnd }: { items: D
   <button onClick={() => onDragEnd([...items].reverse())}>调换顺序</button>
 </div> }));
 
-afterEach(() => { cleanup(); canvasAgentSession.reset(); mocks.invoke.mockReset(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); canvasAgentSession.reset(); mocks.invoke.mockReset(); mocks.save.mockReset(); mocks.openDialog.mockReset(); mocks.openExternal.mockReset().mockResolvedValue(undefined); vi.restoreAllMocks(); });
 
 it("cites a file in the unsent draft when the sidebar has a collapsed saved conversation", async () => {
   const data = createDataMock();
@@ -329,8 +330,11 @@ it("sorts folder files, separates preview from Canvas, and queues batches", asyn
   mocks.courses = [course];
   mocks.selectedCourseId = course.id;
   mocks.enqueueTask.mockClear();
+  mocks.noop.mockClear();
+  mocks.openDialog.mockResolvedValue(syncTargets.localDir);
   mocks.invoke.mockImplementation(async (command) => {
     if (command === "get_file_sync_targets") return syncTargets;
+    if (command === "prepare_sync_target_dir") return syncTargets.localDir;
     if (command === "list_course_folders") return [{ id: 2, name: "course files", full_name: "course files" }];
     if (command === "list_folder_files") return [pdf, doc];
     return [];
@@ -340,11 +344,13 @@ it("sorts folder files, separates preview from Canvas, and queues batches", asyn
     const preview = await screen.findByRole("button", { name: pdf.display_name });
     fireEvent.click(preview);
     expect(mocks.noop).toHaveBeenCalledWith(expect.objectContaining({ id: pdf.id }));
-    fireEvent.click(within(preview.closest("tr")!).getByRole("button", { name: "更多文件操作" }));
-    expect(screen.getByRole("menuitem", { name: "在 Canvas 打开" }))
+    expect(within(preview.closest("tr")!).getByRole("link", { name: "在 Canvas 打开" }))
       .toHaveAttribute("href", "https://example.com/courses/37/files?preview=7");
-    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+
+    mocks.noop.mockClear();
+    fireEvent.click(preview, { ctrlKey: true });
+    expect(mocks.openExternal).toHaveBeenCalledWith("https://example.com/courses/37/files?preview=7");
+    expect(mocks.noop).not.toHaveBeenCalled();
 
     const names = () => screen.getAllByRole("row").slice(1).map((row) => within(row).getAllByRole("cell")[1].textContent);
     fireEvent.click(screen.getByRole("button", { name: "文件大小" }));
@@ -356,10 +362,13 @@ it("sorts folder files, separates preview from Canvas, and queues batches", asyn
 
     fireEvent.click(screen.getByRole("checkbox", { name: "选择所有可见文件" }));
     fireEvent.click(screen.getByRole("button", { name: "批量下载" }));
+    await waitFor(() => expect(mocks.enqueueTask).toHaveBeenCalledTimes(2));
+    expect(mocks.openDialog).toHaveBeenCalledWith(expect.objectContaining({ directory: true, defaultPath: syncTargets.localDir }));
     expect(mocks.enqueueTask.mock.calls.map(([task]) => task.kind)).toEqual(["file", "file"]);
-    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
 
     fireEvent.click(screen.getByRole("button", { name: "批量上传云盘" }));
+    const uploadDialog = await screen.findByRole("dialog", { name: "上传 2 个文件到交大云盘" });
+    fireEvent.click(within(uploadDialog).getByRole("button", { name: "开始上传" }));
     expect(mocks.enqueueTask.mock.calls.map(([task]) => task.kind)).toEqual(["file", "file", "upload", "upload"]);
     expect(mocks.enqueueTask.mock.calls.slice(2).map(([task]) => task.outputPath))
       .toEqual(["交大云盘/Canvas/Fall/测试课程/提纲.docx", "交大云盘/Canvas/Fall/测试课程/讲义.pdf"]);
@@ -371,16 +380,17 @@ it("sorts folder files, separates preview from Canvas, and queues batches", asyn
 }, 30_000);
 
 
-it("downloads directly to the bound directory, supports Save As, and shows local and cloud badges", async () => {
+it("prompts Save/Upload dialogs defaulting to bound directories and renders inline badges", async () => {
   const course = { id: 37, name: "测试课程", term: { id: 2, name: "Fall" } } as Course;
   const file = { ...mocks.files[0], filename: "作业.pdf", folder_id: 2 };
   mocks.files.splice(0, 1);
   mocks.courses = [course];
   mocks.selectedCourseId = course.id;
   mocks.enqueueTask.mockClear();
-  mocks.save.mockResolvedValue("D:/Other/另存.pdf");
+  mocks.save.mockResolvedValueOnce("D:/Canvas/下载/作业.pdf").mockResolvedValueOnce("D:/Other/另存.pdf");
   mocks.invoke.mockImplementation(async (command) => {
     if (command === "get_file_sync_targets") return syncTargets;
+    if (command === "prepare_sync_target_dir") return syncTargets.localDir;
     if (command === "list_course_folders") return [{ id: 2, name: "course files" }];
     if (command === "list_folder_files") return [file];
     if (command === "inspect_files_local_status") return [{ id: file.id, uuid: file.uuid, path: "D:/Canvas/下载/作业.pdf", status: "remote_updated", cloudSynced: true }];
@@ -392,15 +402,23 @@ it("downloads directly to the bound directory, supports Save As, and shows local
     expect(await row.findByText("有更新")).toBeVisible();
     expect(row.getByText("云盘已同步")).toBeVisible();
     fireEvent.click(row.getByRole("button", { name: "下载" }));
-    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
-    const context = { setOpen: vi.fn() };
+    await waitFor(() => expect(mocks.enqueueTask).toHaveBeenCalledTimes(1));
+    expect(mocks.save).toHaveBeenCalledWith(expect.objectContaining({ defaultPath: "D:/Canvas/下载/作业.pdf" }));
+    const context = { setOpen: vi.fn(), update: vi.fn() };
     await mocks.enqueueTask.mock.calls[0][0].run(context);
-    expect(mocks.invoke).toHaveBeenCalledWith("download_course_file", expect.objectContaining({ targetDir: syncTargets.localDir }));
-    fireEvent.click(row.getByRole("button", { name: "更多文件操作" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "下载到其他位置…" }));
+    expect(mocks.invoke).toHaveBeenCalledWith("download_course_file", expect.objectContaining({ savePath: "D:/Canvas/下载/作业.pdf" }));
+
+    fireEvent.click(row.getByRole("button", { name: "下载" }));
     await waitFor(() => expect(mocks.enqueueTask).toHaveBeenCalledTimes(2));
     await mocks.enqueueTask.mock.calls[1][0].run(context);
     expect(mocks.invoke).toHaveBeenCalledWith("download_course_file", expect.objectContaining({ savePath: "D:/Other/另存.pdf" }));
+
+    fireEvent.click(row.getByRole("button", { name: "上传云盘" }));
+    const dialog = await screen.findByRole("dialog", { name: "上传到交大云盘" });
+    expect(within(dialog).getByText("交大云盘 / Canvas/Fall/测试课程")).toBeVisible();
+    fireEvent.click(within(dialog).getByRole("button", { name: "开始上传" }));
+    expect(mocks.enqueueTask).toHaveBeenCalledTimes(3);
+    expect(mocks.enqueueTask.mock.calls[2][0].outputPath).toBe("交大云盘/Canvas/Fall/测试课程/作业.pdf");
   } finally {
     mocks.files.push(file);
     mocks.courses = [];
@@ -416,8 +434,10 @@ it("finds case-insensitive matches in other folders and resolves selected folder
   mocks.courses = [course];
   mocks.selectedCourseId = course.id;
   mocks.enqueueTask.mockClear();
+  mocks.openDialog.mockResolvedValue(syncTargets.localDir);
   mocks.invoke.mockImplementation(async (command) => {
     if (command === "get_file_sync_targets") return syncTargets;
+    if (command === "prepare_sync_target_dir") return syncTargets.localDir;
     if (command === "list_course_folders") return [root, folder];
     if (command === "list_folder_folders") return [folder];
     if (command === "list_scope_files") return [{ file, relativeFolder: "讲义/实验" }];
@@ -429,9 +449,9 @@ it("finds case-insensitive matches in other folders and resolves selected folder
     const download = screen.getByRole("button", { name: "批量下载" });
     await waitFor(() => expect(download).toBeEnabled());
     fireEvent.click(download);
-    expect(mocks.enqueueTask).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    await waitFor(() => expect(mocks.enqueueTask).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       outputPath: syncTargets.localDir + "/讲义/实验/LAB.PDF",
-    }));
+    })));
     fireEvent.change(screen.getByRole("textbox", { name: "搜索文件" }), { target: { value: "lab" } });
     expect(screen.queryByRole("button", { name: file.display_name })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("checkbox", { name: "搜索全部子目录" }));
