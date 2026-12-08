@@ -9,6 +9,7 @@ import {
   Button,
   Card,
   CardContent,
+  Chip,
   IconButton,
   LinearProgress,
   Link as MuiLink,
@@ -27,7 +28,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link as RouterLink } from "react-router-dom";
 import BasicLayout from "../components/layout";
 import { WorkspaceHero } from "../components/workspace_hero";
-import type { CalendarEvent, Colors, Course } from "../lib/model";
+import type { Assignment, CalendarEvent, Colors, Course } from "../lib/model";
 import { surfaceCardSx } from "../lib/styles";
 
 const weekdayLabels = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
@@ -36,15 +37,24 @@ const weekColumns = "repeat(7, minmax(0, 1fr))";
 type CalendarSources = {
   colors: Colors["custom_colors"];
   courses: Map<string, Course>;
+  studentCourseIds: Set<number>;
+};
+
+type AssignmentStatus = {
+  label: string;
+  color: "default" | "error" | "info" | "success" | "warning";
+  needsAction?: boolean;
 };
 
 type CalendarAssignment = {
   key: string;
   title: string;
+  assignmentId: number;
   courseId: number;
   courseName: string;
   date: Dayjs;
   closes: boolean;
+  status: AssignmentStatus;
   color?: string;
 };
 
@@ -53,6 +63,8 @@ type EventResult = { events: CalendarEvent[]; error?: true };
 const emptyEvents: CalendarEvent[] = [];
 
 const dateKey = (date: Dayjs) => date.format("YYYY-MM-DD");
+const hasPassed = (timestamp: string | null | undefined, now: Dayjs) =>
+  Boolean(timestamp && dayjs(timestamp).valueOf() <= now.valueOf());
 
 function getMonthGridDates(month: Dayjs) {
   const firstDay = month.startOf("month");
@@ -68,10 +80,52 @@ function loadDatedEvents(sources: CalendarSources, start: Dayjs, end: Dayjs) {
     contextCodes: [...sources.courses.keys()],
     startDate: start.toISOString(),
     endDate: end.toISOString(),
+    includeSubmission: true,
   });
 }
 
-function collectAssignments(sources: CalendarSources, events: CalendarEvent[], start: Dayjs, end: Dayjs) {
+function getAssignmentStatus(assignment: Assignment, isStudent: boolean, now: Dayjs): AssignmentStatus {
+  const { submission, needs_grading_count: gradingCount, submission_types: submissionTypes } = assignment;
+  if (assignment.published === false) return { label: "未发布", color: "default" };
+  if (!isStudent && gradingCount != null) {
+    return gradingCount > 0
+      ? { label: `${gradingCount} 份待批改`, color: "warning", needsAction: true }
+      : { label: "暂无待批改", color: "success" };
+  }
+  if (submission?.excused) return { label: "已免除", color: "default" };
+  if (submission?.workflow_state === "graded" && !submission.missing) {
+    return { label: "已评分", color: "success" };
+  }
+  if (submission?.workflow_state === "pending_review") {
+    return { label: "已提交 · 待评分", color: "info" };
+  }
+  if (submission?.workflow_state === "submitted" || submission?.submitted_at) {
+    return { label: submission.late ? "已提交（迟交）" : "已提交", color: "success" };
+  }
+  // The calendar response can report whether the student submitted without a submission object.
+  const userSubmitted = isStudent ? assignment.user_submitted : undefined;
+  if (userSubmitted) return { label: "已提交", color: "success" };
+  if (submissionTypes?.some((type) => type === "none" || type === "not_graded")) {
+    return { label: "无需提交", color: "default" };
+  }
+  if ((!submission && userSubmitted !== false) || !submissionTypes?.length) {
+    return { label: "状态未知", color: "default" };
+  }
+
+  const { due_at: due, lock_at: lock, unlock_at: unlock } = assignment;
+  if (hasPassed(lock, now)) {
+    return { label: "已关闭 · 未提交", color: "error" };
+  }
+  if (unlock && dayjs(unlock).isAfter(now)) return { label: "尚未开放", color: "info" };
+  if (assignment.locked_for_user) return { label: "已锁定", color: "default" };
+  if (submission?.missing || hasPassed(due, now)) {
+    return { label: "逾期未交", color: "error", needsAction: true };
+  }
+  const onPaper = submissionTypes.includes("on_paper");
+  return { label: onPaper ? "待线下提交" : "待提交", color: "warning", needsAction: true };
+}
+
+function collectAssignments(sources: CalendarSources, events: CalendarEvent[], start: Dayjs, end: Dayjs, now: Dayjs) {
   const items = new Map<string, CalendarAssignment>();
   for (const event of events) {
     const course = sources.courses.get(event.context_code);
@@ -85,20 +139,24 @@ function collectAssignments(sources: CalendarSources, events: CalendarEvent[], s
     items.set(key, {
       key,
       title: event.title,
+      assignmentId: event.assignment.id,
       courseId: course.id,
       courseName: course.name || event.context_name,
       date,
       closes: !due && Boolean(lock),
+      status: getAssignmentStatus(event.assignment, sources.studentCourseIds.has(course.id), now),
       color: sources.colors[event.context_code],
     });
   }
-  return [...items.values()].sort((left, right) => left.date.valueOf() - right.date.valueOf());
+  return [...items.values()].sort((left, right) =>
+    Number(Boolean(right.status.needsAction)) - Number(Boolean(left.status.needsAction)) ||
+    left.date.valueOf() - right.date.valueOf()
+  );
 }
 
-function getRemainingTime({ date, closes }: CalendarAssignment, now: Dayjs) {
+function getRemainingTime(date: Dayjs, now: Dayjs) {
   const minutes = date.diff(now, "minute");
-  if (!date.isAfter(now)) return closes ? "已关闭" : "已截止";
-  if (minutes < 1) return "不足 1 分钟";
+  if (minutes < 1) return "剩余不足 1 分钟";
   const hours = Math.floor(minutes / 60);
   const days = Math.floor(hours / 24);
   if (days) return `剩 ${days} 天 ${hours % 24} 小时`;
@@ -109,61 +167,81 @@ function getRemainingTime({ date, closes }: CalendarAssignment, now: Dayjs) {
 function AssignmentLink({ item, inCalendar = false, now }: {
   item: CalendarAssignment;
   inCalendar?: boolean;
-  now?: Dayjs;
+  now: Dayjs;
 }) {
   const theme = useTheme();
   const color = item.color || theme.palette.primary.main;
-  const localTime = item.date.format("HH:mm");
-  const dateLabel = item.closes ? "关闭 " : "";
-  const calendarTitle = `${item.title} · ${item.courseName} · ${dateLabel}${localTime}`;
+  const { status } = item;
+  const statusColor = status.color === "default" ? "text.secondary" : `${status.color}.main`;
+  const dateLabel = item.closes ? "关闭" : "截止";
+  const calendarTitle = `${item.title} · ${item.courseName} · ${status.label} · ${dateLabel} ${item.date.format("HH:mm")}`;
 
   return (
     <Tooltip title={inCalendar ? calendarTitle : ""} placement="top">
       <MuiLink
         component={RouterLink}
-        to={`/assignments?id=${item.courseId}`}
+        to={`/assignments?id=${item.courseId}&assignmentId=${item.assignmentId}`}
         underline="hover"
         onClick={inCalendar ? (event) => event.stopPropagation() : undefined}
         sx={{
-          display: "flex", justifyContent: "space-between", gap: 0.75, minWidth: 0,
-          px: inCalendar ? 0.5 : 0.75, py: inCalendar ? 0.25 : 0.5,
-          borderLeft: "3px solid", borderColor: color, borderRadius: "4px",
-          bgcolor: inCalendar ? alpha(color, 0.1) : undefined,
+          display: "block", minWidth: 0,
+          px: inCalendar ? 0.5 : 1, py: inCalendar ? 0.25 : 0.875,
+          borderLeft: "3px solid", borderColor: color, borderRadius: 1,
+          bgcolor: inCalendar ? alpha(color, 0.1) : "action.hover",
           color: "text.primary",
           "&:hover": { bgcolor: alpha(color, 0.16) },
         }}
       >
-        <Box sx={{ minWidth: 0 }}>
-          <Typography component="span" variant={inCalendar ? "caption" : "body2"}
-            noWrap={inCalendar} sx={{ display: "block", fontWeight: 600, overflowWrap: "anywhere", lineHeight: 1.35 }}>
-            {item.title}
+        <Typography component="span" variant={inCalendar ? "caption" : "body2"}
+          noWrap={inCalendar} sx={{ display: "block", fontWeight: 600, overflowWrap: "anywhere", lineHeight: 1.35 }}>
+          {item.title}
+        </Typography>
+        {inCalendar ? (
+          <Typography component="span" variant="caption" color="text.secondary" noWrap
+            sx={{ display: "block", lineHeight: 1.35 }}>
+            <Box component="span" sx={{ color: statusColor, fontWeight: status.needsAction ? 700 : 400 }}>
+              {status.label}
+            </Box>
+            {" · "}{item.courseName}
           </Typography>
-          <Typography component="span" variant="caption" color="text.secondary"
-            noWrap={inCalendar} sx={{ display: "block", overflowWrap: "anywhere", lineHeight: 1.35 }}>
-            {item.courseName}
-          </Typography>
-        </Box>
-        {!inCalendar && (
-          <Stack alignItems="flex-end" sx={{ whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" }}>
-            <Typography component="time" dateTime={item.date.toISOString()} variant="caption" color="text.secondary">
-              {dateLabel}{item.date.format("M/D HH:mm")}
+        ) : (
+          <>
+            <Typography component="span" variant="caption" color="text.secondary"
+              sx={{ display: "block", overflowWrap: "anywhere", lineHeight: 1.5 }}>
+              {item.courseName}
             </Typography>
-            {now && (
-              <Typography variant="caption" color={item.date.diff(now, "hour") < 24 ? "warning.main" : "text.secondary"}>
-                {getRemainingTime(item, now)}
+            <Stack component="span" direction="row" flexWrap="wrap" alignItems="center" gap={0.5} sx={{ mt: 0.5 }}>
+              <Chip component="span" size="small" label={status.label} color={status.color}
+                variant={status.needsAction ? "filled" : "outlined"} />
+              <Typography component="time" dateTime={item.date.toISOString()} variant="caption" color="text.secondary"
+                sx={{ whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" }}>
+                {dateLabel} {item.date.format("M/D HH:mm")}
               </Typography>
-            )}
-          </Stack>
+              {status.needsAction && item.date.isAfter(now) && (
+                <Typography component="span" variant="caption"
+                  color={item.date.diff(now, "hour") < 24 ? "warning.main" : "text.secondary"}>
+                  {getRemainingTime(item.date, now)}
+                </Typography>
+              )}
+            </Stack>
+          </>
         )}
       </MuiLink>
     </Tooltip>
   );
 }
 
-function Agenda({ title, result, empty, now }: { title: string; result?: CalendarResult; empty: string; now?: Dayjs }) {
+function Agenda({ title, result, empty, now }: { title: string; result?: CalendarResult; empty: string; now: Dayjs }) {
+  const pending = result?.items.filter((item) => item.status.needsAction).length ?? 0;
   return (
-    <Box>
-      <Typography component="h2" variant="subtitle1" sx={{ fontWeight: 700, mb: 0.75 }}>{title}</Typography>
+    <Box component="section" aria-label={title}>
+      <Stack direction="row" alignItems="baseline" justifyContent="space-between" flexWrap="wrap" columnGap={1}
+        sx={{ mb: 0.75 }}>
+        <Typography component="h2" variant="subtitle1" fontWeight={700}>{title}</Typography>
+        {pending > 0 && (
+          <Typography variant="caption" color="warning.main">{pending} 项待处理</Typography>
+        )}
+      </Stack>
       {!result ? <LinearProgress aria-label={`正在加载${title}`} /> : result.error ? (
         <Typography variant="body2" color="error">读取事项失败。</Typography>
       ) : result.items.length > 0 ? (
@@ -178,16 +256,21 @@ function Agenda({ title, result, empty, now }: { title: string; result?: Calenda
 }
 
 export default function CalendarPage() {
-  const today = dayjs();
+  const [now, setNow] = useState(() => dayjs());
+  const dayStart = now.startOf("day").valueOf();
   const [currentMonth, setCurrentMonth] = useState(() => dayjs().startOf("month"));
   const [selectedDate, setSelectedDate] = useState(() => dayjs());
   const [sources, setSources] = useState<CalendarSources>();
   const [sourceError, setSourceError] = useState(false);
   const [lockDateError, setLockDateError] = useState(false);
   const [monthResult, setMonthResult] = useState<{ month: Dayjs; result: EventResult }>();
-  const [upcomingResult, setUpcomingResult] = useState<EventResult>();
-  const [upcomingStart] = useState(() => dayjs());
+  const [upcomingResult, setUpcomingResult] = useState<{ dayStart: number; result: EventResult }>();
   const [lockOnlyEvents, setLockOnlyEvents] = useState(emptyEvents);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(dayjs()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -195,22 +278,23 @@ export default function CalendarPage() {
       .then(([{ custom_colors: colors }, courses]) => {
         if (!active) return;
         const courseMap = new Map<string, Course>();
-        const studentCourseIds: number[] = [];
+        const studentCourseIds = new Set<number>();
         const otherContextCodes: string[] = [];
         for (const course of courses) {
           const context = `course_${course.id}`;
           courseMap.set(context, course);
           const isStudent = course.enrollments?.some(({ type, role }) =>
-            type === "student" || type === "StudentEnrollment" || role === "StudentEnrollment"
+            ["student", "StudentEnrollment", "TemporaryStudentEnrollment"].includes(type) ||
+            role === "StudentEnrollment" || role === "TemporaryStudentEnrollment"
           );
-          if (isStudent) studentCourseIds.push(course.id);
+          if (isStudent) studentCourseIds.add(course.id);
           else otherContextCodes.push(context);
         }
-        setSources({ colors, courses: courseMap });
+        setSources({ colors, courses: courseMap, studentCourseIds });
         if (courseMap.size) {
           void invoke<EventResult & { incomplete: boolean }>("list_calendar_assignments_with_only_lock_dates", {
             contextCodes: otherContextCodes,
-            studentCourseIds,
+            studentCourseIds: [...studentCourseIds],
           })
             .then(({ events, incomplete }) => {
               if (!active) return;
@@ -236,11 +320,12 @@ export default function CalendarPage() {
   useEffect(() => {
     if (!sources) return;
     let active = true;
-    const finish = (result: EventResult) => { if (active) setUpcomingResult(result); };
-    void loadDatedEvents(sources, upcomingStart, upcomingStart.add(7, "day"))
+    const finish = (result: EventResult) => { if (active) setUpcomingResult({ dayStart, result }); };
+    const start = dayjs(dayStart);
+    void loadDatedEvents(sources, start, start.add(7, "day").endOf("day"))
       .then((events) => finish({ events }), () => finish({ events: [], error: true }));
     return () => { active = false; };
-  }, [sources, upcomingStart]);
+  }, [sources, dayStart]);
 
   const selectDate = useCallback((date: Dayjs) => {
     setCurrentMonth((previous) => previous.isSame(date, "month") ? previous : date.startOf("month"));
@@ -266,16 +351,17 @@ export default function CalendarPage() {
   }, [changeMonth, currentMonth]);
 
   const visibleMonth = monthResult?.month === currentMonth ? monthResult.result : undefined;
-  const upcoming = useMemo(() => sources && upcomingResult && ({
-    items: collectAssignments(sources, [...upcomingResult.events, ...lockOnlyEvents], upcomingStart, upcomingStart.add(7, "day")),
-    error: upcomingResult.error,
-  }), [sources, upcomingResult, lockOnlyEvents, upcomingStart]);
+  const visibleUpcoming = upcomingResult?.dayStart === dayStart ? upcomingResult.result : undefined;
+  const upcoming = useMemo(() => sources && visibleUpcoming && ({
+    items: collectAssignments(sources, [...visibleUpcoming.events, ...lockOnlyEvents], now, now.add(7, "day"), now),
+    error: visibleUpcoming.error,
+  }), [sources, visibleUpcoming, lockOnlyEvents, now]);
   const dates = useMemo(() => getMonthGridDates(currentMonth), [currentMonth]);
   const byDate = useMemo(() => {
     const indexed = new Map<string, CalendarAssignment[]>();
     if (!sources || !visibleMonth) return indexed;
     const monthItems = collectAssignments(
-      sources, [...visibleMonth.events, ...lockOnlyEvents], currentMonth.startOf("month"), currentMonth.endOf("month")
+      sources, [...visibleMonth.events, ...lockOnlyEvents], currentMonth.startOf("month"), currentMonth.endOf("month"), now
     );
     for (const item of monthItems) {
       const key = dateKey(item.date);
@@ -284,7 +370,7 @@ export default function CalendarPage() {
       else indexed.set(key, [item]);
     }
     return indexed;
-  }, [sources, visibleMonth, lockOnlyEvents, currentMonth]);
+  }, [sources, visibleMonth, lockOnlyEvents, currentMonth, now]);
 
   return (
     <BasicLayout>
@@ -293,7 +379,7 @@ export default function CalendarPage() {
           chipLabel="日程管理"
           chipIcon={<CalendarMonthRoundedIcon />}
           title="课程日历"
-          description="查看 Canvas 作业的截止时间、关闭时间和未来七天的事项。"
+          description="查看 Canvas 作业的截止时间、提交进度和待批改事项。"
           aside={
             <LocalizationProvider dateAdapter={AdapterDayjs} adapterLocale="zh-cn"
               localeText={zhCN.components.MuiLocalizationProvider.defaultProps.localeText}>
@@ -319,7 +405,7 @@ export default function CalendarPage() {
         ) : (
           <Box sx={{
             display: "grid", alignItems: "start", gap: 2,
-            gridTemplateColumns: { xs: "minmax(0, 1fr)", xl: "minmax(0, 1fr) minmax(230px, 0.32fr)" },
+            gridTemplateColumns: { xs: "minmax(0, 1fr)", lg: "minmax(0, 1fr) minmax(280px, 0.36fr)" },
           }}>
             <Card sx={surfaceCardSx} aria-label={currentMonth.format("YYYY 年 M 月作业日历")}>
               <Stack direction="row" alignItems="center" justifyContent="space-between" sx={{ px: 1.25, py: 0.5 }}>
@@ -354,8 +440,9 @@ export default function CalendarPage() {
                 {dates.map((date, index) => {
                   const key = dateKey(date);
                   const items = byDate.get(key) ?? [];
+                  const pending = items.filter((item) => item.status.needsAction).length;
                   const inMonth = date.isSame(currentMonth, "month");
-                  const isToday = date.isSame(today, "day");
+                  const isToday = date.isSame(now, "day");
                   const selected = date.isSame(selectedDate, "day");
 
                   return (
@@ -368,19 +455,24 @@ export default function CalendarPage() {
                     }}>
                       <Button size="small"
                         aria-pressed={selected} aria-current={isToday ? "date" : undefined}
-                        aria-label={`${date.format("M 月 D 日")}，${items.length} 项作业`}
+                        aria-label={`${date.format("M 月 D 日")}，${items.length} 项作业${pending ? `，${pending} 项待处理` : ""}`}
                         sx={{
                           alignSelf: { md: "flex-start" }, minWidth: 0, minHeight: 34, px: 0.75, py: 0,
                           color: isToday || selected ? "primary.main" : inMonth ? "text.primary" : "text.secondary", gap: 0.5,
                         }}>
                         {date.date()}
                         {isToday && <Box aria-hidden component="span" sx={{ display: { xs: "none", md: "inline" }, fontSize: 10 }}>今天</Box>}
-                        {!!items.length && <Box aria-hidden component="span" sx={{
-                          fontSize: 10, color: "primary.main", display: { md: "none" },
-                        }}>·{items.length}</Box>}
+                        {items.length > 0 && <Box aria-hidden component="span" sx={{
+                          fontSize: 10,
+                          color: pending ? "warning.main" : "text.secondary",
+                          display: { md: pending ? "inline" : "none" },
+                        }}>
+                          ·{pending || items.length}
+                          {pending > 0 && <Box component="span" sx={{ display: { xs: "none", md: "inline" } }}> 待办</Box>}
+                        </Box>}
                       </Button>
                       <Stack spacing={0.25} sx={{ display: { xs: "none", md: "flex" } }}>
-                        {items.slice(0, 3).map((item) => <AssignmentLink key={item.key} item={item} inCalendar />)}
+                        {items.slice(0, 3).map((item) => <AssignmentLink key={item.key} item={item} now={now} inCalendar />)}
                         {items.length > 3 && (
                           <Typography variant="caption" color="text.secondary" sx={{ px: 0.5 }}>
                             另有 {items.length - 3} 项
@@ -400,8 +492,9 @@ export default function CalendarPage() {
                     title={selectedDate.format("M 月 D 日事项")}
                     result={visibleMonth && { items: byDate.get(dateKey(selectedDate)) ?? [], error: visibleMonth.error }}
                     empty="当天没有作业截止或关闭。"
+                    now={now}
                   />
-                  <Agenda title="未来七天" result={upcoming} now={today} empty="未来七天没有作业截止或关闭。" />
+                  <Agenda title="未来七天" result={upcoming} now={now} empty="未来七天没有作业截止或关闭。" />
                 </Stack>
               </CardContent>
             </Card>

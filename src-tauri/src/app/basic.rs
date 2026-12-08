@@ -1284,6 +1284,7 @@ impl App {
         context_codes: &[String],
         start_date: &str,
         end_date: &str,
+        include_submission: bool,
     ) -> Result<Vec<CalendarEvent>> {
         self.client
             .list_calendar_events(
@@ -1291,6 +1292,7 @@ impl App {
                 context_codes,
                 start_date,
                 end_date,
+                include_submission,
             )
             .await
     }

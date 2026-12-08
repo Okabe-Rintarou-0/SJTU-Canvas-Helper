@@ -211,6 +211,8 @@ export interface Assignment {
     submission_types: string[];
     allowed_extensions: string[];
     published: boolean;
+    locked_for_user?: boolean;
+    user_submitted?: boolean;
     has_submitted_submissions: boolean;
     submissions_download_url: string;
     submission: Option<Submission>;
@@ -255,6 +257,8 @@ export interface Submission {
     assignment_id: number;
     user_id: number;
     late: boolean;
+    excused?: boolean;
+    missing?: boolean;
     attachments: Attachment[];
     submission_comments: SubmissionComment[];
     workflow_state: WorkflowState;

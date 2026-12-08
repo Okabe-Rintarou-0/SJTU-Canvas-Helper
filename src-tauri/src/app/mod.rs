@@ -57,7 +57,7 @@ mod test {
         let start_date = "2024-02-25T16:00:00.000Z";
         let end_date = "2024-03-31T16:00:00.000Z";
         let events = app
-            .list_calendar_events(&context_codes, start_date, end_date)
+            .list_calendar_events(&context_codes, start_date, end_date, false)
             .await?;
         assert!(!events.is_empty());
         Ok(())

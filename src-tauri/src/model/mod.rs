@@ -481,6 +481,10 @@ pub struct Assignment {
     pub allowed_extensions: Vec<String>,
     pub has_submitted_submissions: bool,
     pub published: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_for_user: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_submitted: Option<bool>,
     #[serde(default)]
     pub submissions_download_url: String,
     pub submission: Option<Submission>,
@@ -558,6 +562,10 @@ pub struct Submission {
     pub assignment_id: i64,
     pub user_id: i64,
     pub late: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<bool>,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
     #[serde(default)]

@@ -1105,9 +1105,15 @@ async fn list_calendar_events(
     context_codes: Vec<String>,
     start_date: String,
     end_date: String,
+    include_submission: Option<bool>,
 ) -> Result<Vec<CalendarEvent>> {
-    APP.list_calendar_events(&context_codes, &start_date, &end_date)
-        .await
+    APP.list_calendar_events(
+        &context_codes,
+        &start_date,
+        &end_date,
+        include_submission.unwrap_or_default(),
+    )
+    .await
 }
 
 #[tauri::command]
