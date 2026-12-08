@@ -250,7 +250,7 @@ it("reopens a regular chat with a file reference, streamed reply and draft", asy
 
 const syncTargets = {
   localDir: "D:/Canvas/下载", cloudDir: "Canvas/Fall/测试课程", account: "Default",
-  settings: { localDir: "D:/Canvas/下载", cloudConflictStrategy: "overwrite" },
+  settings: { localDir: "D:/Canvas/下载", cloudConflictStrategy: "overwrite", localAutoConvertPdf: false, cloudAutoConvertPdf: false },
 };
 
 it("previews folder-scoped differences before queuing local synchronization", async () => {
@@ -280,11 +280,16 @@ it("previews folder-scoped differences before queuing local synchronization", as
     fireEvent.click(within(dialog).getByRole("button", { name: "检查差异" }));
     expect(mocks.invoke).toHaveBeenCalledWith("plan_files_sync", { request: { course, target: "local", folderPrefix: folder.name, outputFormat: "original" } });
     const start = await within(dialog).findByRole("button", { name: "开始同步" });
+    expect(within(dialog).getByText("讲义/作业.pdf")).toHaveStyle({ whiteSpace: "nowrap" });
+    expect(within(dialog).queryByText("目标目录中没有此文件")).not.toBeInTheDocument();
     expect(mocks.enqueueTask).not.toHaveBeenCalled();
     fireEvent.click(start);
     expect(mocks.enqueueTask).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       kind: "sync", source: "files", context: course.name, outputPath: syncTargets.localDir + "/讲义/作业.pdf",
     }));
+    fireEvent.click(screen.getByRole("button", { name: "同步本地" }));
+    const wholeCourse = within(screen.getByRole("dialog", { name: "同步 Canvas 文件" }));
+    expect(wholeCourse.getByRole("combobox", { name: "同步范围" })).toHaveTextContent("整门课程");
   } finally {
     mocks.courses = [];
     mocks.selectedCourseId = -1;
@@ -304,12 +309,13 @@ it("resolves my-files cloud conflicts by renaming the selected copy", async () =
   });
   render(<FilesPage />);
   fireEvent.click(screen.getByRole("button", { name: "我的文件" }));
-  fireEvent.click(await screen.findByRole("button", { name: "同步到云盘" }));
+  fireEvent.click(await screen.findByRole("button", { name: "同步云盘" }));
+  expect(screen.getByRole("combobox", { name: "同步范围" })).toHaveTextContent("全部我的文件");
   fireEvent.click(screen.getByRole("button", { name: "检查差异" }));
   expect(mocks.invoke).toHaveBeenCalledWith("plan_files_sync", { request: { course: undefined, target: "cloud", folderPrefix: "", outputFormat: "original" } });
   const start = await screen.findByRole("button", { name: "开始同步" });
   expect(start).toBeDisabled();
-  fireEvent.mouseDown(screen.getByRole("combobox", { name: "处理 " + file.display_name }));
+  fireEvent.mouseDown(screen.getByRole("combobox", { name: "处理 其他目录/" + file.display_name }));
   fireEvent.click(screen.getByRole("option", { name: "重命名保留副本" }));
   expect(mocks.enqueueTask).not.toHaveBeenCalled();
   fireEvent.click(start);
@@ -365,6 +371,8 @@ it("sorts folder files, separates preview from Canvas, and queues batches", asyn
     await waitFor(() => expect(mocks.enqueueTask).toHaveBeenCalledTimes(2));
     expect(mocks.openDialog).toHaveBeenCalledWith(expect.objectContaining({ directory: true, defaultPath: syncTargets.localDir }));
     expect(mocks.enqueueTask.mock.calls.map(([task]) => task.kind)).toEqual(["file", "file"]);
+    expect(mocks.enqueueTask.mock.calls.map(([task]) => task.locks))
+      .toEqual([["file-output:d:/canvas/下载/提纲.docx"], ["file-output:d:/canvas/下载/讲义.pdf"]]);
 
     fireEvent.click(screen.getByRole("button", { name: "批量上传云盘" }));
     const uploadDialog = await screen.findByRole("dialog", { name: "上传 2 个文件到交大云盘" });
@@ -399,8 +407,22 @@ it("prompts Save/Upload dialogs defaulting to bound directories and renders inli
   try {
     render(<FilesPage />);
     const row = within((await screen.findByRole("button", { name: file.display_name })).closest("tr")!);
-    expect(await row.findByText("有更新")).toBeVisible();
-    expect(row.getByText("云盘已同步")).toBeVisible();
+    fireEvent.click(await row.findByRole("button", { name: "有更新" }));
+    expect(mocks.invoke).toHaveBeenCalledWith("open_local_path", { path: "D:/Canvas/下载/作业.pdf" });
+    fireEvent.click(row.getByRole("button", { name: "云盘已同步" }));
+    expect(mocks.openExternal).toHaveBeenCalledWith("https://pan.sjtu.edu.cn");
+
+    fireEvent.contextMenu(row.getByText(file.display_name), { clientX: 120, clientY: 100 });
+    const menu = within(screen.getByRole("menu"));
+    expect(menu.getByText("查看")).toBeVisible();
+    expect(menu.getByText("传输")).toBeVisible();
+    for (const name of ["预览", "在 Canvas 打开", "打开本地文件", "在交大云盘打开", "下载…", "上传到云盘…"]) {
+      expect(menu.getByRole("menuitem", { name })).toBeVisible();
+    }
+    fireEvent.click(menu.getByRole("menuitem", { name: "打开所在目录" }));
+    expect(mocks.invoke).toHaveBeenCalledWith("open_local_path", { path: "D:/Canvas/下载/" });
+    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+
     fireEvent.click(row.getByRole("button", { name: "下载" }));
     await waitFor(() => expect(mocks.enqueueTask).toHaveBeenCalledTimes(1));
     expect(mocks.save).toHaveBeenCalledWith(expect.objectContaining({ defaultPath: "D:/Canvas/下载/作业.pdf" }));
@@ -460,5 +482,95 @@ it("finds case-insensitive matches in other folders and resolves selected folder
   } finally {
     mocks.courses = [];
     mocks.selectedCourseId = -1;
+  }
+});
+
+it("loads and persists the PDF preference for each sync target", async () => {
+  const local = { ...syncTargets, settings: { ...syncTargets.settings, localAutoConvertPdf: true } };
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === "get_file_sync_targets") return local;
+    if (command === "set_file_sync_targets") return { ...local, settings: args.settings };
+    return [];
+  });
+  render(<FilesPage />);
+  fireEvent.click(screen.getByRole("button", { name: "我的文件" }));
+  fireEvent.click(await screen.findByRole("button", { name: "同步本地" }));
+  const pdf = screen.getByRole("checkbox", { name: "Office 文档自动转为 PDF" });
+  expect(pdf).toBeChecked();
+  fireEvent.mouseDown(screen.getByRole("combobox", { name: "同步到" }));
+  fireEvent.click(screen.getByRole("option", { name: "交大云盘" }));
+  expect(pdf).not.toBeChecked();
+  fireEvent.click(pdf);
+  await waitFor(() => expect(pdf).toBeChecked());
+  expect(mocks.invoke).toHaveBeenCalledWith("set_file_sync_targets", expect.objectContaining({
+    settings: expect.objectContaining({ localAutoConvertPdf: true, cloudAutoConvertPdf: true }),
+  }));
+});
+
+it("queues each global sync selection for its own course or my files scope", async () => {
+  const course = { id: 37, name: "成功课程", term: { id: 2, name: "Fall", start_at: "2000-01-01", end_at: "2099-01-01" } } as Course;
+  const inaccessible = { ...course, id: 38, name: "受限课程", term: { ...course.term, end_at: "2001-01-01" } };
+  const file = { ...mocks.files[0], filename: "作业.pptx", display_name: "作业.pptx", folder_id: 2 };
+  const mine = { ...mocks.files[0], id: 40, uuid: "my-file" };
+  mocks.courses = [course, inaccessible];
+  mocks.enqueueTask.mockClear();
+  mocks.invoke.mockImplementation(async (command) => {
+    if (command === "plan_global_files_sync") return {
+      account: "Planned",
+      scopes: [
+        { scopeKey: "course:37", course, label: course.name, plan: {
+          targetDir: "D:/Course", remoteRemoved: [],
+          items: [{ file, relativeFolder: "课件", outputFormat: "pdf", outputName: "作业.pdf", status: "conflict",
+            legacyPath: "D:/Legacy/作业.pdf", reason: "目标 PDF 已存在，缺少同步记录" }],
+        } },
+        { scopeKey: "course:38", course: inaccessible, label: inaccessible.name, error: "没有访问权限" },
+        { scopeKey: "my", label: "我的Canvas文件", plan: {
+          targetDir: "D:/Mine", remoteRemoved: [],
+          items: [{ file: mine, relativeFolder: "", outputFormat: "original", outputName: "作业.pdf", status: "new", reason: "目标目录中没有此文件" }],
+        } },
+      ],
+    };
+    if (command.startsWith("download_")) return "D:/保存.pdf";
+    return [];
+  });
+  try {
+    render(<FilesPage />);
+    fireEvent.click(screen.getByRole("button", { name: "全局同步" }));
+    const scope = screen.getByRole("combobox", { name: "同步范围" });
+    expect(scope).toHaveTextContent("本学期课程");
+    fireEvent.mouseDown(scope);
+    fireEvent.click(screen.getByRole("option", { name: "自定义选择" }));
+    expect(screen.getByRole("checkbox", { name: /成功课程/ })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: /受限课程/ })).not.toBeChecked();
+    fireEvent.click(screen.getByRole("checkbox", { name: /受限课程/ }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "包含我的文件" }));
+    fireEvent.click(screen.getByRole("button", { name: "检查差异" }));
+    expect(mocks.invoke).toHaveBeenCalledWith("plan_global_files_sync", { request: {
+      courses: [course, inaccessible], includeMyFiles: true, target: "local", outputFormat: null,
+    } });
+    expect(await screen.findByText("受限课程 · 没有访问权限")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: /成功课程 · 新增 0 · 更新 0 · 冲突 1/ }));
+    expect(screen.getByText("课件/作业.pdf")).toHaveStyle({ whiteSpace: "nowrap" });
+    expect(screen.getByText("旧目录")).toBeVisible();
+    fireEvent.mouseDown(screen.getByRole("combobox", { name: "批量处理更新和冲突" }));
+    fireEvent.click(screen.getByRole("option", { name: "另存新版" }));
+    expect(screen.getByRole("checkbox", { name: "选择 课件/作业.pdf" })).toBeChecked();
+    expect(screen.getByText(/2 项操作/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "开始全局同步" }));
+    expect(mocks.enqueueTask).toHaveBeenCalledTimes(2);
+    const [courseTask, myTask] = mocks.enqueueTask.mock.calls.map(([task]) => task);
+    expect(courseTask.locks).toEqual(["file-output:d:/legacy/作业.pdf", "office-pdf-convert"]);
+    expect(myTask.locks).toEqual(["file-output:d:/mine/作业.pdf"]);
+    const context = { setOpen: vi.fn(), update: vi.fn() };
+    await courseTask.run(context);
+    await myTask.run(context);
+    expect(mocks.invoke).toHaveBeenCalledWith("download_course_file_as_pdf", expect.objectContaining({
+      course, account: "Planned", targetDir: "D:/Course", keepBoth: true,
+    }));
+    expect(mocks.invoke).toHaveBeenCalledWith("download_my_file", expect.objectContaining({
+      account: "Planned", targetDir: "D:/Mine", keepBoth: false,
+    }));
+  } finally {
+    mocks.courses = [];
   }
 });

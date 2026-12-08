@@ -16,6 +16,27 @@ const flush = async () => { await Promise.resolve(); await Promise.resolve(); };
 const spec = (id: string, run: TaskSpec["run"], extra: Partial<TaskSpec> = {}): TaskSpec => ({ id, name: id, source: "files", kind: "file", run, ...extra });
 
 describe("application task executor", () => {
+  it("cancels individual queued tasks and batches by source while retaining active jobs", async () => {
+    const manager = new TaskManager(1);
+    const active = deferred();
+    const dispose = vi.fn();
+    const canceled = vi.fn(async () => {});
+    const otherSource = vi.fn(async () => {});
+    manager.enqueue(spec("running", () => active.promise));
+    manager.enqueue(spec("cancel-one", canceled, { dispose }));
+    manager.enqueue(spec("cancel-all-files", canceled, { dispose }));
+    manager.enqueue(spec("video", otherSource, { source: "video" }));
+    manager.cancel("running");
+    manager.cancel("cancel-one");
+    manager.cancelQueued("files");
+    expect(manager.getSnapshot().map((task) => task.id)).toEqual(["running", "video"]);
+    expect(dispose).toHaveBeenCalledTimes(2);
+    active.resolve();
+    await flush();
+    expect(canceled).not.toHaveBeenCalled();
+    expect(otherSource).toHaveBeenCalledOnce();
+  });
+
   it("records the failure stage and original error before retry clears the UI record", async () => {
     const manager = new TaskManager();
     const cause = new Error("offline");

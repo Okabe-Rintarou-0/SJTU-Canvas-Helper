@@ -84,7 +84,7 @@ export class TaskManager {
   private failureStages = new Map<string, string>();
   private draining = false;
   private batch = 0;
-  constructor(private readonly concurrency = 3) {}
+  constructor(private readonly concurrency = 5) {}
   getSnapshot = () => this.tasks;
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
@@ -137,10 +137,26 @@ export class TaskManager {
   remove(id: string) {
     const task = this.tasks.find((item) => item.id === id);
     if (!task || isTaskActive(task) || this.executing.has(id) || this.actionBusy.has(id)) return;
-    this.specs.get(id)?.dispose?.();
-    this.specs.delete(id);
-    this.failureStages.delete(id);
-    this.tasks = this.tasks.filter((item) => item.id !== id);
+    this.discard(new Set([id]));
+  }
+  cancel(id: string) {
+    if (!this.tasks.some((task) => task.id === id && task.status === "queued")) return;
+    this.discard(new Set([id]));
+    this.drain();
+  }
+  cancelQueued(source?: TaskSource) {
+    const queued = this.tasks.filter((task) => task.status === "queued" && (source === undefined || task.source === source));
+    if (!queued.length) return;
+    this.discard(new Set(queued.map((task) => task.id)));
+    this.drain();
+  }
+  private discard(ids: Set<string>) {
+    for (const id of ids) {
+      this.specs.get(id)?.dispose?.();
+      this.specs.delete(id);
+      this.failureStages.delete(id);
+    }
+    this.tasks = this.tasks.filter((task) => !ids.has(task.id));
     this.emit();
   }
   markCompletionsRead() {
