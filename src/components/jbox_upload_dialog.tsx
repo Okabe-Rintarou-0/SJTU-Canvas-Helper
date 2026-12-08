@@ -153,7 +153,7 @@ export default function JBoxUploadDialog({
 
       {pickingDir && (
         <JBoxDirPickerDialog
-          initialPath=""
+          initialPath={targetDir}
           close={() => setPickingDir(false)}
           select={(path) => setTargetDir(path)}
         />

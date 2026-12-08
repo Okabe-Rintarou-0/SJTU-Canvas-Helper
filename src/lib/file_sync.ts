@@ -11,8 +11,6 @@ export interface SyncTargetSettings {
   localDir?: string | null;
   cloudDir?: string | null;
   cloudConflictStrategy: CloudConflictStrategy;
-  localAutoConvertPdf: boolean;
-  cloudAutoConvertPdf: boolean;
   lastLocalSyncAt?: string | null;
   lastCloudSyncAt?: string | null;
 }
@@ -93,6 +91,7 @@ export interface LocalFileStatus {
   status: "synced" | "remote_updated" | "local_modified" | "conflict" | "not_synced";
   path?: string | null;
   cloudSynced: boolean;
+  cloudOutdated?: boolean;
   cloudPath?: string | null;
   legacy: boolean;
 }

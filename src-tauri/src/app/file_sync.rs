@@ -36,10 +36,6 @@ pub struct SyncTargetSettings {
     pub local_dir: Option<String>,
     pub cloud_dir: Option<String>,
     pub cloud_conflict_strategy: JBoxConflictStrategy,
-    #[serde(default)]
-    pub local_auto_convert_pdf: bool,
-    #[serde(default)]
-    pub cloud_auto_convert_pdf: bool,
     pub last_local_sync_at: Option<String>,
     pub last_cloud_sync_at: Option<String>,
 }
@@ -183,6 +179,7 @@ pub struct LocalStatus {
     status: &'static str,
     path: Option<String>,
     cloud_synced: bool,
+    cloud_outdated: bool,
     cloud_path: Option<String>,
     legacy: bool,
 }
@@ -722,8 +719,6 @@ impl App {
             .map(|path| normalize_jbox_path(&path))
             .transpose()?;
         current.cloud_conflict_strategy = settings.cloud_conflict_strategy;
-        current.local_auto_convert_pdf = settings.local_auto_convert_pdf;
-        current.cloud_auto_convert_pdf = settings.cloud_auto_convert_pdf;
         store.write(TARGETS, &store.scope, &current).await?;
         Ok(store.targets(course, current))
     }
@@ -805,9 +800,8 @@ impl App {
             .collect())
     }
 
-    pub async fn plan_files_sync(&self, mut request: SyncPlanRequest) -> Result<SyncPlan> {
+    pub async fn plan_files_sync(&self, request: SyncPlanRequest) -> Result<SyncPlan> {
         let store = self.sync_store(request.course.as_ref(), None).await?;
-        request.output_format = Some(request.output_format.unwrap_or_default());
         self.plan_with_store(request, &store).await
     }
 
@@ -818,6 +812,7 @@ impl App {
 
     async fn plan_global_with_store(&self, request: GlobalSyncPlanRequest, store: &SyncStore) -> GlobalSyncPlan {
         let GlobalSyncPlanRequest { courses, include_my_files, target, output_format } = request;
+        let output_format = Some(output_format.unwrap_or(OutputFormat::Original));
         let mut seen = HashSet::new();
         let courses = courses.into_iter().filter(|course| seen.insert(course.id)).map(Some)
             .chain(include_my_files.then_some(None));
@@ -851,13 +846,7 @@ impl App {
         let targets = store.targets(course, store.settings().await?);
         let prefix = normalized_folder(request.folder_prefix.as_deref().unwrap_or_default())?;
         let target = request.target;
-        let format = request.output_format.unwrap_or_else(|| {
-            let auto_convert = match target {
-                SyncTarget::Local => targets.settings.local_auto_convert_pdf,
-                SyncTarget::Cloud => targets.settings.cloud_auto_convert_pdf,
-            };
-            if auto_convert { OutputFormat::Pdf } else { OutputFormat::Original }
-        });
+        let format = request.output_format.unwrap_or(OutputFormat::Original);
         let legacy = match (
             course,
             request.target_dir.as_ref(),
@@ -1187,6 +1176,15 @@ impl App {
         target_dir: Option<&str>,
     ) -> Result<Vec<LocalStatus>> {
         let store = self.sync_store(course, None).await?;
+        Self::inspect_status_with_store(&store, course, files, target_dir).await
+    }
+
+    async fn inspect_status_with_store(
+        store: &SyncStore,
+        course: Option<&Course>,
+        files: Vec<ScopedFile>,
+        target_dir: Option<&str>,
+    ) -> Result<Vec<LocalStatus>> {
         let targets = store.targets(course, store.settings().await?);
         let legacy = course
             .filter(|_| target_dir.is_none() && targets.settings.local_dir.is_none())
@@ -1245,16 +1243,19 @@ impl App {
                         }
                     }
                 };
-                let cloud_path = [OutputFormat::Original, OutputFormat::Pdf]
+                let cloud_record = [OutputFormat::Original, OutputFormat::Pdf]
                     .into_iter()
                     .filter_map(|format| cloud.get(&file_key(file.id, &file.uuid, format, file.folder_id <= 0)))
-                    .max_by(|a, b| a.synced_at.cmp(&b.synced_at))
-                    .map(|record| joined(&joined(&targets.cloud_dir, &record.relative_folder), &record.output_name));
+                    .max_by(|a, b| a.synced_at.cmp(&b.synced_at));
+                let cloud_path = cloud_record.map(|record| {
+                    joined(&joined(&targets.cloud_dir, &record.relative_folder), &record.output_name)
+                });
                 Ok(LocalStatus {
                     id: file.id,
                     uuid: file.uuid.clone(),
                     status,
-                    cloud_synced: cloud_path.is_some(),
+                    cloud_synced: cloud_record.is_some(),
+                    cloud_outdated: cloud_record.is_some_and(|record| record.remote_changed(&file)),
                     cloud_path,
                     legacy: found
                         .as_ref()
@@ -1511,6 +1512,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cloud_status_uses_the_latest_uploaded_format_and_canvas_revision() {
+        let temp = Fixture::new();
+        let store = SyncStore {
+            config: temp.0.clone(),
+            account: "Default".into(),
+            scope: "my".into(),
+            save_dir: temp.0.clone(),
+            token: String::new(),
+        };
+        let root = store.targets(None, SyncTargetSettings::default()).cloud_dir;
+        let file = file(1, 3, "讲义.pptx", "https://example.test".into(), 4096);
+        let mut older_revision = file.clone();
+        older_revision.size = 1024;
+        for (file, name, format, synced_at) in [
+            (
+                &older_revision,
+                "讲义.pptx",
+                OutputFormat::Original,
+                "2025-01-01T00:00:00Z",
+            ),
+            (
+                &file,
+                "讲义 (1).pdf",
+                OutputFormat::Pdf,
+                "2025-01-02T00:00:00Z",
+            ),
+        ] {
+            let mut record = ManifestFile::new(
+                file,
+                "资料".into(),
+                name.into(),
+                format,
+                Fingerprint::default(),
+            );
+            record.synced_at = synced_at.into();
+            store
+                .record(SyncTarget::Cloud, &root, record)
+                .await
+                .unwrap();
+        }
+
+        let mut changed = file.clone();
+        changed.uuid = "new-revision".into();
+        for (file, outdated) in [(file, false), (changed, true)] {
+            let status = App::inspect_status_with_store(
+                &store,
+                None,
+                vec![ScopedFile {
+                    file,
+                    relative_folder: "资料".into(),
+                }],
+                None,
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+            assert!(status.cloud_synced);
+            assert_eq!(status.cloud_outdated, outdated);
+            assert_eq!(status.cloud_path, Some(format!("{root}/资料/讲义 (1).pdf")));
+        }
+    }
+
+    #[tokio::test]
     async fn local_plan_respects_binding_and_scope_and_records_downloads() {
         let temp = Fixture::new();
         let server = MockServer::start_async().await;
@@ -1546,12 +1611,15 @@ mod tests {
         };
         let root = temp.0.join("我的课件");
         let root_text = display_path(&root);
-        let settings = SyncTargetSettings {
-            local_dir: Some(root_text.clone()),
-            local_auto_convert_pdf: true,
-            ..Default::default()
-        };
-        store.write(TARGETS, &store.scope, &settings).await.unwrap();
+        let legacy_settings = json!({
+            "localDir": root_text,
+            "localAutoConvertPdf": true,
+            "cloudAutoConvertPdf": true,
+        });
+        store.write(TARGETS, &store.scope, &legacy_settings).await.unwrap();
+        let stored = serde_json::to_value(store.settings().await.unwrap()).unwrap();
+        assert!(stored.get("localAutoConvertPdf").is_none());
+        assert!(stored.get("cloudAutoConvertPdf").is_none());
         let resolved = store.targets(Some(&course), store.settings().await.unwrap());
         assert_eq!(resolved.local_dir, root_text);
         assert_eq!(resolved.cloud_dir, "Canvas/秋季/材料_设计");
@@ -1695,14 +1763,25 @@ mod tests {
             target: SyncTarget::Local,
             output_format: None,
         }, &store).await;
+        let local = app.plan_with_store(SyncPlanRequest {
+            course: Some(course.clone()),
+            target: SyncTarget::Local,
+            folder_prefix: None,
+            target_dir: None,
+            output_format: None,
+        }, &store).await.unwrap();
+        let office_item = local.items.iter().find(|item| item.entry.file.id == 8).unwrap();
+        assert_eq!(office_item.output_format, OutputFormat::Original);
+        assert_eq!(office_item.output_name, "幻灯片.pptx");
+
         assert_eq!(global.scopes.len(), 2);
         let first = &global.scopes[0];
         assert_eq!(first.scope_key, "course:1");
         assert!(first.error.is_none());
         let office_item = first.plan.as_ref().unwrap().items.iter()
             .find(|item| item.entry.file.id == 8).unwrap();
-        assert_eq!(office_item.output_format, OutputFormat::Pdf);
-        assert_eq!(office_item.output_name, "幻灯片.pdf");
+        assert_eq!(office_item.output_format, OutputFormat::Original);
+        assert_eq!(office_item.output_name, "幻灯片.pptx");
         assert_eq!(global.scopes[1].scope_key, "course:2");
         assert!(global.scopes[1].plan.is_none());
         assert!(global.scopes[1].error.is_some());

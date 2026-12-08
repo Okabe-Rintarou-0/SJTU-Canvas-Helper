@@ -28,8 +28,7 @@ export default function FileSyncDialog({ course, currentFolder, initialFolder, i
 }) {
   const [target, setTarget] = useState<SyncTarget>(initialTarget);
   const [folder, setFolder] = useState(initialFolder ? "folder:" + initialFolder : ALL_FOLDERS);
-  const pdfSetting = target === "local" ? "localAutoConvertPdf" : "cloudAutoConvertPdf";
-  const pdf = targets.settings[pdfSetting] ?? false;
+  const [convertPdf, setConvertPdf] = useState(false);
   const [plan, setPlan] = useState<SyncPlan>();
   const [choices, setChoices] = useState<Record<string, SyncResolution>>({});
   const [removed, setRemoved] = useState<Set<string>>(() => new Set());
@@ -50,7 +49,7 @@ export default function FileSyncDialog({ course, currentFolder, initialFolder, i
     setError("");
     try {
       const next = await invoke<SyncPlan>("plan_files_sync", { request: {
-        course, target, folderPrefix: folder === ALL_FOLDERS ? "" : folder.slice("folder:".length), outputFormat: pdf ? "pdf" : "original",
+        course, target, folderPrefix: folder === ALL_FOLDERS ? "" : folder.slice("folder:".length), outputFormat: convertPdf ? "pdf" : "original",
       } });
       setChoices(initialSyncChoices(next.items, defaultResolution));
       setRemoved(new Set());
@@ -110,7 +109,8 @@ export default function FileSyncDialog({ course, currentFolder, initialFolder, i
                 <MenuItem value="rename">重命名保留副本</MenuItem>
                 {targets.settings.cloudConflictStrategy === "ask" && <MenuItem value="ask" disabled>检测到同名文件时停止</MenuItem>}
               </TextField>}
-              <FormControlLabel label="Office 文档自动转为 PDF" control={<Checkbox checked={pdf} disabled={busy} onChange={(_, value) => updateTargets(() => changeTargets({ [pdfSetting]: value }))} />} />
+              <FormControlLabel label="Office 文档自动转为 PDF" control={<Checkbox size="small" checked={convertPdf}
+                disabled={busy} onChange={(_, checked) => setConvertPdf(checked)} />} />
             </> : <>
               <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>{target === "cloud" ? "交大云盘 / " : ""}{plan.targetDir || "根目录"}</Typography>
               <Stack direction="row" useFlexGap flexWrap="wrap" gap={0.75}>
@@ -173,7 +173,7 @@ export default function FileSyncDialog({ course, currentFolder, initialFolder, i
           </> : <Button variant="contained" disabled={busy} onClick={() => void preview()}>{busy ? "正在检查差异…" : "检查差异"}</Button>}
         </DialogActions>
       </Dialog>
-      {cloudPicker && <JBoxDirPickerDialog initialPath={targets.settings.cloudDir ?? ""} close={() => setCloudPicker(false)}
+      {cloudPicker && <JBoxDirPickerDialog initialPath={targets.cloudDir} close={() => setCloudPicker(false)}
         select={(cloudDir) => changeTargets({ cloudDir })} />}
     </>
   );

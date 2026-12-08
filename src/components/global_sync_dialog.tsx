@@ -9,13 +9,11 @@ import {
   initialSyncChoices, isActionableDiff, syncItemKey,
   type GlobalSyncPlan, type GlobalSyncSelection, type SyncPlan, type SyncPlanItem, type SyncResolution, type SyncTarget,
 } from "../lib/file_sync";
-import type { FileOutputFormat } from "../lib/file_conversion";
 import type { Course } from "../lib/model";
 import { formatSize } from "../lib/utils";
 import { SyncDiffActions, SyncDiffRows } from "./sync_diff_rows";
 
 type ScopePreset = "term" | "all" | "custom";
-type PdfMode = "saved" | FileOutputFormat;
 type Choices = Record<string, SyncResolution>;
 
 function defaultResolution(plan: SyncPlan, target: SyncTarget): SyncResolution {
@@ -41,7 +39,7 @@ export default function GlobalSyncDialog({ courses, close, start }: {
   const [preset, setPreset] = useState<ScopePreset>("term");
   const [custom, setCustom] = useState(() => new Set(currentTermCourses.map((course) => course.id)));
   const [includeMyFiles, setIncludeMyFiles] = useState(false);
-  const [pdfMode, setPdfMode] = useState<PdfMode>("saved");
+  const [convertPdf, setConvertPdf] = useState(false);
   const [result, setResult] = useState<GlobalSyncPlan>();
   const [choices, setChoices] = useState<Record<string, Choices>>({});
   const [busy, setBusy] = useState(false);
@@ -73,7 +71,7 @@ export default function GlobalSyncDialog({ courses, close, start }: {
     setError("");
     try {
       const next = await invoke<GlobalSyncPlan>("plan_global_files_sync", { request: {
-        courses: selectedCourses, includeMyFiles, target, outputFormat: pdfMode === "saved" ? null : pdfMode,
+        courses: selectedCourses, includeMyFiles, target, outputFormat: convertPdf ? "pdf" : "original",
       } });
       setChoices(Object.fromEntries(next.scopes.flatMap(({ scopeKey, plan }) =>
         plan ? [[scopeKey, initialSyncChoices(plan.items, defaultResolution(plan, target))]] : [])));
@@ -123,12 +121,8 @@ export default function GlobalSyncDialog({ courses, close, start }: {
             )}
             <FormControlLabel label="包含我的文件" control={<Checkbox size="small" checked={includeMyFiles}
               disabled={busy} onChange={(_, checked) => setIncludeMyFiles(checked)} />} />
-            <TextField select fullWidth size="small" label="Office 文档自动转为 PDF" value={pdfMode} disabled={busy}
-              onChange={(event) => setPdfMode(event.target.value as PdfMode)}>
-              <MenuItem value="saved">沿用各课程设置</MenuItem>
-              <MenuItem value="original">全部保持原文件</MenuItem>
-              <MenuItem value="pdf">全部转为 PDF</MenuItem>
-            </TextField>
+            <FormControlLabel label="Office 文档自动转为 PDF" control={<Checkbox size="small" checked={convertPdf}
+              disabled={busy} onChange={(_, checked) => setConvertPdf(checked)} />} />
           </Stack>
         ) : (
           <Stack gap={1}>

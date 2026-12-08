@@ -19,10 +19,18 @@ import JBoxUploadDialog, { type JBoxUploadConfirmation } from "../components/jbo
 import { WorkspaceHero } from "../components/workspace_hero";
 import { joinCloudPath, safeFileSegment, type GlobalSyncSelection, type LocalFileStatus, type ScopedFile, type SyncSelection, type SyncTarget, type SyncTargetSettings, type SyncTargets } from "../lib/file_sync";
 import ArrowDropDownRoundedIcon from "@mui/icons-material/ArrowDropDownRounded";
+import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
+import CloudDoneRoundedIcon from "@mui/icons-material/CloudDoneRounded";
+import CloudRoundedIcon from "@mui/icons-material/CloudRounded";
+import CloudSyncRoundedIcon from "@mui/icons-material/CloudSyncRounded";
 import DescriptionRoundedIcon from "@mui/icons-material/DescriptionRounded";
 import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
+import EditRoundedIcon from "@mui/icons-material/EditRounded";
+import ErrorRoundedIcon from "@mui/icons-material/ErrorRounded";
 import FolderOpenRoundedIcon from "@mui/icons-material/FolderOpenRounded";
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
+import SyncRoundedIcon from "@mui/icons-material/SyncRounded";
+import UpdateRoundedIcon from "@mui/icons-material/UpdateRounded";
 import UploadFileRoundedIcon from "@mui/icons-material/UploadFileRounded";
 import {
   Alert,
@@ -31,8 +39,8 @@ import {
   Button,
   Card,
   CardContent,
-  Chip,
   Checkbox,
+  Divider,
   FormControlLabel,
   IconButton,
   InputAdornment,
@@ -115,10 +123,11 @@ interface FileActionMenuState {
   files: File[];
 }
 
-const inlineBadgeSx = {
-  height: 20,
-  fontSize: "0.7rem",
-  "& .MuiChip-label": { px: 0.75 },
+const syncStatusButtonSx = {
+  width: 24,
+  height: 24,
+  p: 0,
+  "& .MuiSvgIcon-root": { fontSize: 16 },
 } as const;
 
 type FileSortKey = "size" | "modified";
@@ -168,13 +177,13 @@ type SnackSeverity = "success" | "info" | "warning" | "error";
 const COURSE_FILES = "course files";
 const MY_FILES = "my files";
 const JBOX_URL = "https://pan.sjtu.edu.cn";
-const targetPillSx = {
-  borderRadius: 4,
-  minWidth: 0,
-  justifyContent: "flex-start",
-  "& .MuiTypography-root": { minWidth: 0, flex: 1 },
+const directoryButtonSx = { minWidth: 0, px: 0.75, whiteSpace: "nowrap" } as const;
+const localIndicators = {
+  synced: { label: "本地已同步", Icon: CheckCircleRoundedIcon, color: "success" },
+  remote_updated: { label: "本地有更新", Icon: UpdateRoundedIcon, color: "warning" },
+  local_modified: { label: "本地已修改", Icon: EditRoundedIcon, color: "warning" },
+  conflict: { label: "本地冲突", Icon: ErrorRoundedIcon, color: "error" },
 } as const;
-const localLabels = { synced: "已同步", remote_updated: "有更新", local_modified: "本地已改", conflict: "冲突" };
 const EXPLAINABLE_FILE_EXTS = [".pdf", ".docx"];
 const fileActionSx = {
   minWidth: { xs: 28, xl: 0 }, px: { xs: 0.25, xl: 1 }, whiteSpace: "nowrap",
@@ -264,6 +273,7 @@ export default function FilesPage() {
   const [loadingTree, setLoadingTree] = useState(false);
   const [treeError, setTreeError] = useState("");
   const [localStatuses, setLocalStatuses] = useState(new Map<string, LocalFileStatus>());
+  const [openingCloudFiles, setOpeningCloudFiles] = useState(() => new Set<string>());
   const [keyword, setKeyword] = useState<string>("");
   const [openFileOrderSelectModal, setOpenFileOrderSelectModal] =
     useState<boolean>(false);
@@ -495,8 +505,25 @@ export default function FilesPage() {
     if (selectedDownloadCourse) return baseURL.data + "/courses/" + selectedDownloadCourse.id + "/files?preview=" + file.id;
   }
 
-  function openCloud() {
-    void openExternal(JBOX_URL).catch(reportError);
+  function cloudFilePath(file: File) {
+    return localStatus(file)?.cloudPath ?? joinCloudPath(targets?.cloudDir ?? "", relativeFolder(file), file.display_name);
+  }
+
+  async function openCloudFile(file: File) {
+    if (openingCloudFiles.has(file.key)) return;
+    setOpeningCloudFiles((previous) => new Set(previous).add(file.key));
+    try {
+      const url = await invoke<string>("get_jbox_file_open_url", { path: cloudFilePath(file) });
+      await openExternal(url);
+    } catch (error) {
+      reportError(error);
+    } finally {
+      setOpeningCloudFiles((previous) => {
+        const next = new Set(previous);
+        next.delete(file.key);
+        return next;
+      });
+    }
   }
 
   function openLocal(file: File, folder = false) {
@@ -747,7 +774,8 @@ export default function FilesPage() {
           </MenuItem>,
           menuStatus?.path && <MenuItem key="open-local" onClick={() => runMenu(([file]) => openLocal(file))}>打开本地文件</MenuItem>,
           menuStatus?.path && <MenuItem key="open-folder" onClick={() => runMenu(([file]) => openLocal(file, true))}>打开所在目录</MenuItem>,
-          menuStatus?.cloudSynced && <MenuItem key="open-cloud" onClick={() => runMenu(openCloud)}>在交大云盘打开</MenuItem>,
+          menuStatus?.cloudSynced && <MenuItem key="open-cloud" disabled={openingCloudFiles.has(menuFile.key)}
+            onClick={() => runMenu(([file]) => openCloudFile(file))}>在交大云盘打开</MenuItem>,
           menuFile.url && <ListSubheader key="transfer">传输</ListSubheader>,
           menuFile.url && <MenuItem key="download" onClick={() => runMenu((files, batch) => promptDownloadFiles(files, batch))}>下载…</MenuItem>,
         ]}
@@ -796,31 +824,44 @@ export default function FilesPage() {
             </Stack>
           }
           footer={
-            <Stack direction="row" alignItems="center" justifyContent="space-between" useFlexGap flexWrap="wrap" gap={0.75}
-              sx={{ px: 1, py: 0.5, borderRadius: 2, border: 1, borderColor: "divider", bgcolor: "action.hover" }}>
-              {targets && <Stack direction="row" alignItems="center" gap={0.5} sx={{ flex: "1 1 18rem", minWidth: 0 }}>
-                <Tooltip title={"更改本地目录 · " + targets.localDir}>
-                  <Button size="small" variant="outlined" aria-label="更改本地目录" sx={{ ...targetPillSx, flex: 1 }}
-                    onClick={() => void selectLocalDirectory().catch(reportError)}>
-                    <Typography variant="caption" noWrap>本地 · {targets.localDir}</Typography>
-                  </Button>
-                </Tooltip>
-                <Tooltip title="打开本地同步目录">
-                  <IconButton size="small" aria-label="打开本地同步目录" onClick={() => openDirectory("")}>
-                    <FolderOpenRoundedIcon fontSize="small" />
-                  </IconButton>
-                </Tooltip>
-                <Tooltip title={"选择云盘目录 · " + (targets.cloudDir || "云盘根目录")}>
-                  <Button size="small" variant="outlined" aria-label="选择云盘目录" sx={{ ...targetPillSx, flex: 1 }}
-                    onClick={() => setCloudPickerOpen(true)}>
-                    <Typography variant="caption" noWrap>云盘 · {targets.cloudDir || "根目录"}</Typography>
-                  </Button>
-                </Tooltip>
-              </Stack>}
-              <Stack direction="row" alignItems="center" gap={0.5} sx={{ ml: "auto", flexShrink: 0 }}>
-                <Button size="small" disabled={!targets} onClick={() => setSyncDialog({ target: "local" })}>同步本地</Button>
-                <Button size="small" disabled={!targets} onClick={() => setSyncDialog({ target: "cloud" })}>同步云盘</Button>
-                <Button size="small" variant="contained" onClick={() => setGlobalSyncOpen(true)}>全局同步</Button>
+            <Stack gap={1.25}>
+              <Stack role="group" aria-label="同步操作" direction="row" alignItems="center" flexWrap="wrap" gap={1}>
+                <Stack direction="row" flexWrap="wrap" gap={0.75}>
+                  <Button variant="outlined" size="small" startIcon={<DownloadRoundedIcon />} disabled={!targets}
+                    onClick={() => setSyncDialog({ target: "local" })}>同步到本地</Button>
+                  <Button variant="outlined" size="small" startIcon={<CloudSyncRoundedIcon />} disabled={!targets}
+                    onClick={() => setSyncDialog({ target: "cloud" })}>同步到云盘</Button>
+                </Stack>
+                <Button variant="contained" size="small" startIcon={<SyncRoundedIcon />} sx={{ ml: "auto" }}
+                  onClick={() => setGlobalSyncOpen(true)}>全局同步</Button>
+              </Stack>
+              <Stack role="group" aria-label="目录设置" direction="row" alignItems="center" flexWrap="wrap" gap={{ xs: 0.75, sm: 1.25 }}
+                sx={{ pt: 1, borderTop: 1, borderColor: "divider", color: "text.secondary" }}>
+                <Stack direction="row" alignItems="center" flexWrap="wrap" gap={0.5}>
+                  <FolderOpenRoundedIcon sx={{ fontSize: 16 }} />
+                  <Typography variant="body2" sx={{ mr: 0.5 }}>本地目录</Typography>
+                  <Tooltip describeChild title={targets ? "当前本地目录：" + targets.localDir : ""}>
+                    <Button color="inherit" size="small" aria-label="更改本地目录" sx={directoryButtonSx} disabled={!targets}
+                      onClick={() => void selectLocalDirectory().catch(reportError)}>更改目录</Button>
+                  </Tooltip>
+                  <Tooltip describeChild title={targets ? "打开本地同步目录 · " + targets.localDir : ""}>
+                    <Button color="inherit" size="small" aria-label="打开本地同步目录" sx={directoryButtonSx}
+                      disabled={!targets} onClick={() => openDirectory("")}>打开目录</Button>
+                  </Tooltip>
+                </Stack>
+                <Divider orientation="vertical" flexItem sx={{ display: { xs: "none", sm: "block" } }} />
+                <Stack direction="row" alignItems="center" flexWrap="wrap" gap={0.5}>
+                  <CloudRoundedIcon sx={{ fontSize: 16 }} />
+                  <Typography variant="body2" sx={{ mr: 0.5 }}>交大云盘</Typography>
+                  <Tooltip describeChild title={targets ? "当前云盘目录：交大云盘 / " + (targets.cloudDir || "根目录") : ""}>
+                    <Button color="inherit" size="small" aria-label="选择云盘目录" sx={directoryButtonSx} disabled={!targets}
+                      onClick={() => setCloudPickerOpen(true)}>更改目录</Button>
+                  </Tooltip>
+                  <Tooltip describeChild title="在浏览器打开交大云盘">
+                    <Button color="inherit" size="small" aria-label="打开交大云盘" sx={directoryButtonSx}
+                      onClick={() => void openExternal(JBOX_URL).catch(reportError)}>打开云盘</Button>
+                  </Tooltip>
+                </Stack>
               </Stack>
             </Stack>
           }
@@ -923,6 +964,9 @@ export default function FilesPage() {
                         const file = entry;
                         const checked = selectedKeys.has(file.key);
                         const status = localStatus(file);
+                        const localIndicator = status?.path && status.status !== "not_synced" ? localIndicators[status.status] : undefined;
+                        const cloudLabel = status?.cloudOutdated ? "云盘有更新" : "云盘已同步";
+                        const CloudIndicator = status?.cloudOutdated ? CloudSyncRoundedIcon : CloudDoneRoundedIcon;
                         const size = entrySize(file);
                         const canReference = file.id > 0 && (!file.external_type || isExplainableFile(file));
                         const dragging = canReference && agentDock.referenceDrag?.reference.id === fileReference(file).id;
@@ -957,8 +1001,15 @@ export default function FilesPage() {
                                     type="button"
                                     underline="hover"
                                     color="inherit"
-                                    title={href ? (opensExternalSource ? "单击预览 · Ctrl+单击打开外部来源" : "单击预览 · Ctrl+单击在 Canvas 打开") : "单击预览"}
+                                    title={["单击预览", "Alt+单击打开所在目录",
+                                      href && (opensExternalSource ? "Ctrl+单击打开外部来源" : "Ctrl+单击在 Canvas 打开")].filter(Boolean).join(" · ")}
                                     onClick={(event) => {
+                                      if (event.altKey) {
+                                        event.preventDefault();
+                                        if (status?.path) openLocal(file, true);
+                                        else notify("该文件尚未下载到本地", "info");
+                                        return;
+                                      }
                                       if ((event.ctrlKey || event.metaKey) && href) {
                                         event.preventDefault();
                                         void openExternal(href).catch(reportError);
@@ -967,7 +1018,7 @@ export default function FilesPage() {
                                       if (!event.detail || !agentDock.isReferenceDragClick(event.currentTarget)) setPreviewEntry(file);
                                     }}
                                     onPointerDown={canReference ? (event) => {
-                                      if (!event.ctrlKey && !event.metaKey) agentDock.beginReferenceDrag(event, fileReference(file));
+                                      if (!event.altKey && !event.ctrlKey && !event.metaKey) agentDock.beginReferenceDrag(event, fileReference(file));
                                     } : undefined}
                                     onMouseEnter={() => onHoverEntry(file)}
                                     onMouseLeave={onLeaveEntry}
@@ -978,18 +1029,30 @@ export default function FilesPage() {
                                     {filePrefix}
                                     {file.display_name}
                                   </MuiLink>
-                                  {status?.path && status.status !== "not_synced" && (
-                                    <Tooltip describeChild title={localLabels[status.status] + (status.legacy ? " · 旧目录" : "") + " · " + status.path}>
-                                      <Chip clickable size="small" variant="outlined" label={localLabels[status.status]}
-                                        color={status.status === "synced" ? "success" : "warning"} sx={inlineBadgeSx}
-                                        onClick={() => openLocal(file)} />
+                                  {localIndicator && (
+                                    <Tooltip describeChild title={<>
+                                      <div>{localIndicator.label}{status?.legacy ? "（旧目录）" : ""}</div>
+                                      <div>{status?.path}</div>
+                                      <div>单击打开本地文件 · Alt+单击打开所在目录</div>
+                                    </>}>
+                                      <IconButton size="small" aria-label={localIndicator.label} sx={syncStatusButtonSx}
+                                        onClick={(event) => openLocal(file, event.altKey)}>
+                                        <localIndicator.Icon color={localIndicator.color} />
+                                      </IconButton>
                                     </Tooltip>
                                   )}
                                   {status?.cloudSynced && (
-                                    <Tooltip describeChild title={joinCloudPath("交大云盘", status.cloudPath ??
-                                      joinCloudPath(targets?.cloudDir ?? "", relativeFolder(file), file.display_name))}>
-                                      <Chip clickable size="small" variant="outlined" label="云盘已同步" color="primary"
-                                        sx={inlineBadgeSx} onClick={openCloud} />
+                                    <Tooltip describeChild title={<>
+                                      <div>{cloudLabel}</div>
+                                      <div>{joinCloudPath("交大云盘", cloudFilePath(file))}</div>
+                                      <div>单击在浏览器打开云盘文件</div>
+                                    </>}>
+                                      <Box component="span" sx={{ display: "inline-flex" }}>
+                                        <IconButton size="small" aria-label={cloudLabel} sx={syncStatusButtonSx}
+                                          loading={openingCloudFiles.has(file.key)} onClick={() => void openCloudFile(file)}>
+                                          <CloudIndicator color={status.cloudOutdated ? "warning" : "primary"} />
+                                        </IconButton>
+                                      </Box>
                                     </Tooltip>
                                   )}
                                   {searchTree && relativeFolder(file) && (
@@ -1064,7 +1127,15 @@ export default function FilesPage() {
                                 color="inherit"
                                 onMouseEnter={() => onHoverEntry(entry)}
                                 onMouseLeave={onLeaveEntry}
-                                onClick={() => handleFolderOpen(folder.id)}
+                                title="单击进入目录 · Alt+单击打开本地目录"
+                                onClick={(event) => {
+                                  if (event.altKey) {
+                                    event.preventDefault();
+                                    openDirectory(relativeFolders.get(folder.id) ?? currentRelative);
+                                    return;
+                                  }
+                                  handleFolderOpen(folder.id);
+                                }}
                                 sx={{ ...entryLinkSx, minWidth: 0 }}
                               >
                                 {folder.name}

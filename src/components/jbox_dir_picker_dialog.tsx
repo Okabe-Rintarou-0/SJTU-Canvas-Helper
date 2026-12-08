@@ -5,7 +5,7 @@ import {
   Alert, Box, Breadcrumbs, Button, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle,
   List, ListItemButton, ListItemIcon, ListItemText, Stack, TextField, Typography,
 } from "@mui/material";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { joinCloudPath } from "../lib/file_sync";
 
 interface Entry {
@@ -14,31 +14,55 @@ interface Entry {
   path: string;
 }
 
+interface DirectoryBrowse {
+  path: string;
+  requestedPath: string;
+  fellBack: boolean;
+  entries: Entry[];
+}
+
 export default function JBoxDirPickerDialog({ initialPath = "", close, select }: {
   initialPath?: string;
   close: () => void;
   select: (path: string) => void | Promise<unknown>;
 }) {
+  const titleId = useId();
   const [path, setPath] = useState(initialPath);
   const [entries, setEntries] = useState<Entry[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [newName, setNewName] = useState<string>();
-  const [reload, setReload] = useState(0);
+  const [request, setRequest] = useState(() => ({ path: initialPath, fallbackToAncestor: !!initialPath }));
+  const [missingPath, setMissingPath] = useState<string>();
   const parts = path.split("/").filter(Boolean);
 
   useEffect(() => {
     let current = true;
     setLoading(true);
     setError("");
-    void invoke<Entry[]>("list_jbox_directory", { path }).then((response) => {
-      if (current) setEntries(response.filter(({ type }) => type === "dir" || type === "directory"));
-    }).catch((reason) => {
+    async function load() {
+      const response = request.fallbackToAncestor
+        ? await invoke<DirectoryBrowse>("browse_jbox_directory", request)
+        : { path: request.path, entries: await invoke<Entry[]>("list_jbox_directory", { path: request.path }) };
+      if (current) {
+        setPath(response.path);
+        setEntries(response.entries.filter(({ type }) => type === "dir" || type === "directory"));
+        if ("fellBack" in response && response.fellBack) setMissingPath(response.requestedPath);
+      }
+    }
+    void load().catch((reason) => {
       if (current) { setEntries([]); setError(String(reason)); }
     }).finally(() => { if (current) setLoading(false); });
     return () => { current = false; };
-  }, [path, reload]);
+  }, [request]);
+
+  function loadDirectory(path: string) {
+    setPath(path);
+    setMissingPath(undefined);
+    setLoading(true);
+    setRequest({ path, fallbackToAncestor: false });
+  }
 
   async function createDirectory() {
     const name = newName?.trim();
@@ -53,7 +77,7 @@ export default function JBoxDirPickerDialog({ initialPath = "", close, select }:
       const nextPath = joinCloudPath(path, name);
       await invoke("create_jbox_directory", { path: nextPath });
       setNewName(undefined);
-      setPath(nextPath);
+      loadDirectory(nextPath);
     } catch (reason) { setError(String(reason)); }
     finally { setBusy(false); }
   }
@@ -66,21 +90,22 @@ export default function JBoxDirPickerDialog({ initialPath = "", close, select }:
   }
 
   return (
-    <Dialog open onClose={busy ? undefined : close} fullWidth maxWidth="sm">
-      <DialogTitle>选择交大云盘目录</DialogTitle>
+    <Dialog open onClose={busy ? undefined : close} fullWidth maxWidth="sm" aria-labelledby={titleId}>
+      <DialogTitle id={titleId}>选择交大云盘目录</DialogTitle>
       <DialogContent dividers>
         <Stack spacing={1.5}>
           <Breadcrumbs aria-label="云盘目录路径">
-            <Button disabled={busy} size="small" onClick={() => setPath("")}>云盘根目录</Button>
+            <Button disabled={busy || loading} size="small" onClick={() => loadDirectory("")}>云盘根目录</Button>
             {parts.map((part, index) => (
-              <Button disabled={busy} size="small" key={index} onClick={() => setPath(parts.slice(0, index + 1).join("/"))}>{part}</Button>
+              <Button disabled={busy || loading} size="small" key={index} onClick={() => loadDirectory(parts.slice(0, index + 1).join("/"))}>{part}</Button>
             ))}
           </Breadcrumbs>
-          {error && <Alert severity="error" action={<Button size="small" onClick={() => setReload((value) => value + 1)}>重试</Button>}>{error}</Alert>}
+          {missingPath && <Alert severity="info">目录「{missingPath}」尚未在云盘创建，已定位到最近的已有目录</Alert>}
+          {error && <Alert severity="error" action={<Button size="small" onClick={() => loadDirectory(path)}>重试</Button>}>{error}</Alert>}
           {loading ? <Box sx={{ py: 2, px: 1 }}><CircularProgress size={22} aria-label="正在加载云盘目录" /></Box> :
             entries.length ? <List dense sx={{ maxHeight: 280, overflow: "auto" }}>
               {entries.map((entry) => (
-                <ListItemButton key={entry.path} disabled={busy} onClick={() => setPath(entry.path)}>
+                <ListItemButton key={entry.path} disabled={busy} onClick={() => loadDirectory(entry.path)}>
                   <ListItemIcon><FolderOpenRoundedIcon fontSize="small" /></ListItemIcon>
                   <ListItemText primary={entry.name} />
                 </ListItemButton>
