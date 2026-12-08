@@ -10,7 +10,6 @@ import TaskItem from "../components/task_item";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { open as openExternal } from "@tauri-apps/plugin-shell";
-import MoreHorizRoundedIcon from "@mui/icons-material/MoreHorizRounded";
 import OpenInNewRoundedIcon from "@mui/icons-material/OpenInNewRounded";
 import FileSyncDialog from "../components/file_sync_dialog";
 import GlobalSyncDialog from "../components/global_sync_dialog";
@@ -148,6 +147,13 @@ const entryLinkSx = {
   p: 0,
 } as const;
 
+function parentLocalDir(path: string) {
+  const separator = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  if (separator < 0) return undefined;
+  const parent = path.slice(0, separator);
+  return separator === 0 || /^[a-z]:$/i.test(parent) ? path.slice(0, separator + 1) : parent;
+}
+
 function modificationDate(entry: Entry) {
   if (isFile(entry) && entry.modified_at && Number.isFinite(Date.parse(entry.modified_at))) {
     return entry.modified_at;
@@ -176,7 +182,7 @@ type SnackSeverity = "success" | "info" | "warning" | "error";
 
 const COURSE_FILES = "course files";
 const MY_FILES = "my files";
-const JBOX_URL = "https://pan.sjtu.edu.cn";
+const JBOX_URL = "https://pan.sjtu.edu.cn/web/desktop/personalSpace";
 const directoryButtonSx = { minWidth: 0, px: 0.75, whiteSpace: "nowrap" } as const;
 const localIndicators = {
   synced: { label: "本地已同步", Icon: CheckCircleRoundedIcon, color: "success" },
@@ -509,6 +515,19 @@ export default function FilesPage() {
     return localStatus(file)?.cloudPath ?? joinCloudPath(targets?.cloudDir ?? "", relativeFolder(file), file.display_name);
   }
 
+  function cloudParentDir(file: File) {
+    const path = cloudFilePath(file);
+    return path.slice(0, Math.max(0, path.lastIndexOf("/")));
+  }
+
+  async function openCloudFolder(path: string, fallbackToAncestor = false) {
+    const url = await invoke<string>("get_jbox_folder_open_url", { path, fallbackToAncestor }).catch((error) => {
+      if (fallbackToAncestor) return JBOX_URL;
+      throw error;
+    });
+    await openExternal(url);
+  }
+
   async function openCloudFile(file: File) {
     if (openingCloudFiles.has(file.key)) return;
     setOpeningCloudFiles((previous) => new Set(previous).add(file.key));
@@ -528,7 +547,8 @@ export default function FilesPage() {
 
   function openLocal(file: File, folder = false) {
     const path = localStatus(file)?.path;
-    if (path) void invoke("open_local_path", { path: folder ? path.slice(0, Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1) : path }).catch(reportError);
+    const target = folder && path ? parentLocalDir(path) : path;
+    if (target) void invoke("open_local_path", { path: target }).catch(reportError);
   }
 
   async function selectLocalDirectory() {
@@ -670,11 +690,23 @@ export default function FilesPage() {
     );
     const sep = dir?.includes("\\") ? "\\" : "/";
     const defaultPath = dir ? `${dir.replace(/[/\\]+$/, "")}${sep}${outputName}` : outputName;
-    const savePath = await save({
-      defaultPath,
-      ...(outputFormat === "pdf" ? { filters: [{ name: "PDF", extensions: ["pdf"] }] } : {}),
-    });
-    if (savePath) enqueueDownload(file, outputFormat, folder, { savePath });
+    const explicitPdf = outputFormat === "pdf";
+    const convertible = canConvertFileToPdf(file);
+    const extension = outputName.match(/\.([a-z0-9]+)$/i)?.[1].toLowerCase();
+    const filters = [];
+    if (explicitPdf) {
+      filters.push({ name: "PDF 文档", extensions: ["pdf"] });
+    } else {
+      if (extension) {
+        filters.push({ name: extension.toUpperCase() + " 文件", extensions: [extension] });
+        if (convertible) filters.push({ name: "PDF 文档（转换后下载）", extensions: ["pdf"] });
+      }
+      filters.push({ name: "所有文件", extensions: ["*"] });
+    }
+    const savePath = await save({ defaultPath, filters });
+    if (!savePath) return;
+    const format = explicitPdf || (convertible && /\.pdf$/i.test(savePath)) ? "pdf" : "original";
+    enqueueDownload(file, format, folder, { savePath });
   }
 
   function confirmCloudUpload(result: JBoxUploadConfirmation) {
@@ -776,6 +808,8 @@ export default function FilesPage() {
           menuStatus?.path && <MenuItem key="open-folder" onClick={() => runMenu(([file]) => openLocal(file, true))}>打开所在目录</MenuItem>,
           menuStatus?.cloudSynced && <MenuItem key="open-cloud" disabled={openingCloudFiles.has(menuFile.key)}
             onClick={() => runMenu(([file]) => openCloudFile(file))}>在交大云盘打开</MenuItem>,
+          menuStatus?.cloudSynced && <MenuItem key="open-cloud-folder"
+            onClick={() => runMenu(([file]) => openCloudFolder(cloudParentDir(file)))}>打开云盘所在目录</MenuItem>,
           menuFile.url && <ListSubheader key="transfer">传输</ListSubheader>,
           menuFile.url && <MenuItem key="download" onClick={() => runMenu((files, batch) => promptDownloadFiles(files, batch))}>下载…</MenuItem>,
         ]}
@@ -794,46 +828,43 @@ export default function FilesPage() {
           chipIcon={<FolderOpenRoundedIcon />}
           title="文件浏览与下载"
           description="按目录浏览和预览 Canvas 文件，下载、上传云盘或按目录同步。"
-          aside={
-            <Stack spacing={1} alignItems={{ xs: "stretch", sm: "flex-start", lg: "flex-end" }}
-              sx={{ width: { xs: "100%", lg: 440 } }}>
-              <ToggleButtonGroup
-                exclusive value={section} aria-label="文件来源" size="small" disabled={operating}
-                onChange={(_, value: typeof section | null) => { if (value) setSection(value); }}
-                sx={{
-                  alignSelf: { xs: "stretch", sm: "auto" }, p: 0.375, gap: 0.25,
-                  border: "1px solid", borderColor: "divider", borderRadius: "12px", bgcolor: "action.hover",
-                  "& .MuiToggleButtonGroup-grouped.MuiToggleButton-root": {
-                    flex: { xs: 1, sm: "initial" }, m: 0, border: 0, borderRadius: "8px",
-                    px: 1.5, py: 0.375, minHeight: 30, textTransform: "none", color: "text.secondary",
-                    "&.Mui-selected": { color: "primary.main", bgcolor: "background.paper", fontWeight: 600, boxShadow: 1 },
-                  },
-                }}
-              >
-                <ToggleButton value={COURSE_FILES}>课程文件</ToggleButton>
-                <ToggleButton value={MY_FILES}>我的文件</ToggleButton>
-              </ToggleButtonGroup>
-              {section === COURSE_FILES && (
-                <CourseSelect
-                  onChange={setSelectedCourseId}
-                  disabled={operating}
-                  courses={courses.data}
-                  value={selectedCourseId > 0 ? selectedCourseId : undefined}
-                />
-              )}
-            </Stack>
-          }
+          aside={section === COURSE_FILES && (
+            <Box sx={{ width: { xs: "100%", lg: 440 } }}>
+              <CourseSelect
+                onChange={setSelectedCourseId}
+                disabled={operating}
+                courses={courses.data}
+                value={selectedCourseId > 0 ? selectedCourseId : undefined}
+              />
+            </Box>
+          )}
           footer={
             <Stack gap={1.25}>
               <Stack role="group" aria-label="同步操作" direction="row" alignItems="center" flexWrap="wrap" gap={1}>
-                <Stack direction="row" flexWrap="wrap" gap={0.75}>
+                <ToggleButtonGroup
+                  exclusive value={section} aria-label="文件来源" size="small" disabled={operating}
+                  onChange={(_, value: typeof section | null) => { if (value) setSection(value); }}
+                  sx={{
+                    p: 0.375, gap: 0.25, flexShrink: 0,
+                    border: "1px solid", borderColor: "divider", borderRadius: "12px", bgcolor: "action.hover",
+                    "& .MuiToggleButtonGroup-grouped.MuiToggleButton-root": {
+                      m: 0, border: 0, borderRadius: "8px", whiteSpace: "nowrap",
+                      px: 1.5, py: 0.375, minHeight: 30, textTransform: "none", color: "text.secondary",
+                      "&.Mui-selected": { color: "primary.main", bgcolor: "background.paper", fontWeight: 600, boxShadow: 1 },
+                    },
+                  }}
+                >
+                  <ToggleButton value={COURSE_FILES}>课程文件</ToggleButton>
+                  <ToggleButton value={MY_FILES}>我的文件</ToggleButton>
+                </ToggleButtonGroup>
+                <Stack direction="row" flexWrap="wrap" gap={0.75} sx={{ ml: "auto" }}>
                   <Button variant="outlined" size="small" startIcon={<DownloadRoundedIcon />} disabled={!targets}
                     onClick={() => setSyncDialog({ target: "local" })}>同步到本地</Button>
                   <Button variant="outlined" size="small" startIcon={<CloudSyncRoundedIcon />} disabled={!targets}
                     onClick={() => setSyncDialog({ target: "cloud" })}>同步到云盘</Button>
+                  <Button variant="contained" size="small" startIcon={<SyncRoundedIcon />}
+                    onClick={() => setGlobalSyncOpen(true)}>全局同步</Button>
                 </Stack>
-                <Button variant="contained" size="small" startIcon={<SyncRoundedIcon />} sx={{ ml: "auto" }}
-                  onClick={() => setGlobalSyncOpen(true)}>全局同步</Button>
               </Stack>
               <Stack role="group" aria-label="目录设置" direction="row" alignItems="center" flexWrap="wrap" gap={{ xs: 0.75, sm: 1.25 }}
                 sx={{ pt: 1, borderTop: 1, borderColor: "divider", color: "text.secondary" }}>
@@ -857,9 +888,14 @@ export default function FilesPage() {
                     <Button color="inherit" size="small" aria-label="选择云盘目录" sx={directoryButtonSx} disabled={!targets}
                       onClick={() => setCloudPickerOpen(true)}>更改目录</Button>
                   </Tooltip>
-                  <Tooltip describeChild title="在浏览器打开交大云盘">
+                  <Tooltip describeChild title={targets
+                    ? "打开云盘同步目录 · " + joinCloudPath("交大云盘", targets.cloudDir)
+                    : "打开交大云盘个人空间"}>
                     <Button color="inherit" size="small" aria-label="打开交大云盘" sx={directoryButtonSx}
-                      onClick={() => void openExternal(JBOX_URL).catch(reportError)}>打开云盘</Button>
+                      onClick={() => {
+                        const opening = targets ? openCloudFolder(targets.cloudDir, true) : openExternal(JBOX_URL);
+                        void opening.catch(reportError);
+                      }}>打开云盘</Button>
                   </Tooltip>
                 </Stack>
               </Stack>
@@ -954,7 +990,7 @@ export default function FilesPage() {
                           </TableSortLabel>
                         </TableCell>
                       ))}
-                      <TableCell align="right" sx={{ width: { xs: 148, xl: 368 } }}>操作</TableCell>
+                      <TableCell align="right" sx={{ width: { xs: 142, xl: 304 } }}>操作</TableCell>
                     </TableRow>
                   </TableHead>
                   <TableBody>
@@ -1001,15 +1037,9 @@ export default function FilesPage() {
                                     type="button"
                                     underline="hover"
                                     color="inherit"
-                                    title={["单击预览", "Alt+单击打开所在目录",
+                                    title={["单击预览",
                                       href && (opensExternalSource ? "Ctrl+单击打开外部来源" : "Ctrl+单击在 Canvas 打开")].filter(Boolean).join(" · ")}
                                     onClick={(event) => {
-                                      if (event.altKey) {
-                                        event.preventDefault();
-                                        if (status?.path) openLocal(file, true);
-                                        else notify("该文件尚未下载到本地", "info");
-                                        return;
-                                      }
                                       if ((event.ctrlKey || event.metaKey) && href) {
                                         event.preventDefault();
                                         void openExternal(href).catch(reportError);
@@ -1018,7 +1048,7 @@ export default function FilesPage() {
                                       if (!event.detail || !agentDock.isReferenceDragClick(event.currentTarget)) setPreviewEntry(file);
                                     }}
                                     onPointerDown={canReference ? (event) => {
-                                      if (!event.altKey && !event.ctrlKey && !event.metaKey) agentDock.beginReferenceDrag(event, fileReference(file));
+                                      if (!event.ctrlKey && !event.metaKey) agentDock.beginReferenceDrag(event, fileReference(file));
                                     } : undefined}
                                     onMouseEnter={() => onHoverEntry(file)}
                                     onMouseLeave={onLeaveEntry}
@@ -1033,10 +1063,10 @@ export default function FilesPage() {
                                     <Tooltip describeChild title={<>
                                       <div>{localIndicator.label}{status?.legacy ? "（旧目录）" : ""}</div>
                                       <div>{status?.path}</div>
-                                      <div>单击打开本地文件 · Alt+单击打开所在目录</div>
+                                      <div>单击打开本地文件 · Ctrl+单击打开所在目录</div>
                                     </>}>
                                       <IconButton size="small" aria-label={localIndicator.label} sx={syncStatusButtonSx}
-                                        onClick={(event) => openLocal(file, event.altKey)}>
+                                        onClick={(event) => openLocal(file, event.ctrlKey || event.metaKey)}>
                                         <localIndicator.Icon color={localIndicator.color} />
                                       </IconButton>
                                     </Tooltip>
@@ -1045,12 +1075,15 @@ export default function FilesPage() {
                                     <Tooltip describeChild title={<>
                                       <div>{cloudLabel}</div>
                                       <div>{joinCloudPath("交大云盘", cloudFilePath(file))}</div>
-                                      <div>单击在浏览器打开云盘文件</div>
+                                      <div>单击在云盘打开文件 · Ctrl+单击在云盘打开所在目录</div>
                                     </>}>
                                       <Box component="span" sx={{ display: "inline-flex" }}>
                                         <IconButton size="small" aria-label={cloudLabel} sx={syncStatusButtonSx}
-                                          loading={openingCloudFiles.has(file.key)} onClick={() => void openCloudFile(file)}>
-                                          <CloudIndicator color={status.cloudOutdated ? "warning" : "primary"} />
+                                          loading={openingCloudFiles.has(file.key)} onClick={(event) => {
+                                            if (event.ctrlKey || event.metaKey) void openCloudFolder(cloudParentDir(file)).catch(reportError);
+                                            else void openCloudFile(file);
+                                          }}>
+                                          <CloudIndicator color={status.cloudOutdated ? "warning" : "success"} />
                                         </IconButton>
                                       </Box>
                                     </Tooltip>
@@ -1099,10 +1132,6 @@ export default function FilesPage() {
                                   </IconButton>
                                 )}
                                 {canReference && <CanvasAgentReferenceButton onClick={() => agentDock.show(fileReference(file))} />}
-                                <IconButton size="small" aria-label="更多文件操作" title="更多文件操作"
-                                  onClick={(event) => setFileActionMenu({ action: "row", anchorEl: event.currentTarget, files: [file] })}>
-                                  <MoreHorizRoundedIcon fontSize="small" />
-                                </IconButton>
                               </Stack>
                             </TableCell>
                           </TableRow>
@@ -1127,15 +1156,8 @@ export default function FilesPage() {
                                 color="inherit"
                                 onMouseEnter={() => onHoverEntry(entry)}
                                 onMouseLeave={onLeaveEntry}
-                                title="单击进入目录 · Alt+单击打开本地目录"
-                                onClick={(event) => {
-                                  if (event.altKey) {
-                                    event.preventDefault();
-                                    openDirectory(relativeFolders.get(folder.id) ?? currentRelative);
-                                    return;
-                                  }
-                                  handleFolderOpen(folder.id);
-                                }}
+                                title="单击进入目录"
+                                onClick={() => handleFolderOpen(folder.id)}
                                 sx={{ ...entryLinkSx, minWidth: 0 }}
                               >
                                 {folder.name}
