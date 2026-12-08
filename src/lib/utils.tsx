@@ -202,7 +202,7 @@ export function assignmentNotNeedSubmit(assignment: Assignment) {
 }
 
 export function getFileIcon(file: FileModel) {
-  const name = file.filename;
+  const name = (file.display_name || file.filename).toLowerCase();
   const mime_class = file.mime_class;
   if (name.endsWith(".pdf")) {
     return <PictureAsPdfRoundedIcon sx={{ fontSize: 22, color: "#dc2626" }} />;
@@ -218,9 +218,6 @@ export function getFileIcon(file: FileModel) {
   }
   if (name.endsWith(".xls") || name.endsWith(".xlsx")) {
     return <TableChartRoundedIcon sx={{ fontSize: 22, color: "#15803d" }} />;
-  }
-  if (name.endsWith(".ppt") || name.endsWith(".pptx")) {
-    return <SlideshowRoundedIcon sx={{ fontSize: 22, color: "#ea580c" }} />;
   }
   if (
     name.endsWith(".flv") ||
@@ -249,7 +246,7 @@ export function getFileIcon(file: FileModel) {
 }
 
 export function getBigFileIcon(file: FileModel) {
-  const name = file.display_name;
+  const name = (file.display_name || file.filename).toLowerCase();
   const mime_class = file.mime_class;
   if (name.endsWith(".pdf")) {
     return <PictureAsPdfRoundedIcon sx={{ fontSize: 40, color: "#dc2626" }} />;
@@ -265,9 +262,6 @@ export function getBigFileIcon(file: FileModel) {
   }
   if (name.endsWith(".xls") || name.endsWith(".xlsx")) {
     return <TableChartRoundedIcon sx={{ fontSize: 42, color: "#15803d" }} />;
-  }
-  if (name.endsWith(".ppt") || name.endsWith(".pptx")) {
-    return <SlideshowRoundedIcon sx={{ fontSize: 42, color: "#ea580c" }} />;
   }
   if (
     name.endsWith(".flv") ||
@@ -392,16 +386,17 @@ export async function checkForUpdates(
 
 export { srtToVtt } from "./subtitle_format";
 
-function detectExternalType(item: ModuleItem) {
-  const supportedExt = [".pdf", ".doc", ".docx", ".pptx", ".txt", ".zip", ".7z", ".tar"];
+export function detectExternalType(item: ModuleItem) {
+  const supportedExt = [".pdf", ".doc", ".docx", ".ppt", ".pptx", ".txt", ".zip", ".7z", ".tar"];
   if (!item.external_url) return ["", undefined];
-  let idx = item.external_url.lastIndexOf('/');
-  const fileName = item.external_url.slice(idx + 1);
+  const path = item.external_url.split(/[?#]/, 1)[0];
+  let idx = path.lastIndexOf('/');
+  const fileName = path.slice(idx + 1);
   idx = fileName.lastIndexOf('.');
   if (idx == -1) {
     return [fileName, "Link"];
   }
-  const ext = fileName.slice(idx);
+  const ext = fileName.slice(idx).toLowerCase();
   if (supportedExt.indexOf(ext) !== -1) {
     return [fileName, "File"];
   }
