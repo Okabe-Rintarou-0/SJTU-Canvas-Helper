@@ -21,7 +21,7 @@ use rust_xlsxwriter::Workbook;
 use std::{
     fs,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, LazyLock},
     time::Duration,
@@ -48,6 +48,28 @@ use super::{
 };
 
 const MY_CANVAS_FILES_FOLDER_NAME: &str = "我的Canvas文件";
+
+fn normalized_open_path(path: &Path) -> String {
+    let normalized =
+        fs::canonicalize(path).unwrap_or_else(|_| path.components().collect::<PathBuf>());
+    let display = outputs::display_path(&normalized);
+    #[cfg(target_os = "windows")]
+    let display = display.replace('/', "\\");
+    display
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn normalizes_windows_paths_for_the_shell() {
+    for (path, expected) in [
+        ("D:/Canvas/课程, 作业 (1)/", r"D:\Canvas\课程, 作业 (1)"),
+        (r"D:\Canvas\课件\", r"D:\Canvas\课件"),
+        (r"D:\", r"D:\"),
+        (r"\\?\D:\Canvas\课件\", r"D:\Canvas\课件"),
+    ] {
+        assert_eq!(normalized_open_path(Path::new(path)), expected);
+    }
+}
 
 fn canvas_stream_host(host: &str) -> bool {
     host == "live.sjtu.edu.cn" || host.strip_prefix("mss")
@@ -956,7 +978,7 @@ impl App {
     }
 
     fn open_path(&self, path: &str) -> Result<()> {
-        let path = outputs::display_path(Path::new(path));
+        let path = normalized_open_path(Path::new(path));
         #[cfg(target_os = "macos")]
         let mut child = TokioCommand::new("open").arg(&path).spawn()?;
 
@@ -964,8 +986,32 @@ impl App {
         let mut child = TokioCommand::new("xdg-open").arg(&path).spawn()?;
 
         #[cfg(target_os = "windows")]
-        let mut child = TokioCommand::new("explorer").arg(&path).spawn()?;
+        {
+            use std::ptr::{null, null_mut};
+            use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 
+            let operation: Vec<_> = "open".encode_utf16().chain([0]).collect();
+            let path: Vec<_> = path.encode_utf16().chain([0]).collect();
+            // The operation and path are NUL-terminated UTF-16 buffers valid for the call.
+            let result = unsafe {
+                ShellExecuteW(
+                    null_mut(),
+                    operation.as_ptr(),
+                    path.as_ptr(),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                )
+            } as isize;
+            if result <= 32 {
+                return Err(std::io::Error::other(format!(
+                    "无法打开本地文件或目录（ShellExecuteW 返回 {result}）"
+                ))
+                .into());
+            }
+        }
+
+        #[cfg(not(target_os = "windows"))]
         tokio::spawn(async move { let _ = child.wait().await; });
         Ok(())
     }

@@ -1,11 +1,12 @@
 use super::App;
 use crate::{
-    client::jbox::normalize_jbox_path,
+    client::{constants::JBOX_BASE_URL, jbox::normalize_jbox_path},
     error::{AppError, Result},
     model::{Account, JBoxEntry, JBoxLoginInfo},
 };
 use serde::Serialize;
 use std::future::Future;
+use tauri::Url;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,6 +40,24 @@ async fn browse_jbox_directory_with<F: Future<Output = Result<Vec<JBoxEntry>>> +
             Err(error) => return Err(error),
         }
     }
+}
+
+async fn jbox_folder_open_url<F: Future<Output = Result<JBoxDirectoryBrowse>>>(
+    path: &str,
+    fallback_to_ancestor: bool,
+    browse: impl FnOnce() -> F,
+) -> Result<String> {
+    let path = if fallback_to_ancestor {
+        browse().await?.path
+    } else {
+        normalize_jbox_path(path)?
+    };
+    let mut url = Url::parse(&format!("{JBOX_BASE_URL}/web/desktop/personalSpace"))
+        .expect("valid jBox personal space URL");
+    if !path.is_empty() {
+        url.query_pairs_mut().append_pair("path", &path);
+    }
+    Ok(url.into())
 }
 
 static LOGIN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -157,6 +176,17 @@ impl App {
         .await
     }
 
+    pub async fn get_jbox_folder_open_url(
+        &self,
+        path: &str,
+        fallback_to_ancestor: bool,
+    ) -> Result<String> {
+        jbox_folder_open_url(path, fallback_to_ancestor, || {
+            self.browse_jbox_directory(path, true)
+        })
+        .await
+    }
+
     pub async fn list_jbox_directory_for_sync(
         &self,
         path: &str,
@@ -177,6 +207,50 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn opens_the_personal_space_root_and_normalized_subfolder() {
+        let app = App {
+            client: std::sync::Arc::new(crate::client::Client::new_without_proxy(
+                "http://127.0.0.1", "", "", "", None,
+            )),
+            current_account: Default::default(),
+            config: Default::default(),
+            handle: Default::default(),
+            mcp_handle: Default::default(),
+            cache: Default::default(),
+        };
+        let root = app.get_jbox_folder_open_url("", false).await.unwrap();
+        assert_eq!(root, "https://pan.sjtu.edu.cn/web/desktop/personalSpace");
+        let folder = app
+            .get_jbox_folder_open_url(r"\Canvas\2025-2026 春\操作系统\", false)
+            .await
+            .unwrap();
+        let url = Url::parse(&folder).unwrap();
+        assert_eq!(url.host_str(), Some("pan.sjtu.edu.cn"));
+        assert_eq!(url.path(), "/web/desktop/personalSpace");
+        assert_eq!(
+            url.query_pairs().collect::<Vec<_>>(),
+            vec![("path".into(), "Canvas/2025-2026 春/操作系统".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn opens_the_nearest_existing_parent_in_personal_space() {
+        let path = "Canvas/未同步课程/课件";
+        let url = jbox_folder_open_url(path, true, || {
+            browse_jbox_directory_with(path, true, |path| async move {
+                if path == "Canvas" {
+                    Ok(Vec::new())
+                } else {
+                    Err(AppError::JBoxDirectoryNotFound)
+                }
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(url, "https://pan.sjtu.edu.cn/web/desktop/personalSpace?path=Canvas");
+    }
 
     #[tokio::test]
     async fn browses_the_nearest_existing_directory_including_root() {

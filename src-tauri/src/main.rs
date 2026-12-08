@@ -1264,6 +1264,11 @@ async fn get_jbox_file_open_url(path: String) -> Result<String> {
 }
 
 #[tauri::command]
+async fn get_jbox_folder_open_url(path: String, fallback_to_ancestor: bool) -> Result<String> {
+    APP.get_jbox_folder_open_url(&path, fallback_to_ancestor).await
+}
+
+#[tauri::command]
 async fn create_jbox_directory(path: String) -> Result<()> {
     APP.create_jbox_directory(&path).await
 }
@@ -1498,6 +1503,7 @@ async fn main() -> Result<()> {
             list_jbox_directory,
             browse_jbox_directory,
             get_jbox_file_open_url,
+            get_jbox_folder_open_url,
             create_jbox_directory,
             // Annual Report
             generate_annual_report,
