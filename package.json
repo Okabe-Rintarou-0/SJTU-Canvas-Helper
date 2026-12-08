@@ -61,6 +61,7 @@
     "react-beautiful-dnd": "^13.1.1",
     "react-dom": "^18.2.0",
     "react-draggable": "^4.5.0",
+    "react-file-icon": "^1.6.0",
     "react-ipynb-renderer": "^2.3.0",
     "react-json-view-ts": "^1.16.7",
     "react-markdown": "^10.1.0",

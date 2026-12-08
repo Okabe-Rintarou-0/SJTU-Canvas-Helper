@@ -1,180 +1,382 @@
-
-import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import ArrowBackRoundedIcon from "@mui/icons-material/ArrowBackRounded";
+import ArrowForwardRoundedIcon from "@mui/icons-material/ArrowForwardRounded";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import {
-  Accordion, AccordionDetails, AccordionSummary, Alert, Box, Button, Checkbox, Chip, Dialog, DialogActions,
-  DialogContent, DialogTitle, FormControlLabel, MenuItem, Stack, TextField, Typography,
+  Accordion, AccordionDetails, AccordionSummary, Alert, Box, Button, Checkbox, Chip, Dialog,
+  DialogActions, DialogContent, DialogTitle, FormControlLabel, LinearProgress, MenuItem, Stack,
+  Step, StepButton, StepLabel, Stepper, TextField, Typography,
 } from "@mui/material";
-import { useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { useMemo, useRef, useState } from "react";
+import {
+  diffGroups, initialSyncChoices, isActionableDiff, syncItemKey,
+  type CloudConflictStrategy, type GlobalSyncPlan, type GlobalSyncSelection, type SyncPlan,
+  type SyncPlanItem, type SyncResolution, type SyncTarget, type SyncTargets,
+} from "../lib/file_sync";
 import type { Course } from "../lib/model";
-import { diffGroups, initialSyncChoices, isActionableDiff, syncItemKey,
-  type SyncPlan, type SyncPlanItem, type SyncResolution, type SyncSelection, type SyncTarget, type SyncTargetSettings, type SyncTargets } from "../lib/file_sync";
 import { formatSize } from "../lib/utils";
-import JBoxDirPickerDialog from "./jbox_dir_picker_dialog";
 import { SyncDiffActions, SyncDiffRows } from "./sync_diff_rows";
 
-const ALL_FOLDERS = "__all__";
+type SyncScope = "current" | "folder" | "initial" | "term" | "all" | "custom";
+type CloudUpdateStrategy = Exclude<CloudConflictStrategy, "ask">;
+type Choices = Record<string, SyncResolution>;
 
-export default function FileSyncDialog({ course, currentFolder, initialFolder, initialTarget, targets, changeTargets, close, start }: {
+const cloudStrategies: Record<CloudUpdateStrategy, string> = {
+  overwrite: "覆盖更新（保留云盘历史版本）",
+  rename: "重命名保留副本",
+};
+
+function coursesInCurrentTerm(courses: Course[], now: number) {
+  return courses.filter(({ term }) => {
+    const start = Date.parse(term.start_at ?? "");
+    const end = Date.parse(term.end_at ?? "");
+    return (Number.isFinite(start) || Number.isFinite(end)) && !(now < start || now >= end);
+  });
+}
+
+export default function FileSyncDialog({
+  course, courses, validScope, currentFolder, initialFolder, targets, changeCloudStrategy, close, start,
+}: {
   course?: Course;
+  courses: Course[];
+  validScope: boolean;
   currentFolder: string;
   initialFolder?: string;
-  initialTarget: SyncTarget;
-  targets: SyncTargets;
-  changeTargets: (patch: Partial<SyncTargetSettings>) => Promise<unknown>;
+  targets?: SyncTargets;
+  changeCloudStrategy: (strategy: CloudUpdateStrategy) => Promise<void>;
   close: () => void;
-  start: (selection: SyncSelection) => void;
+  start: (scopes: GlobalSyncSelection[], account: string) => void;
 }) {
-  const [target, setTarget] = useState<SyncTarget>(initialTarget);
-  const [folder, setFolder] = useState(initialFolder ? "folder:" + initialFolder : ALL_FOLDERS);
+  const currentTermCourses = useMemo(() => coursesInCurrentTerm(courses, Date.now()), [courses]);
+  const [step, setStep] = useState(0);
+  const [target, setTarget] = useState<SyncTarget>("local");
+  const [scope, setScope] = useState<SyncScope>(() => {
+    if (!validScope) return "term";
+    if (!initialFolder) return "current";
+    return initialFolder === currentFolder ? "folder" : "initial";
+  });
+  const [custom, setCustom] = useState(() => new Set(currentTermCourses.map(({ id }) => id)));
+  const [includeMyFiles, setIncludeMyFiles] = useState(false);
+  const [singleCloudStrategy, setSingleCloudStrategy] = useState<CloudUpdateStrategy>();
+  const [multiCloudStrategy, setMultiCloudStrategy] = useState<CloudUpdateStrategy>("overwrite");
   const [convertPdf, setConvertPdf] = useState(false);
-  const [plan, setPlan] = useState<SyncPlan>();
-  const [choices, setChoices] = useState<Record<string, SyncResolution>>({});
+  const [result, setResult] = useState<GlobalSyncPlan>();
+  const [choices, setChoices] = useState<Record<string, Choices>>({});
   const [removed, setRemoved] = useState<Set<string>>(() => new Set());
-  const [cloudPicker, setCloudPicker] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const defaultResolution = target === "cloud" && targets.settings.cloudConflictStrategy === "rename" ? "keep" : "overwrite";
-  const resolutionFor = (item: SyncPlanItem) => choices[syncItemKey(item)] ?? "skip";
-  const selections = plan?.items.filter((item) => isActionableDiff(item) && resolutionFor(item) !== "skip")
-    .map((item) => ({ item, resolution: resolutionFor(item) })) ?? [];
-  const removedSelection = plan?.remoteRemoved.filter((item) => removed.has(item.key)) ?? [];
-  const bytes = selections.reduce((size, { item }) => size + item.file.size, 0);
-  const total = plan?.items.reduce((size, item) => size + item.file.size, 0) ?? 0;
-  const actionCount = selections.length + removedSelection.length;
+  const scanVersion = useRef(0);
 
-  async function preview() {
+  const singleScope = scope === "current" || scope === "folder" || scope === "initial";
+  const scopeLabel: Record<SyncScope, string> = {
+    current: course ? "当前课程 · " + course.name : "全部我的文件",
+    folder: "仅当前目录 · " + currentFolder,
+    initial: "指定目录 · " + (initialFolder ?? ""),
+    term: "本学期课程",
+    all: "全部课程",
+    custom: "自定义选择课程",
+  };
+  const targetLabel = target === "local" ? "本地目录" : "交大云盘";
+  const savedCloudStrategy = targets?.settings.cloudConflictStrategy === "rename" ? "rename" : "overwrite";
+  const cloudStrategy = singleScope ? singleCloudStrategy ?? savedCloudStrategy : multiCloudStrategy;
+  const defaultResolution: SyncResolution = target === "cloud" && cloudStrategy === "rename" ? "keep" : "overwrite";
+  const selectedCourses = scope === "term" ? currentTermCourses :
+    scope === "all" ? courses : courses.filter((entry) => custom.has(entry.id));
+  const includePersonalFiles = scope === "custom" && includeMyFiles;
+  const scopeSummary = scope === "custom"
+    ? scopeLabel.custom + "（" + selectedCourses.length + " 门" + (includePersonalFiles ? " · 包含我的文件" : "") + "）"
+    : scope === "current" && course ? course.name : scopeLabel[scope];
+  const canScan = singleScope ? Boolean(targets) : selectedCourses.length > 0 || includePersonalFiles;
+  const targetPath = singleScope
+    ? targets && (target === "local" ? targets.localDir : "交大云盘 / " + targets.cloudDir)
+    : target === "local" ? "本地下载根目录 / 学期 / 课程名 / 课件" : "交大云盘 / Canvas / 学期 / 课程名";
+
+  const resolutionFor = (scopeKey: string, item: SyncPlanItem) => choices[scopeKey]?.[syncItemKey(item)] ?? "skip";
+  const selections: GlobalSyncSelection[] = [];
+  let bytes = 0;
+  let actionCount = 0;
+  let deleteCount = 0;
+  for (const entry of result?.scopes ?? []) {
+    if (!entry.plan) continue;
+    const items = entry.plan.items.filter(isActionableDiff).flatMap((item) => {
+      const resolution = resolutionFor(entry.scopeKey, item);
+      if (resolution === "skip") return [];
+      bytes += item.file.size;
+      return [{ item, resolution }];
+    });
+    const deletions = singleScope && target === "local"
+      ? entry.plan.remoteRemoved.filter((item) => item.canDelete && removed.has(item.key))
+      : [];
+    if (!items.length && !deletions.length) continue;
+    deleteCount += deletions.length;
+    actionCount += items.length + deletions.length;
+    selections.push({
+      course: entry.course ?? undefined,
+      selection: { target, targetDir: entry.plan.targetDir, items, removed: deletions },
+    });
+  }
+  const singlePlan = singleScope ? result?.scopes[0]?.plan : undefined;
+
+  async function scan() {
+    const version = ++scanVersion.current;
+    setStep(1);
     setBusy(true);
     setError("");
+    const outputFormat = convertPdf ? "pdf" : "original";
     try {
-      const next = await invoke<SyncPlan>("plan_files_sync", { request: {
-        course, target, folderPrefix: folder === ALL_FOLDERS ? "" : folder.slice("folder:".length), outputFormat: convertPdf ? "pdf" : "original",
-      } });
-      setChoices(initialSyncChoices(next.items, defaultResolution));
+      let next: GlobalSyncPlan;
+      if (singleScope && targets) {
+        const folderPrefix = scope === "folder" ? currentFolder : scope === "initial" ? initialFolder : "";
+        const plan = await invoke<SyncPlan>("plan_files_sync", {
+          request: { course, target, folderPrefix, outputFormat },
+        });
+        if (version !== scanVersion.current) return;
+        if (target === "cloud" && singleCloudStrategy && singleCloudStrategy !== targets.settings.cloudConflictStrategy) {
+          await changeCloudStrategy(singleCloudStrategy);
+        }
+        next = { account: targets.account, scopes: [{ scopeKey: "current", label: scopeLabel[scope], course, plan }] };
+      } else {
+        next = await invoke<GlobalSyncPlan>("plan_global_files_sync", {
+          request: { courses: selectedCourses, includeMyFiles: includePersonalFiles, target, outputFormat },
+        });
+      }
+      if (version !== scanVersion.current) return;
+      setChoices(Object.fromEntries(next.scopes.flatMap(({ scopeKey, plan }) =>
+        plan ? [[scopeKey, initialSyncChoices(plan.items, defaultResolution)]] : [])));
       setRemoved(new Set());
-      setPlan(next);
-    } catch (reason) { setError(String(reason)); }
-    finally { setBusy(false); }
+      setResult(next);
+    } catch (reason) {
+      if (version === scanVersion.current) setError(String(reason));
+    } finally {
+      if (version === scanVersion.current) setBusy(false);
+    }
   }
 
-  async function changeLocalDirectory() {
-    const dir = await open({ directory: true, multiple: false, defaultPath: targets.localDir });
-    if (typeof dir === "string") await changeTargets({ localDir: dir });
-  }
-
-  function updateTargets(action: () => Promise<unknown>) {
+  function backToConfig() {
+    scanVersion.current++;
+    setStep(0);
+    setBusy(false);
     setError("");
-    setBusy(true);
-    void action().catch((reason) => setError(String(reason))).finally(() => setBusy(false));
+    setResult(undefined);
   }
 
-  function setGroup(items: SyncPlanItem[], choice: SyncResolution) {
-    setChoices((previous) => ({ ...previous, ...Object.fromEntries(items.map((item) => [syncItemKey(item), choice])) }));
+  function cancel() {
+    scanVersion.current++;
+    close();
+  }
+
+  function renderDiffRows(scopeKey: string, items: SyncPlanItem[], label: string) {
+    const controls = {
+      target, items, defaultResolution,
+      resolutionFor: (item: SyncPlanItem) => resolutionFor(scopeKey, item),
+      setGroup: (group: SyncPlanItem[], resolution: SyncResolution) => setChoices((previous) => ({
+        ...previous,
+        [scopeKey]: {
+          ...previous[scopeKey],
+          ...Object.fromEntries(group.map((item) => [
+            syncItemKey(item), item.status === "new" && resolution !== "skip" ? "overwrite" : resolution,
+          ])),
+        },
+      })),
+    };
+    return (
+      <SyncDiffRows {...controls}>
+        <SyncDiffActions {...controls} label={label} />
+      </SyncDiffRows>
+    );
   }
 
   return (
-    <>
-      <Dialog open onClose={close} fullWidth maxWidth="md" aria-labelledby="file-sync-title">
-        <DialogTitle id="file-sync-title">{plan ? "检查同步差异" : "同步 Canvas 文件"}</DialogTitle>
-        <DialogContent dividers>
-          <Stack spacing={2}>
-            {error && <Alert severity="error">{error}</Alert>}
-            {!plan ? <>
+    <Dialog open onClose={cancel} fullWidth maxWidth="md" aria-labelledby="file-sync-title">
+      <DialogTitle id="file-sync-title">同步 Canvas 文件</DialogTitle>
+      <DialogContent dividers>
+        <Stack spacing={2}>
+          <Stepper activeStep={step} sx={{ mb: 0.5 }}>
+            <Step>
+              {step === 1
+                ? <StepButton onClick={backToConfig}>配置同步选项</StepButton>
+                : <StepLabel>配置同步选项</StepLabel>}
+            </Step>
+            <Step><StepLabel>检查差异并确认</StepLabel></Step>
+          </Stepper>
+          {step === 0 ? (
+            <>
               <Stack direction={{ xs: "column", sm: "row" }} gap={1.5}>
-                <TextField select fullWidth size="small" label="同步到" value={target} disabled={busy} onChange={(event) => setTarget(event.target.value as SyncTarget)}>
+                <TextField select fullWidth size="small" label="同步到" value={target}
+                  onChange={(event) => setTarget(event.target.value as SyncTarget)}>
                   <MenuItem value="local">本地目录</MenuItem>
                   <MenuItem value="cloud">交大云盘</MenuItem>
                 </TextField>
-                <TextField select fullWidth size="small" label="同步范围" value={folder} disabled={busy} onChange={(event) => setFolder(event.target.value)}>
-                  <MenuItem value={ALL_FOLDERS}>{course ? "整门课程" : "全部我的文件"}</MenuItem>
-                  {currentFolder && <MenuItem value={"folder:" + currentFolder}>仅当前目录 · {currentFolder}</MenuItem>}
-                  {initialFolder && initialFolder !== currentFolder && <MenuItem value={"folder:" + initialFolder}>{initialFolder}</MenuItem>}
+                <TextField select fullWidth size="small" label="同步范围" value={scope}
+                  onChange={(event) => setScope(event.target.value as SyncScope)}>
+                  {validScope && <MenuItem value="current">{scopeLabel.current}</MenuItem>}
+                  {validScope && currentFolder && <MenuItem value="folder">{scopeLabel.folder}</MenuItem>}
+                  {validScope && initialFolder && initialFolder !== currentFolder && <MenuItem value="initial">{scopeLabel.initial}</MenuItem>}
+                  <MenuItem value="term">{scopeLabel.term}</MenuItem>
+                  <MenuItem value="all">{scopeLabel.all}</MenuItem>
+                  <MenuItem value="custom">{scopeLabel.custom}</MenuItem>
                 </TextField>
               </Stack>
-              <Box sx={{ p: 1.5, border: 1, borderColor: "divider", borderRadius: 1 }}>
-                <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>{target === "local" ? targets.localDir : targets.cloudDir || "云盘根目录"}</Typography>
-                <Stack direction="row" spacing={1}>
-                  <Button size="small" disabled={busy} onClick={() => target === "cloud" ? setCloudPicker(true) : updateTargets(changeLocalDirectory)}>
-                    {target === "local" ? "更改目录" : "选择云盘目录"}
-                  </Button>
-                  <Button size="small" disabled={busy || (target === "local" ? targets.settings.localDir : targets.settings.cloudDir) == null}
-                    onClick={() => updateTargets(() => changeTargets(target === "local" ? { localDir: null } : { cloudDir: null }))}>恢复默认</Button>
+              {scope === "custom" && (
+                <Stack>
+                  <Stack role="group" aria-label="选择课程" sx={{ maxHeight: 220, overflow: "auto", px: 1 }}>
+                    {courses.map((entry) => (
+                      <FormControlLabel key={entry.id}
+                        label={<>{entry.name} <Typography component="span" variant="caption" color="text.secondary">{entry.term.name}</Typography></>}
+                        control={<Checkbox size="small" checked={custom.has(entry.id)} onChange={(_, checked) => setCustom((previous) => {
+                          const next = new Set(previous);
+                          if (checked) next.add(entry.id); else next.delete(entry.id);
+                          return next;
+                        })} />}
+                      />
+                    ))}
+                  </Stack>
+                  <FormControlLabel label="包含我的文件" control={<Checkbox size="small" checked={includeMyFiles}
+                    onChange={(_, checked) => setIncludeMyFiles(checked)} />} />
                 </Stack>
-              </Box>
-              {target === "cloud" && <TextField select size="small" label="默认云盘更新方式"
-                value={targets.settings.cloudConflictStrategy} disabled={busy}
-                onChange={(event) => updateTargets(() => changeTargets({ cloudConflictStrategy: event.target.value === "rename" ? "rename" : "overwrite" }))}>
-                <MenuItem value="overwrite">覆盖更新（保留云盘历史版本）</MenuItem>
-                <MenuItem value="rename">重命名保留副本</MenuItem>
-                {targets.settings.cloudConflictStrategy === "ask" && <MenuItem value="ask" disabled>检测到同名文件时停止</MenuItem>}
-              </TextField>}
-              <FormControlLabel label="Office 文档自动转为 PDF" control={<Checkbox size="small" checked={convertPdf}
-                disabled={busy} onChange={(_, checked) => setConvertPdf(checked)} />} />
-            </> : <>
-              <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>{target === "cloud" ? "交大云盘 / " : ""}{plan.targetDir || "根目录"}</Typography>
-              <Stack direction="row" useFlexGap flexWrap="wrap" gap={0.75}>
-                {diffGroups.map(({ status, title }) => <Chip key={status} size="small" variant="outlined" label={title + " " + plan.items.filter((item) => item.status === status).length} />)}
-                <Chip size="small" variant="outlined" label={"远端已移除 " + plan.remoteRemoved.length} />
-                <Chip size="small" label={"合计 " + formatSize(total)} />
-              </Stack>
-              {!!plan.items.find((item) => item.legacyPath) && (
-                <Alert severity="info">部分文件仍在旧版下载目录。同步会在原位置更新这些文件，新文件保存到上方显示的目录。</Alert>
               )}
-              <Box>
-                {diffGroups.map(({ status, title }) => {
-                  const items = plan.items.filter((item) => item.status === status);
-                  if (!items.length) return null;
-                  const editable = isActionableDiff(items[0]);
-
-                  return (
-                    <Accordion key={status} defaultExpanded={editable} disableGutters elevation={0} sx={{ border: 1, borderColor: "divider", mb: 1 }}>
-                      <AccordionSummary expandIcon={<ExpandMoreRoundedIcon />}>
-                        <Typography fontWeight={600}>{title}（{items.length}）</Typography>
-                      </AccordionSummary>
-                      <AccordionDetails>
-                        <SyncDiffActions target={target} items={items} defaultResolution={defaultResolution} resolutionFor={resolutionFor}
-                          setGroup={setGroup} label={"全选" + title} bulkLabel={"批量处理" + title} />
-                        <SyncDiffRows target={target} items={items} defaultResolution={defaultResolution} resolutionFor={resolutionFor} setGroup={setGroup} />
-                      </AccordionDetails>
-                    </Accordion>
-                  );
-                })}
-                {plan.remoteRemoved.length > 0 && (
-                  <Accordion disableGutters elevation={0} sx={{ border: 1, borderColor: "divider" }}>
-                    <AccordionSummary expandIcon={<ExpandMoreRoundedIcon />}><Typography fontWeight={600}>远端已移除（{plan.remoteRemoved.length}）</Typography></AccordionSummary>
+              <Box sx={{ p: 1.5, border: 1, borderColor: "divider", borderRadius: 1 }}>
+                <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>{targetPath || "正在读取同步目录…"}</Typography>
+                {singleScope && target === "local" && (
+                  <Typography variant="caption" color="text.secondary">下载根目录可在「设置」中修改</Typography>
+                )}
+              </Box>
+              {target === "cloud" && (
+                <TextField select size="small" label="默认云盘更新方式" value={cloudStrategy} onChange={(event) => {
+                  const strategy = event.target.value as CloudUpdateStrategy;
+                  if (singleScope) setSingleCloudStrategy(strategy); else setMultiCloudStrategy(strategy);
+                }}>
+                  <MenuItem value="overwrite">{cloudStrategies.overwrite}</MenuItem>
+                  <MenuItem value="rename">{cloudStrategies.rename}</MenuItem>
+                </TextField>
+              )}
+              <FormControlLabel label="Office 文档自动转为 PDF" control={<Checkbox size="small" checked={convertPdf}
+                onChange={(_, checked) => setConvertPdf(checked)} />} />
+            </>
+          ) : (
+            <>
+              <Stack direction="row" alignItems="center" justifyContent="space-between" gap={1}
+                sx={{ px: 1.5, py: 0.75, bgcolor: "action.hover", borderRadius: 1 }}>
+                <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>
+                  目标：{targetLabel} · 范围：{scopeSummary} · 格式：{convertPdf ? "Office 转 PDF" : "原文件"}
+                  {target === "cloud" && " · 更新方式：" + cloudStrategies[cloudStrategy]}
+                </Typography>
+                <Button size="small" sx={{ flexShrink: 0 }} onClick={backToConfig}>修改配置</Button>
+              </Stack>
+              {busy && (
+                <Stack spacing={0.75} role="status">
+                  <LinearProgress aria-label="正在比对文件差异" />
+                  <Typography variant="caption" color="text.secondary">正在比对文件差异…</Typography>
+                </Stack>
+              )}
+              {error && <Alert severity="error">{error}</Alert>}
+              {singlePlan && (
+                <>
+                  <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>
+                    {target === "cloud" && "交大云盘 / "}{singlePlan.targetDir || "根目录"}
+                  </Typography>
+                  <Stack direction="row" useFlexGap flexWrap="wrap" gap={0.75}>
+                    {diffGroups.map(({ status, title }) => (
+                      <Chip key={status} size="small" variant="outlined"
+                        label={title + " " + singlePlan.items.filter((item) => item.status === status).length} />
+                    ))}
+                    {target === "local" && <Chip size="small" variant="outlined" label={"远端已移除 " + singlePlan.remoteRemoved.length} />}
+                    <Chip size="small" label={"合计 " + formatSize(singlePlan.items.reduce((sum, item) => sum + item.file.size, 0))} />
+                  </Stack>
+                  {singlePlan.items.some((item) => item.legacyPath) && (
+                    <Alert severity="info">部分文件仍在旧版下载目录。同步会在原位置更新这些文件，新文件保存到上方显示的目录。</Alert>
+                  )}
+                  <Box>
+                    {diffGroups.map(({ status, title }) => {
+                      const items = singlePlan.items.filter((item) => item.status === status);
+                      if (!items.length) return null;
+                      return (
+                        <Accordion key={status} defaultExpanded={isActionableDiff(items[0])} disableGutters elevation={0}
+                          sx={{ border: 1, borderColor: "divider", mb: 1 }}>
+                          <AccordionSummary expandIcon={<ExpandMoreRoundedIcon />}>
+                            <Typography fontWeight={600}>{title}（{items.length}）</Typography>
+                          </AccordionSummary>
+                          <AccordionDetails>{renderDiffRows("current", items, "全选" + title)}</AccordionDetails>
+                        </Accordion>
+                      );
+                    })}
+                    {target === "local" && singlePlan.remoteRemoved.length > 0 && (
+                      <Accordion disableGutters elevation={0} sx={{ border: 1, borderColor: "divider" }}>
+                        <AccordionSummary expandIcon={<ExpandMoreRoundedIcon />}>
+                          <Typography fontWeight={600}>远端已移除（{singlePlan.remoteRemoved.length}）</Typography>
+                        </AccordionSummary>
+                        <AccordionDetails>
+                          <Alert severity="warning" sx={{ mb: 1 }}>勾选后会永久删除对应的本地文件。请先确认这些副本无需保留。</Alert>
+                          {singlePlan.remoteRemoved.map((item) => (
+                            <FormControlLabel key={item.key} sx={{ display: "flex" }}
+                              label={(item.relativeFolder ? item.relativeFolder + "/" : "") + item.name + (item.canDelete ? "" : "（目录外，保留）")}
+                              control={<Checkbox disabled={!item.canDelete} checked={removed.has(item.key)}
+                                onChange={(_, checked) => setRemoved((previous) => {
+                                  const next = new Set(previous);
+                                  if (checked) next.add(item.key); else next.delete(item.key);
+                                  return next;
+                                })} />}
+                            />
+                          ))}
+                        </AccordionDetails>
+                      </Accordion>
+                    )}
+                    {singlePlan.items.length + singlePlan.remoteRemoved.length === 0 && (
+                      <Typography color="text.secondary">此范围内没有文件</Typography>
+                    )}
+                  </Box>
+                </>
+              )}
+              {!singleScope && result?.scopes.map(({ scopeKey, label, plan, error }) => {
+                if (!plan) return <Alert key={scopeKey} severity="error">{label} · {error}</Alert>;
+                const actionable = plan.items.filter(isActionableDiff);
+                return (
+                  <Accordion key={scopeKey} disableGutters elevation={0} sx={{ border: 1, borderColor: "divider" }}>
+                    <AccordionSummary expandIcon={<ExpandMoreRoundedIcon />}>
+                      <Stack spacing={0.25} sx={{ minWidth: 0 }}>
+                        <Typography fontWeight={600}>{label}</Typography>
+                        <Typography variant="caption" color="text.secondary">
+                          {diffGroups.slice(0, 3).map(({ status, title }) =>
+                            title + " " + actionable.filter((item) => item.status === status).length).join(" · ")}
+                          {" · " + formatSize(actionable.reduce((sum, item) => sum + item.file.size, 0))}
+                        </Typography>
+                      </Stack>
+                    </AccordionSummary>
                     <AccordionDetails>
-                      <Alert severity="warning" sx={{ mb: 1 }}>勾选后会永久删除对应的本地文件。请先确认这些副本无需保留。</Alert>
-                      {plan.remoteRemoved.map((item) => <FormControlLabel key={item.key} sx={{ display: "flex" }}
-                        label={(item.relativeFolder ? item.relativeFolder + "/" : "") + item.name + (item.canDelete ? "" : "（目录外，保留）")}
-                        control={<Checkbox disabled={!item.canDelete} checked={removed.has(item.key)} onChange={(_, checked) => {
-                          setRemoved((previous) => {
-                            const next = new Set(previous);
-                            if (checked) next.add(item.key); else next.delete(item.key);
-                            return next;
-                          });
-                        }} />} />)}
+                      <Typography variant="body2" color="text.secondary" sx={{ mb: 1, overflowWrap: "anywhere" }}>
+                        {target === "cloud" && "交大云盘 / "}{plan.targetDir || "根目录"}
+                      </Typography>
+                      {actionable.length ? renderDiffRows(scopeKey, actionable, "全选") :
+                        <Typography variant="body2" color="text.secondary">此范围内没有待同步的文件</Typography>}
                     </AccordionDetails>
                   </Accordion>
-                )}
-                {plan.items.length + plan.remoteRemoved.length === 0 && <Typography color="text.secondary">此范围内没有文件</Typography>}
-              </Box>
-            </>}
-          </Stack>
-        </DialogContent>
-        <DialogActions sx={{ flexWrap: "wrap" }}>
-          {plan && <Typography variant="body2" sx={{ mr: "auto", ml: 1 }}>
-            {actionCount} 项操作 · 传输 {formatSize(bytes)}{removedSelection.length ? " · 删除 " + removedSelection.length + " 个本地文件" : ""}
-          </Typography>}
-          <Button onClick={close}>取消</Button>
-          {plan ? <>
-            <Button onClick={() => setPlan(undefined)}>返回设置</Button>
-            <Button variant="contained" disabled={!actionCount} onClick={() => start({ target, targetDir: plan.targetDir, items: selections, removed: removedSelection })}>开始同步</Button>
-          </> : <Button variant="contained" disabled={busy} onClick={() => void preview()}>{busy ? "正在检查差异…" : "检查差异"}</Button>}
-        </DialogActions>
-      </Dialog>
-      {cloudPicker && <JBoxDirPickerDialog initialPath={targets.cloudDir} close={() => setCloudPicker(false)}
-        select={(cloudDir) => changeTargets({ cloudDir })} />}
-    </>
+                );
+              })}
+            </>
+          )}
+        </Stack>
+      </DialogContent>
+      <DialogActions sx={{ flexWrap: "wrap" }}>
+        {step === 1 && result && (
+          <Typography variant="body2" sx={{ mr: "auto", ml: 1 }}>
+            {actionCount} 项操作 · 传输 {formatSize(bytes)}{deleteCount > 0 && " · 删除 " + deleteCount + " 个本地文件"}
+          </Typography>
+        )}
+        <Button onClick={cancel}>取消</Button>
+        {step === 0 ? (
+          <Button variant="contained" endIcon={<ArrowForwardRoundedIcon />} disabled={!canScan} onClick={() => void scan()}>
+            下一步：检查差异
+          </Button>
+        ) : (
+          <>
+            <Button startIcon={<ArrowBackRoundedIcon />} onClick={backToConfig}>上一步</Button>
+            <Button variant="contained" disabled={!result || !actionCount || busy}
+              onClick={() => { if (result) start(selections, result.account); }}>
+              {actionCount ? "开始同步（" + actionCount + "）" : "开始同步"}
+            </Button>
+          </>
+        )}
+      </DialogActions>
+    </Dialog>
   );
 }

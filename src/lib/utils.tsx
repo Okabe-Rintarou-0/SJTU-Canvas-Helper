@@ -1,18 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
-import AudioFileRoundedIcon from "@mui/icons-material/AudioFileRounded";
 import { Box, LinearProgress, Stack, Typography } from "@mui/material";
-import DescriptionRoundedIcon from "@mui/icons-material/DescriptionRounded";
-import FolderZipRoundedIcon from "@mui/icons-material/FolderZipRounded";
-import ImageRoundedIcon from "@mui/icons-material/ImageRounded";
-import InsertDriveFileRoundedIcon from "@mui/icons-material/InsertDriveFileRounded";
-import MovieRoundedIcon from "@mui/icons-material/MovieRounded";
-import PictureAsPdfRoundedIcon from "@mui/icons-material/PictureAsPdfRounded";
-import SlideshowRoundedIcon from "@mui/icons-material/SlideshowRounded";
-import TableChartRoundedIcon from "@mui/icons-material/TableChartRounded";
 import { relaunch } from '@tauri-apps/plugin-process';
 import { check } from "@tauri-apps/plugin-updater";
 import dayjs, { Dayjs } from "dayjs";
 import { toUint8Array } from "js-base64";
+import { FileIcon, defaultStyles, type DefaultExtensionType } from "react-file-icon";
 import { getConfig } from "./config";
 import {
   Assignment,
@@ -201,92 +193,34 @@ export function assignmentNotNeedSubmit(assignment: Assignment) {
   );
 }
 
-export function getFileIcon(file: FileModel) {
+const fileIconStyleAliases = new Map<string, DefaultExtensionType>([
+  ["7z", "7zip"], ["ipynb", "json"], ["tsx", "ts"],
+]);
+
+const mimeIconStyles = new Map<string, DefaultExtensionType>([
+  ["audio", "mp3"], ["image", "png"], ["video", "mp4"], ["zip", "zip"],
+]);
+
+function renderFileIcon(file: FileModel, width: number) {
   const name = (file.display_name || file.filename).toLowerCase();
-  const mime_class = file.mime_class;
-  if (name.endsWith(".pdf")) {
-    return <PictureAsPdfRoundedIcon sx={{ fontSize: 22, color: "#dc2626" }} />;
-  }
-  if (name.endsWith(".doc") || name.endsWith(".docx")) {
-    return <DescriptionRoundedIcon sx={{ fontSize: 22, color: "#2563eb" }} />;
-  }
-  if (name.endsWith(".ppt") || name.endsWith(".pptx")) {
-    return <SlideshowRoundedIcon sx={{ fontSize: 22, color: "#ea580c" }} />;
-  }
-  if (name.endsWith(".csv")) {
-    return <TableChartRoundedIcon sx={{ fontSize: 22, color: "#16a34a" }} />;
-  }
-  if (name.endsWith(".xls") || name.endsWith(".xlsx")) {
-    return <TableChartRoundedIcon sx={{ fontSize: 22, color: "#15803d" }} />;
-  }
-  if (
-    name.endsWith(".flv") ||
-    name.endsWith(".mp4") ||
-    name.endsWith(".mov") ||
-    name.endsWith(".m4v") ||
-    name.endsWith(".avi")
-  ) {
-    return <MovieRoundedIcon sx={{ fontSize: 22, color: "#7c3aed" }} />;
-  }
-  if (name.endsWith(".mp3") || name.endsWith(".wav")) {
-    return <AudioFileRoundedIcon sx={{ fontSize: 22, color: "#0f766e" }} />;
-  }
-  if (
-    name.endsWith(".7z") ||
-    name.endsWith(".rar") ||
-    name.endsWith(".tar") ||
-    name.endsWith(".zip")
-  ) {
-    return <FolderZipRoundedIcon sx={{ fontSize: 22, color: "#a16207" }} />;
-  }
-  if (mime_class.startsWith("image")) {
-    return <ImageRoundedIcon sx={{ fontSize: 22, color: "#0891b2" }} />;
-  }
-  return <InsertDriveFileRoundedIcon sx={{ fontSize: 21 }} />;
+  const dot = name.lastIndexOf(".");
+  const extension = dot > 0 ? name.slice(dot + 1) : "";
+  const style = Object.prototype.hasOwnProperty.call(defaultStyles, extension)
+    ? extension as DefaultExtensionType
+    : fileIconStyleAliases.get(extension) ?? mimeIconStyles.get(file.mime_class?.split("/")[0]) ?? "txt";
+  return (
+    <Box aria-hidden="true" sx={{ width, flexShrink: 0, display: "inline-flex", "& svg": { width: "100%", height: "auto", display: "block" } }}>
+      <FileIcon {...defaultStyles[style]} extension={extension.length <= 5 ? extension : undefined} />
+    </Box>
+  );
+}
+
+export function getFileIcon(file: FileModel) {
+  return renderFileIcon(file, 20);
 }
 
 export function getBigFileIcon(file: FileModel) {
-  const name = (file.display_name || file.filename).toLowerCase();
-  const mime_class = file.mime_class;
-  if (name.endsWith(".pdf")) {
-    return <PictureAsPdfRoundedIcon sx={{ fontSize: 40, color: "#dc2626" }} />;
-  }
-  if (name.endsWith(".doc") || name.endsWith(".docx")) {
-    return <DescriptionRoundedIcon sx={{ fontSize: 42, color: "#2563eb" }} />;
-  }
-  if (name.endsWith(".ppt") || name.endsWith(".pptx")) {
-    return <SlideshowRoundedIcon sx={{ fontSize: 42, color: "#ea580c" }} />;
-  }
-  if (name.endsWith(".csv")) {
-    return <TableChartRoundedIcon sx={{ fontSize: 40, color: "#16a34a" }} />;
-  }
-  if (name.endsWith(".xls") || name.endsWith(".xlsx")) {
-    return <TableChartRoundedIcon sx={{ fontSize: 42, color: "#15803d" }} />;
-  }
-  if (
-    name.endsWith(".flv") ||
-    name.endsWith(".mp4") ||
-    name.endsWith(".mov") ||
-    name.endsWith(".m4v") ||
-    name.endsWith(".avi")
-  ) {
-    return <MovieRoundedIcon sx={{ fontSize: 40, color: "#7c3aed" }} />;
-  }
-  if (name.endsWith(".mp3") || name.endsWith(".wav")) {
-    return <AudioFileRoundedIcon sx={{ fontSize: 40, color: "#0f766e" }} />;
-  }
-  if (
-    name.endsWith(".7z") ||
-    name.endsWith(".rar") ||
-    name.endsWith(".tar") ||
-    name.endsWith(".zip")
-  ) {
-    return <FolderZipRoundedIcon sx={{ fontSize: 40, color: "#a16207" }} />;
-  }
-  if (mime_class.startsWith("image")) {
-    return <ImageRoundedIcon sx={{ fontSize: 40, color: "#0891b2" }} />;
-  }
-  return <InsertDriveFileRoundedIcon sx={{ fontSize: 39 }} />;
+  return renderFileIcon(file, 36);
 }
 
 export function formatSize(bytes: number): string {

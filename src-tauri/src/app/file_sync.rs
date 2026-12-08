@@ -346,20 +346,18 @@ impl SyncStore {
     }
 
     fn targets(&self, course: Option<&Course>, settings: SyncTargetSettings) -> SyncTargets {
-        let local_dir = settings.local_dir.clone().unwrap_or_else(|| {
-            display_path(&match course {
-                Some(course) => course_directory(&self.save_dir, &course.into()).join("课件"),
-                None => self.save_dir.join(MY_FILES),
-            })
+        let local_dir = display_path(&match course {
+            Some(course) => course_directory(&self.save_dir, &course.into()).join("课件"),
+            None => self.save_dir.join(MY_FILES),
         });
-        let cloud_dir = settings.cloud_dir.clone().unwrap_or_else(|| match course {
+        let cloud_dir = match course {
             Some(course) => format!(
                 "Canvas/{}/{}",
                 safe_name(&crate::utils::download::term_name(&course.term.name)),
                 safe_name(&course.name)
             ),
             None => format!("Canvas/{MY_FILES}"),
-        });
+        };
         SyncTargets {
             settings,
             local_dir,
@@ -710,14 +708,6 @@ impl App {
         let store = self.sync_store(course, account).await?;
         let _write = MANIFEST_WRITES.lock().await;
         let mut current = store.settings().await?;
-        current.local_dir = settings
-            .local_dir
-            .map(|path| absolute(&path).map(|path| display_path(&path)))
-            .transpose()?;
-        current.cloud_dir = settings
-            .cloud_dir
-            .map(|path| normalize_jbox_path(&path))
-            .transpose()?;
         current.cloud_conflict_strategy = settings.cloud_conflict_strategy;
         store.write(TARGETS, &store.scope, &current).await?;
         Ok(store.targets(course, current))
@@ -847,16 +837,6 @@ impl App {
         let prefix = normalized_folder(request.folder_prefix.as_deref().unwrap_or_default())?;
         let target = request.target;
         let format = request.output_format.unwrap_or(OutputFormat::Original);
-        let legacy = match (
-            course,
-            request.target_dir.as_ref(),
-            targets.settings.local_dir.as_ref(),
-        ) {
-            (Some(course), None, None) if target == SyncTarget::Local => {
-                Some((store.save_dir.as_path(), course))
-            }
-            _ => None,
-        };
         let root = match target {
             SyncTarget::Local => display_path(&absolute(
                 request.target_dir.as_deref().unwrap_or(&targets.local_dir),
@@ -865,6 +845,12 @@ impl App {
                 normalize_jbox_path(request.target_dir.as_deref().unwrap_or(&targets.cloud_dir))?
             }
         };
+        let legacy = course
+            .filter(|_| {
+                target == SyncTarget::Local
+                    && same_local_path(Path::new(&root), Path::new(&targets.local_dir))
+            })
+            .map(|course| (store.save_dir.as_path(), course));
         let manifest = store.manifest(target, &root).await?;
         let files = self
             .scoped_files(course.map(|course| course.id), &store.token)
@@ -1048,13 +1034,7 @@ impl App {
                 .ok_or(error)?,
         };
         let legacy = course
-            .filter(|_| {
-                destination
-                    .target_dir
-                    .as_deref()
-                    .is_none_or(|dir| dir == targets.local_dir)
-                    && targets.settings.local_dir.is_none()
-            })
+            .filter(|_| same_local_path(&root, Path::new(&targets.local_dir)))
             .map(|course| (store.save_dir.as_path(), course));
         let folder = normalized_folder(folder)?;
         let (default_name, actual_format) = output_name(file, format);
@@ -1152,15 +1132,11 @@ impl App {
     ) -> Result<()> {
         let store = self.sync_store(course, None).await?;
         let targets = store.targets(course, store.settings().await?);
+        let root = absolute(target_dir.unwrap_or(&targets.local_dir))?;
         let legacy = course
-            .filter(|_| target_dir.is_none() && targets.settings.local_dir.is_none())
+            .filter(|_| same_local_path(&root, Path::new(&targets.local_dir)))
             .map(|course| (store.save_dir.as_path(), course));
-        let path = local_path(
-            &absolute(target_dir.unwrap_or(&targets.local_dir))?,
-            legacy,
-            folder,
-            name,
-        )?;
+        let path = local_path(&root, legacy, folder, name)?;
         let path = if reveal {
             path.parent().ok_or_else(|| invalid("找不到所在目录"))?
         } else {
@@ -1186,10 +1162,10 @@ impl App {
         target_dir: Option<&str>,
     ) -> Result<Vec<LocalStatus>> {
         let targets = store.targets(course, store.settings().await?);
-        let legacy = course
-            .filter(|_| target_dir.is_none() && targets.settings.local_dir.is_none())
-            .map(|course| (store.save_dir.as_path(), course));
         let root = absolute(target_dir.unwrap_or(&targets.local_dir))?;
+        let legacy = course
+            .filter(|_| same_local_path(&root, Path::new(&targets.local_dir)))
+            .map(|course| (store.save_dir.as_path(), course));
         let local = store
             .manifest(SyncTarget::Local, &display_path(&root))
             .await?;
@@ -1609,20 +1585,35 @@ mod tests {
             },
             ..Default::default()
         };
-        let root = temp.0.join("我的课件");
+        let root = store.save_dir.join("秋季").join("材料_设计 [1]").join("课件");
         let root_text = display_path(&root);
+        let old_local_dir = display_path(&temp.0.join("我的课件"));
         let legacy_settings = json!({
-            "localDir": root_text,
+            "localDir": old_local_dir,
+            "cloudDir": "旧版课件",
+            "cloudConflictStrategy": "rename",
             "localAutoConvertPdf": true,
             "cloudAutoConvertPdf": true,
         });
         store.write(TARGETS, &store.scope, &legacy_settings).await.unwrap();
         let stored = serde_json::to_value(store.settings().await.unwrap()).unwrap();
+        assert_eq!(stored["localDir"], old_local_dir);
+        assert_eq!(stored["cloudDir"], "旧版课件");
         assert!(stored.get("localAutoConvertPdf").is_none());
         assert!(stored.get("cloudAutoConvertPdf").is_none());
         let resolved = store.targets(Some(&course), store.settings().await.unwrap());
         assert_eq!(resolved.local_dir, root_text);
         assert_eq!(resolved.cloud_dir, "Canvas/秋季/材料_设计");
+        assert!(matches!(
+            resolved.settings.cloud_conflict_strategy,
+            JBoxConflictStrategy::Rename
+        ));
+        let personal = store.targets(None, store.settings().await.unwrap());
+        assert_eq!(
+            personal.local_dir,
+            display_path(&store.save_dir.join(MY_FILES))
+        );
+        assert_eq!(personal.cloud_dir, "Canvas/我的Canvas文件");
         let source = server.url("/sample");
         let original = file(1, 3, "第一份.pdf", source.clone(), 3);
         let mut updated = original.clone();
@@ -1685,6 +1676,32 @@ mod tests {
                 .len(),
             0
         );
+        let legacy_course = crate::utils::download::legacy_course_identifier(&course);
+        let legacy_parent = store
+            .save_dir
+            .join("课程文件")
+            .join(safe_name(&legacy_course))
+            .join("讲义")
+            .join("实验");
+        fs::create_dir_all(&legacy_parent).unwrap();
+        let legacy_file = legacy_parent.join(&current.display_name);
+        fs::rename(root.join("讲义/实验").join(&current.display_name), &legacy_file).unwrap();
+
+        let status = App::inspect_status_with_store(
+            &store,
+            Some(&course),
+            vec![ScopedFile {
+                file: current.clone(),
+                relative_folder: "讲义/实验".into(),
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(status[0].legacy);
+        let legacy_path = display_path(&legacy_file);
+        assert_eq!(status[0].path.as_deref(), Some(legacy_path.as_str()));
+
         fs::write(root.join("讲义/实验/第二份.pdf"), b"local changes").unwrap();
         conflict.modified_at = Some("2025-03-01T00:00:00Z".into());
 
@@ -1698,7 +1715,7 @@ mod tests {
             ("/api/v1/courses/1/folders", json!(folders)),
             (
                 "/api/v1/courses/1/files",
-                json!([updated, conflict, current, missing, locked, office]),
+                json!([updated, conflict, current.clone(), missing, locked, office]),
             ),
         ] {
             server
@@ -1728,6 +1745,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(plan.target_dir, root_text);
+        let legacy_item = plan.items.iter().find(|item| item.entry.file.id == 3).unwrap();
+        assert_eq!(legacy_item.legacy_path.as_deref(), Some(legacy_path.as_str()));
         let statuses: HashMap<_, _> = plan
             .items
             .into_iter()
@@ -1785,6 +1804,20 @@ mod tests {
         assert_eq!(global.scopes[1].scope_key, "course:2");
         assert!(global.scopes[1].plan.is_none());
         assert!(global.scopes[1].error.is_some());
+
+        let legacy_download = app
+            .download_with_store(
+                &store,
+                &current,
+                Some(&course),
+                "讲义/实验",
+                OutputFormat::Original,
+                DownloadDestination::default(),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(legacy_download, legacy_path);
 
         let download = || app.download_with_store(
             &store, &original, Some(&course), "讲义/实验", OutputFormat::Original,
