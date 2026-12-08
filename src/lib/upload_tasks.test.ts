@@ -21,12 +21,15 @@ describe("cloud upload tasks", () => {
     expect(manager.getSnapshot()[0]).toMatchObject({ canOpen: false, unreadCompletion: true });
   });
 
-  it("re-authenticates once then retries the same upload", async () => {
-    mocks.invoke.mockRejectedValueOnce(new Error("expired login"));
+
+  it("passes the overwrite strategy and scoped manifest metadata to the backend", async () => {
     const manager = new TaskManager();
-    manager.enqueue(createCloudUploadTask(file, "original", "课程 A", "课程 A"));
+    const syncRecord = { rootDir: "课程 A", relativeFolder: "讲义", account: "Default" };
+    manager.enqueue(createCloudUploadTask(file, "original", "课程 A/讲义", "课程 A", {
+      conflictStrategy: "overwrite", syncRecord, sync: true,
+    }));
     await vi.waitFor(() => expect(manager.getSnapshot()[0].status).toBe("succeeded"));
-    expect(mocks.invoke.mock.calls.map(([command]) => command)).toEqual(["upload_file", "login_jbox", "upload_file"]);
+    expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("upload_file", { file, saveDir: "课程 A/讲义", conflictStrategy: "overwrite", syncRecord });
   });
 
   it("retains failed uploads for explicit retry and does not flag them as completed", async () => {

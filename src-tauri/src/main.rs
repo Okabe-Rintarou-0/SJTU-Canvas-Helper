@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, Rect, Runtime, Webview, Window};
 
 use crate::app::App;
+use app::file_sync::{CloudSyncRecord, DownloadDestination, LocalStatus, OutputFormat, RemovedFile, ScopedFile, SyncPlan, SyncPlanRequest, SyncTargetSettings, SyncTargets};
+
 mod app;
 mod canvas_agent;
 mod client;
@@ -696,14 +698,50 @@ async fn open_file(name: String, kind: Option<String>, course: Option<utils::dow
     APP.open_file(&name, kind.as_deref().unwrap_or("attachment"), course.as_ref()).await
 }
 
+
 #[tauri::command]
-async fn open_course_file(name: String, course: Course, folder_path: String) -> Result<()> {
-    APP.open_course_file(&name, &course, &folder_path).await
+async fn get_file_sync_targets(course: Option<Course>) -> Result<SyncTargets> {
+    APP.get_file_sync_targets(course.as_ref()).await
 }
 
 #[tauri::command]
-async fn open_my_file(name: String, folder_path: String) -> Result<()> {
-    APP.open_my_file(&name, &folder_path).await
+async fn set_file_sync_targets(course: Option<Course>, account: Option<String>, settings: SyncTargetSettings) -> Result<SyncTargets> {
+    APP.set_file_sync_targets(course.as_ref(), account.as_deref(), settings).await
+}
+
+#[tauri::command]
+async fn list_scope_files(course_id: Option<i64>, folder_prefix: Option<String>) -> Result<Vec<ScopedFile>> {
+    APP.list_scope_files(course_id, folder_prefix.as_deref()).await
+}
+
+#[tauri::command]
+async fn plan_files_sync(request: SyncPlanRequest) -> Result<SyncPlan> {
+    APP.plan_files_sync(request).await
+}
+
+#[tauri::command]
+async fn inspect_files_local_status(course: Option<Course>, files: Vec<ScopedFile>, target_dir: Option<String>) -> Result<Vec<LocalStatus>> {
+    APP.inspect_files_local_status(course.as_ref(), files, target_dir.as_deref()).await
+}
+
+#[tauri::command]
+async fn delete_sync_local_files(course: Option<Course>, account: Option<String>, files: Vec<RemovedFile>) -> Result<()> {
+    APP.delete_sync_local_files(course.as_ref(), account.as_deref(), files).await
+}
+
+#[tauri::command]
+async fn open_sync_target_dir(course: Option<Course>, folder_path: Option<String>, target_dir: Option<String>) -> Result<()> {
+    APP.open_sync_target_dir(course.as_ref(), folder_path.as_deref().unwrap_or_default(), target_dir.as_deref()).await
+}
+
+#[tauri::command]
+async fn open_course_file(name: String, course: Course, folder_path: String, target_dir: Option<String>, reveal: Option<bool>) -> Result<()> {
+    APP.open_scoped_file(Some(&course), &folder_path, &name, target_dir.as_deref(), reveal.unwrap_or(false)).await
+}
+
+#[tauri::command]
+async fn open_my_file(name: String, folder_path: String, target_dir: Option<String>, reveal: Option<bool>) -> Result<()> {
+    APP.open_scoped_file(None, &folder_path, &name, target_dir.as_deref(), reveal.unwrap_or(false)).await
 }
 
 #[tauri::command]
@@ -785,41 +823,43 @@ async fn download_file<R: Runtime>(window: Window<R>, file: File, course: Option
 #[tauri::command]
 async fn download_course_file<R: Runtime>(
     window: Window<R>,
-    file: File,
-    course: Course,
-    folder_path: String,
-) -> Result<()> {
-    APP.download_course_file(&file, &course, &folder_path, &|progress| {
-        let _ = window.emit("download://progress", progress);
-    })
-    .await
+    file: File, course: Course, folder_path: String,
+    target_dir: Option<String>, override_name: Option<String>, save_path: Option<String>,
+    account: Option<String>, keep_both: Option<bool>,
+) -> Result<String> {
+    let destination = DownloadDestination { target_dir, override_name, save_path, account, keep_both: keep_both.unwrap_or(false) };
+    APP.download_scoped_file(&file, Some(&course), &folder_path, OutputFormat::Original, destination, |progress| { let _ = window.emit("download://progress", progress); }).await
+}
+
+#[tauri::command]
+async fn download_course_file_as_pdf(
+    file: File, course: Course, folder_path: String,
+    target_dir: Option<String>, override_name: Option<String>, save_path: Option<String>,
+    account: Option<String>, keep_both: Option<bool>,
+) -> Result<String> {
+    let destination = DownloadDestination { target_dir, override_name, save_path, account, keep_both: keep_both.unwrap_or(false) };
+    APP.download_scoped_file(&file, Some(&course), &folder_path, OutputFormat::Pdf, destination, |_| {}).await
 }
 
 #[tauri::command]
 async fn download_my_file<R: Runtime>(
     window: Window<R>,
-    file: File,
-    folder_path: String,
-) -> Result<()> {
-    APP.download_my_file(&file, &folder_path, &|progress| {
-        let _ = window.emit("download://progress", progress);
-    })
-    .await
+    file: File, folder_path: String,
+    target_dir: Option<String>, override_name: Option<String>, save_path: Option<String>,
+    account: Option<String>, keep_both: Option<bool>,
+) -> Result<String> {
+    let destination = DownloadDestination { target_dir, override_name, save_path, account, keep_both: keep_both.unwrap_or(false) };
+    APP.download_scoped_file(&file, None, &folder_path, OutputFormat::Original, destination, |progress| { let _ = window.emit("download://progress", progress); }).await
 }
 
 #[tauri::command]
-async fn download_course_file_as_pdf(
-    file: File,
-    course: Course,
-    folder_path: String,
-) -> Result<()> {
-    APP.download_course_file_as_pdf(&file, &course, &folder_path)
-        .await
-}
-
-#[tauri::command]
-async fn download_my_file_as_pdf(file: File, folder_path: String) -> Result<()> {
-    APP.download_my_file_as_pdf(&file, &folder_path).await
+async fn download_my_file_as_pdf(
+    file: File, folder_path: String,
+    target_dir: Option<String>, override_name: Option<String>, save_path: Option<String>,
+    account: Option<String>, keep_both: Option<bool>,
+) -> Result<String> {
+    let destination = DownloadDestination { target_dir, override_name, save_path, account, keep_both: keep_both.unwrap_or(false) };
+    APP.download_scoped_file(&file, None, &folder_path, OutputFormat::Pdf, destination, |_| {}).await
 }
 
 #[tauri::command]
@@ -1194,24 +1234,37 @@ async fn login_jbox() -> Result<()> {
     APP.login_jbox().await
 }
 
+
 #[tauri::command]
-async fn upload_file<R: Runtime>(window: Window<R>, file: File, save_dir: String) -> Result<()> {
-    APP.upload_file(&file, &save_dir, |progress| {
-        let _ = window.emit("file_upload://progress", progress);
-    })
-    .await
+async fn list_jbox_directory(path: String) -> Result<Vec<model::JBoxEntry>> {
+    APP.list_jbox_directory(&path).await
+}
+
+#[tauri::command]
+async fn create_jbox_directory(path: String) -> Result<()> {
+    APP.create_jbox_directory(&path).await
+}
+
+#[tauri::command]
+async fn upload_file<R: Runtime>(
+    window: Window<R>, file: File, save_dir: String,
+    conflict_strategy: Option<model::JBoxConflictStrategy>, sync_record: Option<CloudSyncRecord>, override_name: Option<String>,
+) -> Result<model::ConfirmChunkUploadResult> {
+    APP.upload_scoped_file(&file, &save_dir, OutputFormat::Original, conflict_strategy.unwrap_or(model::JBoxConflictStrategy::Rename),
+        sync_record, override_name.as_deref(), |progress| {
+            let _ = window.emit("file_upload://progress", progress);
+        }).await
 }
 
 #[tauri::command]
 async fn upload_file_as_pdf<R: Runtime>(
-    window: Window<R>,
-    file: File,
-    save_dir: String,
-) -> Result<()> {
-    APP.upload_file_as_pdf(&file, &save_dir, |progress| {
-        let _ = window.emit("file_upload://progress", progress);
-    })
-    .await
+    window: Window<R>, file: File, save_dir: String,
+    conflict_strategy: Option<model::JBoxConflictStrategy>, sync_record: Option<CloudSyncRecord>, override_name: Option<String>,
+) -> Result<model::ConfirmChunkUploadResult> {
+    APP.upload_scoped_file(&file, &save_dir, OutputFormat::Pdf, conflict_strategy.unwrap_or(model::JBoxConflictStrategy::Rename),
+        sync_record, override_name.as_deref(), |progress| {
+            let _ = window.emit("file_upload://progress", progress);
+        }).await
 }
 
 #[tauri::command]
@@ -1344,6 +1397,13 @@ async fn main() -> Result<()> {
             get_raw_config,
             save_config,
             save_file_content,
+            get_file_sync_targets,
+            set_file_sync_targets,
+            list_scope_files,
+            plan_files_sync,
+            inspect_files_local_status,
+            delete_sync_local_files,
+            open_sync_target_dir,
             open_course_file,
             open_my_file,
             open_file,
@@ -1410,6 +1470,8 @@ async fn main() -> Result<()> {
             login_jbox,
             upload_file,
             upload_file_as_pdf,
+            list_jbox_directory,
+            create_jbox_directory,
             // Annual Report
             generate_annual_report,
             // LLM

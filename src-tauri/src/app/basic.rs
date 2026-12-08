@@ -533,7 +533,7 @@ impl App {
         Ok(config)
     }
 
-    fn get_config_path(account: &Account) -> String {
+    pub(super) fn get_config_path(account: &Account) -> String {
         let config_dir = App::config_dir().unwrap();
         let mut config_file_name = "sjtu_canvas_helper_config".to_owned();
         if let Account::Custom(name) = account {
@@ -933,112 +933,9 @@ impl App {
         Ok(())
     }
 
-    pub async fn download_course_file<F: Fn(ProgressPayload) + Send>(
-        &self,
-        file: &File,
-        course: &Course,
-        folder_path: &str,
-        progress_handler: F,
-    ) -> Result<()> {
-        let output = self.download_output().await?;
-        let guard = self.config.read().await;
-        let token = &guard.token.clone();
-        let save_path = outputs::directory(Path::new(&guard.save_path), "file", Some(&course.into()))?
-            .join(outputs::relative_path(folder_path)?);
-        let save_path = save_path.to_str().unwrap_or_default();
-        App::ensure_directory(save_path);
-        tracing::info!("Starting course file download");
-        self.client
-            .download_file(file, token, save_path, progress_handler)
-            .await?;
-        output.register(&Path::new(save_path).join(outputs::safe_name(&file.display_name))).await?;
-        Ok(())
-    }
-
-    pub async fn download_my_file<F: Fn(ProgressPayload) + Send>(
-        &self,
-        file: &File,
-        folder_path: &str,
-        progress_handler: F,
-    ) -> Result<()> {
-        let output = self.download_output().await?;
-        let guard = self.config.read().await;
-        let token = &guard.token.clone();
-        let save_path = Path::new(&guard.save_path)
-            .join(MY_CANVAS_FILES_FOLDER_NAME)
-            .join(outputs::relative_path(folder_path)?);
-        let save_path = save_path.to_str().unwrap_or_default();
-        App::ensure_directory(save_path);
-        tracing::info!("Starting personal file download");
-        self.client
-            .download_file(file, token, save_path, progress_handler)
-            .await?;
-        output.register(&Path::new(save_path).join(outputs::safe_name(&file.display_name))).await?;
-        Ok(())
-    }
-
-    pub async fn download_course_file_as_pdf(
-        &self,
-        file: &File,
-        course: &Course,
-        folder_path: &str,
-    ) -> Result<()> {
-        let output = self.download_output().await?;
-        let (pdf_name, pdf_content) = self.convert_office_file_to_pdf(file).await?;
-        let save_path = outputs::directory(Path::new(&self.config.read().await.save_path), "file", Some(&course.into()))?
-            .join(outputs::relative_path(folder_path)?);
-        fs::create_dir_all(&save_path)?;
-        let path = save_path.join(outputs::safe_name(&pdf_name));
-        fs::write(&path, pdf_content)?;
-        output.register(&path).await?;
-        Ok(())
-    }
-
-    pub async fn download_my_file_as_pdf(&self, file: &File, folder_path: &str) -> Result<()> {
-        let output = self.download_output().await?;
-        let (pdf_name, pdf_content) = self.convert_office_file_to_pdf(file).await?;
-        let save_path = Path::new(&self.config.read().await.save_path)
-            .join(MY_CANVAS_FILES_FOLDER_NAME)
-            .join(outputs::relative_path(folder_path)?);
-        fs::create_dir_all(&save_path)?;
-        let path = save_path.join(outputs::safe_name(&pdf_name));
-        fs::write(&path, pdf_content)?;
-        output.register(&path).await?;
-        Ok(())
-    }
-
-    pub async fn sync_course_files(&self, course: &Course) -> Result<Vec<File>> {
-        let guard = self.config.read().await;
-        let save_dir = guard.save_path.clone();
-        let token = guard.token.clone();
-        self.client
-            .sync_course_files(course, &save_dir, &token)
-            .await
-    }
-
     pub async fn open_file(&self, name: &str, kind: &str, course: Option<&outputs::DownloadCourse>) -> Result<()> {
         let save_path = &self.config.read().await.save_path;
         let path = outputs::existing_file(Path::new(save_path), name, kind, course);
-        self.open_path(path.to_str().unwrap_or_default())
-    }
-
-    pub async fn open_course_file(
-        &self,
-        name: &str,
-        course: &Course,
-        folder_path: &str,
-    ) -> Result<()> {
-        let save_path = &self.config.read().await.save_path;
-        let path = outputs::course_file_path(Path::new(save_path), course, folder_path, name)?;
-        self.open_path(path.to_str().unwrap_or_default())
-    }
-
-    pub async fn open_my_file(&self, name: &str, folder_path: &str) -> Result<()> {
-        let save_path = &self.config.read().await.save_path;
-        let path = Path::new(save_path)
-            .join(MY_CANVAS_FILES_FOLDER_NAME)
-            .join(outputs::relative_path(folder_path)?)
-            .join(outputs::safe_name(name));
         self.open_path(path.to_str().unwrap_or_default())
     }
 
@@ -1603,6 +1500,11 @@ try {{
     }
 
     pub async fn convert_office_file_to_pdf(&self, file: &File) -> Result<(String, Vec<u8>)> {
+        let token = self.config.read().await.token.clone();
+        self.convert_office_file_to_pdf_with_token(file, &token).await
+    }
+
+    pub(super) async fn convert_office_file_to_pdf_with_token(&self, file: &File, token: &str) -> Result<(String, Vec<u8>)> {
         let extension = Path::new(&file.display_name)
             .extension()
             .and_then(|value| value.to_str())
@@ -1619,14 +1521,13 @@ try {{
         let input_path = temp_dir.join(format!("source.{extension}"));
         let pdf_path = temp_dir.join("source.pdf");
         let pdf_name = Self::pdf_file_name(&file.display_name)?;
-        let token = self.config.read().await.token.clone();
         let mut temp_file = file.clone();
         temp_file.display_name = format!("source.{extension}");
 
         let result = async {
             let temp_dir_string = temp_dir.to_string_lossy().into_owned();
             self.client
-                .download_file(&temp_file, &token, &temp_dir_string, |_| {})
+                .download_file(&temp_file, token, &temp_dir_string, |_| {})
                 .await?;
             if matches!(extension.as_str(), "doc" | "docx") {
                 self.convert_docx_to_pdf_inner(&input_path, &pdf_path)?;

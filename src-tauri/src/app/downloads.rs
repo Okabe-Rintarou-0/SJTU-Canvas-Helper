@@ -81,7 +81,7 @@ pub enum DownloadRequest {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadedFile {
-    path: String,
+    pub(super) path: String,
     name: String,
     relative_path: String,
     size: u64,
@@ -92,7 +92,7 @@ pub struct DownloadedFile {
 
 // Check every ancestor as well as the file: symlink_metadata alone misses a
 // junction in a parent folder. No link is ever traversed for listing/deleting.
-fn ordinary_path(path: &Path) -> io::Result<PathBuf> {
+pub(super) fn ordinary_path(path: &Path) -> io::Result<PathBuf> {
     if !path.is_absolute()
         || path
             .components()
@@ -345,12 +345,37 @@ impl App {
             .unwrap_or_default()
             .to_owned();
         let config = PathBuf::from(Self::config_dir()?);
-        *WRITERS.lock().map_err(|_| invalid("下载管理锁不可用"))? += 1;
-        Ok(DownloadOutput {
-            account: name,
-            config,
-        })
+        self.download_output_for(&name, &config)
     }
+
+    pub(super) fn download_output_for(&self, account: &str, config: &Path) -> Result<DownloadOutput> {
+        *WRITERS.lock().map_err(|_| invalid("下载管理锁不可用"))? += 1;
+        Ok(DownloadOutput { account: account.to_owned(), config: config.to_path_buf() })
+    }
+
+    pub(super) fn sync_delete_candidate(&self, path: &Path, root: &Path, preview_path: &str, size: u64, mtime_ms: i64) -> Result<Option<DownloadedFile>> {
+        if display_path(path) != preview_path || !path.starts_with(root) {
+            return Err(invalid("文件路径已变更，请重新检查差异").into());
+        }
+        let root = ordinary_path(root)?;
+        let file = match describe(path, &root) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if !Path::new(&file.path).starts_with(PathBuf::from(display_path(&root))) || file.size != size ||
+            i64::try_from(file.modified_at).ok() != Some(mtime_ms) {
+            return Err(invalid("文件已变更，请重新检查差异").into());
+        }
+        Ok(Some(file))
+    }
+
+
+    pub(super) fn delete_sync_candidates(&self, account: &str, config: &Path, root: &Path, files: Vec<DownloadedFile>) -> Result<Value> {
+        let catalog = Catalog::load(config.to_path_buf(), account.to_owned(), root.to_path_buf())?;
+        Ok(catalog.delete(files, &WRITERS)?)
+    }
+
     pub async fn download_directory(
         &self,
         kind: &str,

@@ -21,6 +21,12 @@ pub enum AppError {
     LoginError,
     #[error("交大云盘错误: {0}")]
     JBoxError(String),
+    #[error("交大云盘登录已过期")]
+    JBoxAuthExpired,
+    #[error("交大云盘目录不存在")]
+    JBoxDirectoryNotFound,
+    #[error("交大云盘已有同名文件或目录")]
+    JBoxNameConflict,
     #[error("Function unsupported")]
     #[allow(dead_code)]
     FunctionUnsupported,
