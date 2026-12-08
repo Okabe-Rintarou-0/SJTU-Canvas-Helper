@@ -16,7 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs, io,
     path::{Component, Path, PathBuf},
-    time::UNIX_EPOCH,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const TARGETS: &str = "file-sync-targets";
@@ -24,6 +24,7 @@ const MANIFEST: &str = "file-sync-manifest";
 const MY_FILES: &str = "我的Canvas文件";
 static LOCAL_TRANSFERS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 static MANIFEST_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static COPY_NAMES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn invalid(message: &str) -> AppError {
     io::Error::new(io::ErrorKind::InvalidInput, message).into()
@@ -35,6 +36,10 @@ pub struct SyncTargetSettings {
     pub local_dir: Option<String>,
     pub cloud_dir: Option<String>,
     pub cloud_conflict_strategy: JBoxConflictStrategy,
+    #[serde(default)]
+    pub local_auto_convert_pdf: bool,
+    #[serde(default)]
+    pub cloud_auto_convert_pdf: bool,
     pub last_local_sync_at: Option<String>,
     pub last_cloud_sync_at: Option<String>,
 }
@@ -78,7 +83,34 @@ pub struct SyncPlanRequest {
     pub folder_prefix: Option<String>,
     pub target_dir: Option<String>,
     #[serde(default)]
-    pub output_format: OutputFormat,
+    pub output_format: Option<OutputFormat>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalSyncPlanRequest {
+    pub courses: Vec<Course>,
+    pub include_my_files: bool,
+    pub target: SyncTarget,
+    pub output_format: Option<OutputFormat>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalSyncPlan {
+    account: String,
+    scopes: Vec<GlobalSyncScopePlan>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GlobalSyncScopePlan {
+    scope_key: String,
+    label: String,
+    course: Option<Course>,
+    plan: Option<SyncPlan>,
+    error: Option<String>,
+
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -99,7 +131,7 @@ pub struct SyncPlanItem {
     output_format: OutputFormat,
     output_name: String,
     status: PlanStatus,
-    reason: &'static str,
+    reason: String,
     legacy_path: Option<String>,
 }
 
@@ -122,6 +154,7 @@ pub struct SyncPlan {
     target_dir: String,
     items: Vec<SyncPlanItem>,
     remote_removed: Vec<RemovedFile>,
+    cloud_conflict_strategy: JBoxConflictStrategy,
 }
 
 #[derive(Default)]
@@ -150,6 +183,7 @@ pub struct LocalStatus {
     status: &'static str,
     path: Option<String>,
     cloud_synced: bool,
+    cloud_path: Option<String>,
     legacy: bool,
 }
 
@@ -217,6 +251,7 @@ impl ManifestFile {
 
 type Manifest = BTreeMap<String, ManifestFile>;
 
+#[derive(Clone)]
 struct SyncStore {
     config: PathBuf,
     account: String,
@@ -465,50 +500,105 @@ fn target_changed(previous: &Fingerprint, current: &Fingerprint) -> bool {
             .is_some_and(|(a, b)| a != b)
 }
 
+fn remote_modified(file: &File) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    [file.modified_at.as_deref(), file.updated_at.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
+        .max()
+}
+
+fn size_label(size: Option<u64>) -> String {
+    match size {
+        Some(size) if size >= 1_048_576 => format!("{:.1} MB", size as f64 / 1_048_576.0),
+        Some(size) if size >= 1_024 => format!("{:.1} KB", size as f64 / 1_024.0),
+        Some(size) => format!("{size} B"),
+        None => "未知".into(),
+    }
+}
+
+fn time_label(time: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(time)
+        .map(|date| date.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .unwrap_or_else(|| "未知".into())
+}
+
+fn describe_changes(label: &str, previous: &Fingerprint, current: &Fingerprint) -> Vec<String> {
+    let mut details = Vec::new();
+    if previous.size != current.size {
+        details.push(format!(
+            "{label}大小：{} → {}",
+            size_label(previous.size),
+            size_label(current.size)
+        ));
+    }
+    if let Some((before, after)) = previous.mtime_ms.zip(current.mtime_ms).filter(|(a, b)| a != b) {
+        details.push(format!("{label}修改时间：{} → {}", time_label(before), time_label(after)));
+    }
+    details
+}
+
 fn classify(
     file: &File,
     format: OutputFormat,
     baseline: Option<&ManifestFile>,
     current: Option<&Fingerprint>,
-) -> (PlanStatus, &'static str) {
+) -> (PlanStatus, String) {
     use PlanStatus::*;
     if file.url.is_empty() {
-        return (Unavailable, "Canvas 未提供下载链接");
+        return (Unavailable, "Canvas 未提供下载链接".into());
     }
     let Some(current) = current else {
-        return (New, "目标目录中没有此文件");
+        return (New, "目标目录中没有此文件".into());
     };
+    let remote_time = remote_modified(file).map(|date| date.timestamp_millis());
     if let Some(baseline) = baseline {
-        return match (
-            baseline.remote_changed(file),
-            target_changed(&baseline.fingerprint, current),
-        ) {
+        let remote_changed = baseline.remote_changed(file);
+        let local_changed = target_changed(&baseline.fingerprint, current);
+        let (status, reason) = match (remote_changed, local_changed) {
             (true, true) => (Conflict, "Canvas 和目标文件均已更改"),
             (true, false) => (RemoteUpdated, "Canvas 文件较上次同步有更新"),
             (false, true) => (UpToDate, "目标文件已修改，Canvas 文件无更新"),
             (false, false) => (UpToDate, "Canvas 和目标文件均无更新"),
         };
+        let mut details = vec![reason.to_owned()];
+        if remote_changed {
+            let previous_time = [
+                baseline.remote_modified_at.as_deref(),
+                baseline.remote_updated_at.as_deref(),
+            ].into_iter().flatten().filter_map(millis).max();
+            details.extend(describe_changes(
+                "Canvas ",
+                &Fingerprint { size: Some(baseline.remote_size), mtime_ms: previous_time, crc64: None },
+                &Fingerprint { size: Some(file.size), mtime_ms: remote_time, crc64: None },
+            ));
+        }
+        if local_changed {
+            details.extend(describe_changes("目标", &baseline.fingerprint, current));
+        }
+        return (status, details.join("；"));
     }
     if format == OutputFormat::Pdf {
-        return (Conflict, "目标 PDF 已存在，缺少同步记录");
+        return (Conflict, "目标 PDF 已存在，缺少同步记录".into());
     }
-    let remote_time = [
-        file.modified_at.as_deref().and_then(millis),
-        file.updated_at.as_deref().and_then(millis),
-    ]
-    .into_iter()
-    .flatten()
-    .max();
-    let difference = remote_time
-        .zip(current.mtime_ms)
-        .map(|(remote, dest)| remote.saturating_sub(dest));
-    if difference.is_some_and(|delta| delta > 2000) {
-        (RemoteUpdated, "Canvas 文件的修改时间较新")
-    } else if current.size != Some(file.size) || difference.is_some_and(|delta| delta < -2000) {
-        (Conflict, "目标文件大小不同或修改时间较新，缺少同步记录")
-    } else {
-        (UpToDate, "目标文件大小和已知修改时间一致")
+    let mut details = Vec::new();
+    let times = remote_time.zip(current.mtime_ms);
+    let remote_newer = times.is_some_and(|(remote, dest)| remote.saturating_sub(dest) > 2000);
+    if remote_newer {
+        let (remote, dest) = times.unwrap();
+        details.push(format!("Canvas 修改时间较新：Canvas {} / 目标 {}", time_label(remote), time_label(dest)));
     }
+    let size_matches = current.size == Some(file.size);
+    if !size_matches {
+        details.push(format!("大小不同：Canvas {} / 目标 {}", size_label(Some(file.size)), size_label(current.size)));
+    }
+    let status = match (remote_newer, size_matches) {
+        (true, _) => RemoteUpdated,
+        (false, false) => Conflict,
+        (false, true) => return (UpToDate, "目标文件大小一致（首次匹配）".into()),
+    };
+    details.push("缺少同步记录".into());
+    (status, details.join("，"))
 }
 
 fn local_path(
@@ -536,6 +626,32 @@ fn copy_name(name: &str, suffix: &str) -> String {
     match ext {
         Some(ext) => format!("{stem} ({suffix}).{ext}"),
         None => format!("{stem} ({suffix})"),
+    }
+}
+
+struct CopyReservation(Option<PathBuf>);
+
+impl CopyReservation {
+    fn reserve(parent: &Path, name: &str) -> io::Result<Self> {
+        let _lock = COPY_NAMES.lock().unwrap_or_else(|error| error.into_inner());
+        for number in 1.. {
+            let suffix = if number == 1 { "Canvas更新".to_owned() } else { format!("Canvas更新 {number}") };
+            let path = parent.join(copy_name(name, &suffix));
+            match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Ok(Self(Some(path))),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!()
+    }
+}
+
+impl Drop for CopyReservation {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -606,6 +722,8 @@ impl App {
             .map(|path| normalize_jbox_path(&path))
             .transpose()?;
         current.cloud_conflict_strategy = settings.cloud_conflict_strategy;
+        current.local_auto_convert_pdf = settings.local_auto_convert_pdf;
+        current.cloud_auto_convert_pdf = settings.cloud_auto_convert_pdf;
         store.write(TARGETS, &store.scope, &current).await?;
         Ok(store.targets(course, current))
     }
@@ -676,7 +794,7 @@ impl App {
                 target: SyncTarget::Local,
                 folder_prefix: None,
                 target_dir: None,
-                output_format: OutputFormat::Original,
+                output_format: Some(OutputFormat::Original),
             })
             .await?;
         Ok(plan
@@ -687,11 +805,41 @@ impl App {
             .collect())
     }
 
-    pub async fn plan_files_sync(&self, request: SyncPlanRequest) -> Result<SyncPlan> {
-        let course = request.course.as_ref();
-
-        let store = self.sync_store(course, None).await?;
+    pub async fn plan_files_sync(&self, mut request: SyncPlanRequest) -> Result<SyncPlan> {
+        let store = self.sync_store(request.course.as_ref(), None).await?;
+        request.output_format = Some(request.output_format.unwrap_or_default());
         self.plan_with_store(request, &store).await
+    }
+
+    pub async fn plan_global_files_sync(&self, request: GlobalSyncPlanRequest) -> Result<GlobalSyncPlan> {
+        let store = self.sync_store(None, None).await?;
+        Ok(self.plan_global_with_store(request, &store).await)
+    }
+
+    async fn plan_global_with_store(&self, request: GlobalSyncPlanRequest, store: &SyncStore) -> GlobalSyncPlan {
+        let GlobalSyncPlanRequest { courses, include_my_files, target, output_format } = request;
+        let mut seen = HashSet::new();
+        let courses = courses.into_iter().filter(|course| seen.insert(course.id)).map(Some)
+            .chain(include_my_files.then_some(None));
+        let mut scopes: Vec<_> = stream::iter(courses.enumerate())
+            .map(|(index, course)| async move {
+                let scope_key = course.as_ref().map_or_else(|| "my".into(), |course| format!("course:{}", course.id));
+                let label = course.as_ref().map_or_else(|| MY_FILES.into(), |course| course.name.clone());
+                let store = SyncStore { scope: scope_key.clone(), ..store.clone() };
+                let result = self.plan_with_store(SyncPlanRequest {
+                    course: course.clone(), target, folder_prefix: None, target_dir: None, output_format,
+                }, &store).await;
+                let (plan, error) = match result {
+                    Ok(plan) => (Some(plan), None),
+                    Err(error) => (None, Some(error.to_string())),
+                };
+                (index, GlobalSyncScopePlan { scope_key, label, course, plan, error })
+            })
+            .buffer_unordered(4)
+            .collect()
+            .await;
+        scopes.sort_by_key(|(index, _)| *index);
+        GlobalSyncPlan { account: store.account.clone(), scopes: scopes.into_iter().map(|(_, scope)| scope).collect() }
     }
 
     async fn plan_with_store(
@@ -703,6 +851,13 @@ impl App {
         let targets = store.targets(course, store.settings().await?);
         let prefix = normalized_folder(request.folder_prefix.as_deref().unwrap_or_default())?;
         let target = request.target;
+        let format = request.output_format.unwrap_or_else(|| {
+            let auto_convert = match target {
+                SyncTarget::Local => targets.settings.local_auto_convert_pdf,
+                SyncTarget::Cloud => targets.settings.cloud_auto_convert_pdf,
+            };
+            if auto_convert { OutputFormat::Pdf } else { OutputFormat::Original }
+        });
         let legacy = match (
             course,
             request.target_dir.as_ref(),
@@ -760,7 +915,7 @@ impl App {
         let mut destinations = HashSet::new();
         for entry in entries {
             let file = &entry.file;
-            let (mut name, format) = output_name(file, request.output_format);
+            let (mut name, format) = output_name(file, format);
             let baseline = manifest
                 .get(&file_key(file.id, &file.uuid, format, file.folder_id <= 0))
                 .filter(|record| {
@@ -850,6 +1005,7 @@ impl App {
             target_dir: root,
             items,
             remote_removed,
+            cloud_conflict_strategy: targets.settings.cloud_conflict_strategy,
         })
     }
 }
@@ -925,24 +1081,17 @@ impl App {
                 .unwrap_or(&default_name),
         );
         let expected_path = local_path(&root, legacy, &folder, &name)?;
-        let mut path = explicit.unwrap_or_else(|| expected_path.clone());
-        if destination.keep_both {
-            // Choose the next free name while file transfers sharing this directory are serialized.
-            let parent = path
-                .parent()
-                .ok_or_else(|| invalid("选择的路径没有父目录"))?;
-            let mut copy = parent.join(copy_name(&name, "Canvas更新"));
-            let mut number = 2;
-            while copy.exists() {
-                copy = parent.join(copy_name(&name, &format!("Canvas更新 {number}")));
-                number += 1;
-            }
-            path = copy;
-        }
+        let path = explicit.unwrap_or_else(|| expected_path.clone());
         let parent = path
             .parent()
             .ok_or_else(|| invalid("选择的路径没有父目录"))?;
         fs::create_dir_all(parent)?;
+        let mut reservation = if destination.keep_both {
+            CopyReservation::reserve(parent, &name)?
+        } else {
+            CopyReservation(None)
+        };
+        let path = reservation.0.clone().unwrap_or(path);
         if format == OutputFormat::Pdf {
             let mut source = file.clone();
             source.display_name = file_name(file).to_owned();
@@ -954,6 +1103,13 @@ impl App {
             self.client
                 .download_file_to_path(file, &store.token, &path, progress)
                 .await?;
+        }
+        reservation.0 = None;
+        if let Some(modified) = remote_modified(file) {
+            let _ = fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .and_then(|output| output.set_modified(SystemTime::from(modified)));
         }
         output.register(&path).await?;
         let fingerprint =
@@ -1089,20 +1245,17 @@ impl App {
                         }
                     }
                 };
+                let cloud_path = [OutputFormat::Original, OutputFormat::Pdf]
+                    .into_iter()
+                    .filter_map(|format| cloud.get(&file_key(file.id, &file.uuid, format, file.folder_id <= 0)))
+                    .max_by(|a, b| a.synced_at.cmp(&b.synced_at))
+                    .map(|record| joined(&joined(&targets.cloud_dir, &record.relative_folder), &record.output_name));
                 Ok(LocalStatus {
                     id: file.id,
                     uuid: file.uuid.clone(),
                     status,
-                    cloud_synced: [OutputFormat::Original, OutputFormat::Pdf].into_iter().any(
-                        |format| {
-                            cloud.contains_key(&file_key(
-                                file.id,
-                                &file.uuid,
-                                format,
-                                file.folder_id <= 0,
-                            ))
-                        },
-                    ),
+                    cloud_synced: cloud_path.is_some(),
+                    cloud_path,
                     legacy: found
                         .as_ref()
                         .is_some_and(|(path, _)| !path.starts_with(&root)),
@@ -1333,6 +1486,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cold_start_matches_older_canvas_files_by_size() {
+        let remote = file(1, 3, "讲义.pptx", "https://example.test".into(), 4_096);
+        let mtime = remote_modified(&remote).unwrap().timestamp_millis();
+        for (size, delta, status) in [
+            (4_096, 3_000, PlanStatus::UpToDate),
+            (4_096, 0, PlanStatus::UpToDate),
+            (4_096, -3_000, PlanStatus::RemoteUpdated),
+            (2_048, 3_000, PlanStatus::Conflict),
+            (2_048, -3_000, PlanStatus::RemoteUpdated),
+        ] {
+            let current = Fingerprint { size: Some(size), mtime_ms: Some(mtime + delta), crc64: None };
+            let (actual, reason) = classify(&remote, OutputFormat::Original, None, Some(&current));
+            assert_eq!(actual, status);
+            if size != remote.size {
+                assert!(reason.contains("Canvas 4.0 KB / 目标 2.0 KB"));
+            }
+            if status == PlanStatus::RemoteUpdated {
+                assert!(reason.contains("2025-01-01 00:00:00 UTC"));
+            }
+            assert_eq!(classify(&remote, OutputFormat::Pdf, None, Some(&current)).0, PlanStatus::Conflict);
+        }
+    }
+
     #[tokio::test]
     async fn local_plan_respects_binding_and_scope_and_records_downloads() {
         let temp = Fixture::new();
@@ -1371,6 +1548,7 @@ mod tests {
         let root_text = display_path(&root);
         let settings = SyncTargetSettings {
             local_dir: Some(root_text.clone()),
+            local_auto_convert_pdf: true,
             ..Default::default()
         };
         store.write(TARGETS, &store.scope, &settings).await.unwrap();
@@ -1388,6 +1566,7 @@ mod tests {
         let sibling = file(5, 4, "另一个目录.pdf", source.clone(), 3);
         let missing = file(6, 3, "新增.pdf", source.clone(), 3);
         let locked = file(7, 3, "未发布.pdf", "".into(), 3);
+        let office = file(8, 4, "幻灯片.pptx", source.clone(), 3);
         let sample = server
             .mock_async(|when, then| {
                 when.method(GET)
@@ -1421,6 +1600,10 @@ mod tests {
         let recorded = store.manifest(SyncTarget::Local, &root_text).await.unwrap();
         assert_eq!(recorded.len(), 5);
         assert_eq!(
+            recorded[&file_key(original.id, &original.uuid, OutputFormat::Original, false)].fingerprint.mtime_ms,
+            Some(remote_modified(&original).unwrap().timestamp_millis())
+        );
+        assert_eq!(
             recorded[&file_key(original.id, &original.uuid, OutputFormat::Original, false)]
                 .fingerprint
                 .size,
@@ -1447,7 +1630,7 @@ mod tests {
             ("/api/v1/courses/1/folders", json!(folders)),
             (
                 "/api/v1/courses/1/files",
-                json!([updated, conflict, current, missing, locked]),
+                json!([updated, conflict, current, missing, locked, office]),
             ),
         ] {
             server
@@ -1466,11 +1649,11 @@ mod tests {
         let plan = app
             .plan_with_store(
                 SyncPlanRequest {
-                    course: Some(course),
+                    course: Some(course.clone()),
                     target: SyncTarget::Local,
                     folder_prefix: Some("讲义".into()),
                     target_dir: None,
-                    output_format: OutputFormat::Original,
+                    output_format: Some(OutputFormat::Original),
                 },
                 &store,
             )
@@ -1498,5 +1681,42 @@ mod tests {
         assert_eq!(plan.remote_removed.len(), 1);
         assert_eq!(plan.remote_removed[0].name, "旧课件.pdf");
         assert!(Path::new(&plan.remote_removed[0].path).is_file());
+
+        for endpoint in ["/api/v1/courses/2/folders", "/api/v1/courses/2/files"] {
+            server.mock_async(|when, then| {
+                when.method(GET).path(endpoint);
+                then.status(403).json_body(json!({"message": "Forbidden"}));
+            }).await;
+        }
+        let inaccessible = Course { id: 2, name: "无访问权限".into(), ..Default::default() };
+        let global = app.plan_global_with_store(GlobalSyncPlanRequest {
+            courses: vec![course.clone(), inaccessible, course.clone()],
+            include_my_files: false,
+            target: SyncTarget::Local,
+            output_format: None,
+        }, &store).await;
+        assert_eq!(global.scopes.len(), 2);
+        let first = &global.scopes[0];
+        assert_eq!(first.scope_key, "course:1");
+        assert!(first.error.is_none());
+        let office_item = first.plan.as_ref().unwrap().items.iter()
+            .find(|item| item.entry.file.id == 8).unwrap();
+        assert_eq!(office_item.output_format, OutputFormat::Pdf);
+        assert_eq!(office_item.output_name, "幻灯片.pdf");
+        assert_eq!(global.scopes[1].scope_key, "course:2");
+        assert!(global.scopes[1].plan.is_none());
+        assert!(global.scopes[1].error.is_some());
+
+        let download = || app.download_with_store(
+            &store, &original, Some(&course), "讲义/实验", OutputFormat::Original,
+            DownloadDestination { keep_both: true, ..Default::default() }, |_| {},
+        );
+        let (first_copy, second_copy) = tokio::try_join!(download(), download()).unwrap();
+        let names = [first_copy, second_copy].map(|path| {
+            assert_eq!(fs::read(&path).unwrap(), b"PDF");
+            Path::new(&path).file_name().unwrap().to_string_lossy().into_owned()
+        });
+        assert!(names.contains(&"第一份 (Canvas更新).pdf".to_owned()));
+        assert!(names.contains(&"第一份 (Canvas更新 2).pdf".to_owned()));
     }
 }

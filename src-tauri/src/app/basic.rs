@@ -1,5 +1,11 @@
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::process;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+static OFFICE_CONVERSION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 use axum::{
     body::Body,
@@ -1244,7 +1250,6 @@ impl App {
     }
 
     fn try_convert_with_libreoffice(
-        &self,
         input_path: &Path,
         pdf_path: &Path,
     ) -> std::result::Result<(), String> {
@@ -1275,7 +1280,10 @@ impl App {
         let mut errors = Vec::new();
 
         for candidate in candidates {
-            match Command::new(candidate)
+            let mut command = Command::new(candidate);
+            #[cfg(target_os = "windows")]
+            command.creation_flags(CREATE_NO_WINDOW);
+            match command
                 .args(["--headless", "--convert-to", "pdf", "--outdir"])
                 .arg(output_dir)
                 .arg(input_path)
@@ -1300,9 +1308,8 @@ impl App {
     }
 
     #[cfg(target_os = "macos")]
-    fn convert_pptx_to_pdf_inner(&self, pptx_path: &Path, pdf_path: &Path) -> Result<()> {
-        if self
-            .try_convert_with_libreoffice(pptx_path, pdf_path)
+    fn convert_pptx_to_pdf_inner(pptx_path: &Path, pdf_path: &Path) -> Result<()> {
+        if Self::try_convert_with_libreoffice(pptx_path, pdf_path)
             .is_ok()
         {
             return Ok(());
@@ -1335,9 +1342,8 @@ impl App {
     }
 
     #[cfg(target_os = "macos")]
-    fn convert_docx_to_pdf_inner(&self, docx_path: &Path, pdf_path: &Path) -> Result<()> {
-        if self
-            .try_convert_with_libreoffice(docx_path, pdf_path)
+    fn convert_docx_to_pdf_inner(docx_path: &Path, pdf_path: &Path) -> Result<()> {
+        if Self::try_convert_with_libreoffice(docx_path, pdf_path)
             .is_ok()
         {
             return Ok(());
@@ -1385,15 +1391,15 @@ try {{
 }}"#
         );
         process::Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
             .args(["-NoProfile", "-NonInteractive", "-Command"])
             .arg(command)
             .output()
     }
 
     #[cfg(target_os = "windows")]
-    fn convert_docx_to_pdf_inner(&self, docx_path: &Path, pdf_path: &Path) -> Result<()> {
-        if self
-            .try_convert_with_libreoffice(docx_path, pdf_path)
+    fn convert_docx_to_pdf_inner(docx_path: &Path, pdf_path: &Path) -> Result<()> {
+        if Self::try_convert_with_libreoffice(docx_path, pdf_path)
             .is_ok()
         {
             return Ok(());
@@ -1425,8 +1431,8 @@ try {{
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    fn convert_docx_to_pdf_inner(&self, docx_path: &Path, pdf_path: &Path) -> Result<()> {
-        self.try_convert_with_libreoffice(docx_path, pdf_path)
+    fn convert_docx_to_pdf_inner(docx_path: &Path, pdf_path: &Path) -> Result<()> {
+        Self::try_convert_with_libreoffice(docx_path, pdf_path)
             .map_err(|error| {
                 AppError::DocumentConversion(format!(
                     "需要安装 LibreOffice 才能转换 Word 文件：{error}"
@@ -1435,9 +1441,8 @@ try {{
     }
 
     #[cfg(target_os = "windows")]
-    fn convert_pptx_to_pdf_inner(&self, pptx_path: &Path, pdf_path: &Path) -> Result<()> {
-        if self
-            .try_convert_with_libreoffice(pptx_path, pdf_path)
+    fn convert_pptx_to_pdf_inner(pptx_path: &Path, pdf_path: &Path) -> Result<()> {
+        if Self::try_convert_with_libreoffice(pptx_path, pdf_path)
             .is_ok()
         {
             return Ok(());
@@ -1448,23 +1453,45 @@ try {{
         let script = format!(
             r#"$powerPointWasRunning = [bool](Get-Process -Name POWERPNT -ErrorAction SilentlyContinue)
 $powerPointApp = $null
-$presentation = $null
 try {{
     $powerPointApp = New-Object -ComObject PowerPoint.Application
-    $presentation = $powerPointApp.Presentations.Open('{input}', $true, $false, $false)
-    try {{
-        # Export all slides using PowerPoint's fixed-format PDF exporter.
-        $presentation.ExportAsFixedFormat('{output_path}', 2, 1, 0, 1, 1, 0, $null, 1)
-    }} catch {{
-        $exportError = $_.Exception.Message
+    $failures = @()
+    foreach ($withWindow in @($false, $true)) {{
+        $presentation = $null
         try {{
-            $presentation.SaveAs('{output_path}', 32)
+            Remove-Item -LiteralPath '{output_path}' -ErrorAction SilentlyContinue
+            $presentation = $powerPointApp.Presentations.Open('{input}', $true, $false, $withWindow)
+            if ($withWindow) {{
+                # ppWindowMinimized
+                try {{ $presentation.Windows.Item(1).WindowState = 2 }} catch {{}}
+            }}
+            try {{
+                $presentation.ExportAsFixedFormat('{output_path}', 2, 1, 0, 1, 1, 0,
+                    [System.Type]::Missing, 1, '', $true, $true, $true, $true)
+                if (-not (Test-Path -LiteralPath '{output_path}' -PathType Leaf)) {{
+                    throw 'ExportAsFixedFormat did not produce a PDF'
+                }}
+            }} catch {{
+                $exportError = $_.Exception.Message
+                try {{
+                    Remove-Item -LiteralPath '{output_path}' -ErrorAction SilentlyContinue
+                    $presentation.SaveAs('{output_path}', 32)
+                    if (-not (Test-Path -LiteralPath '{output_path}' -PathType Leaf)) {{
+                        throw 'SaveAs did not produce a PDF'
+                    }}
+                }} catch {{
+                    throw ('ExportAsFixedFormat: ' + $exportError + ' / SaveAs: ' + $_.Exception.Message)
+                }}
+            }}
+            return
         }} catch {{
-            throw ('ExportAsFixedFormat: ' + $exportError + ' / SaveAs: ' + $_.Exception.Message)
+            $failures += ('WithWindow=' + $withWindow + ': ' + $_.Exception.Message)
+        }} finally {{
+            if ($null -ne $presentation) {{ $presentation.Close() }}
         }}
     }}
+    throw ($failures -join ' / ')
 }} finally {{
-    if ($null -ne $presentation) {{ $presentation.Close() }}
     if ($null -ne $powerPointApp -and -not $powerPointWasRunning -and $powerPointApp.Presentations.Count -eq 0) {{
         $powerPointApp.Quit()
     }}
@@ -1481,8 +1508,8 @@ try {{
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    fn convert_pptx_to_pdf_inner(&self, pptx_path: &Path, pdf_path: &Path) -> Result<()> {
-        self.try_convert_with_libreoffice(pptx_path, pdf_path)
+    fn convert_pptx_to_pdf_inner(pptx_path: &Path, pdf_path: &Path) -> Result<()> {
+        Self::try_convert_with_libreoffice(pptx_path, pdf_path)
             .map_err(|error| {
                 AppError::DocumentConversion(format!(
                     "需要安装 LibreOffice 才能转换 PowerPoint 文件：{error}"
@@ -1529,12 +1556,18 @@ try {{
             self.client
                 .download_file(&temp_file, token, &temp_dir_string, |_| {})
                 .await?;
-            if matches!(extension.as_str(), "doc" | "docx") {
-                self.convert_docx_to_pdf_inner(&input_path, &pdf_path)?;
-            } else {
-                self.convert_pptx_to_pdf_inner(&input_path, &pdf_path)?;
-            }
-            Ok((pdf_name, fs::read(&pdf_path)?))
+            let conversion = OFFICE_CONVERSION_LOCK.lock().await;
+            let contents = tokio::task::spawn_blocking(move || {
+                let _conversion = conversion;
+                if matches!(extension.as_str(), "doc" | "docx") {
+                    Self::convert_docx_to_pdf_inner(&input_path, &pdf_path)?;
+                } else {
+                    Self::convert_pptx_to_pdf_inner(&input_path, &pdf_path)?;
+                }
+                Ok::<_, AppError>(fs::read(&pdf_path)?)
+            })
+            .await??;
+            Ok((pdf_name, contents))
         }
         .await;
 

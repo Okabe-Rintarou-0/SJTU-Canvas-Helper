@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, Rect, Runtime, Webview, Window};
 
 use crate::app::App;
-use app::file_sync::{CloudSyncRecord, DownloadDestination, LocalStatus, OutputFormat, RemovedFile, ScopedFile, SyncPlan, SyncPlanRequest, SyncTargetSettings, SyncTargets};
+use app::file_sync::{CloudSyncRecord, DownloadDestination, GlobalSyncPlan, GlobalSyncPlanRequest, LocalStatus, OutputFormat, RemovedFile, ScopedFile, SyncPlan, SyncPlanRequest, SyncTargetSettings, SyncTargets};
 
 mod app;
 mod canvas_agent;
@@ -720,6 +720,11 @@ async fn plan_files_sync(request: SyncPlanRequest) -> Result<SyncPlan> {
 }
 
 #[tauri::command]
+async fn plan_global_files_sync(request: GlobalSyncPlanRequest) -> Result<GlobalSyncPlan> {
+    APP.plan_global_files_sync(request).await
+}
+
+#[tauri::command]
 async fn inspect_files_local_status(course: Option<Course>, files: Vec<ScopedFile>, target_dir: Option<String>) -> Result<Vec<LocalStatus>> {
     APP.inspect_files_local_status(course.as_ref(), files, target_dir.as_deref()).await
 }
@@ -1406,6 +1411,7 @@ async fn main() -> Result<()> {
             set_file_sync_targets,
             list_scope_files,
             plan_files_sync,
+            plan_global_files_sync,
             inspect_files_local_status,
             delete_sync_local_files,
             prepare_sync_target_dir,
