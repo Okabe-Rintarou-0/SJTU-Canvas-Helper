@@ -1,9 +1,45 @@
 use super::App;
 use crate::{
+    client::jbox::normalize_jbox_path,
     error::{AppError, Result},
     model::{Account, JBoxEntry, JBoxLoginInfo},
 };
+use serde::Serialize;
 use std::future::Future;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JBoxDirectoryBrowse {
+    path: String,
+    requested_path: String,
+    fell_back: bool,
+    entries: Vec<JBoxEntry>,
+}
+
+async fn browse_jbox_directory_with<F: Future<Output = Result<Vec<JBoxEntry>>> + Send>(
+    path: &str,
+    fallback_to_ancestor: bool,
+    list: impl Fn(String) -> F + Send,
+) -> Result<JBoxDirectoryBrowse> {
+    let requested_path = normalize_jbox_path(path)?;
+    let mut path = requested_path.as_str();
+    loop {
+        match list(path.to_owned()).await {
+            Ok(entries) => {
+                return Ok(JBoxDirectoryBrowse {
+                    path: path.to_owned(),
+                    fell_back: path != requested_path,
+                    requested_path,
+                    entries,
+                });
+            }
+            Err(AppError::JBoxDirectoryNotFound) if fallback_to_ancestor && !path.is_empty() => {
+                path = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
 
 static LOGIN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -99,6 +135,28 @@ impl App {
         .await
     }
 
+    pub async fn browse_jbox_directory(
+        &self,
+        path: &str,
+        fallback_to_ancestor: bool,
+    ) -> Result<JBoxDirectoryBrowse> {
+        self.with_jbox_retry(None, |info| async move {
+            browse_jbox_directory_with(path, fallback_to_ancestor, |path| {
+                let info = &info;
+                async move { self.client.list_jbox_directory(&path, info).await }
+            })
+            .await
+        })
+        .await
+    }
+
+    pub async fn get_jbox_file_open_url(&self, path: &str) -> Result<String> {
+        self.with_jbox_retry(None, |info| async move {
+            self.client.get_jbox_file_open_url(path, &info).await
+        })
+        .await
+    }
+
     pub async fn list_jbox_directory_for_sync(
         &self,
         path: &str,
@@ -113,5 +171,53 @@ impl App {
             Err(AppError::JBoxDirectoryNotFound) => Ok(Vec::new()),
             result => result,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn browses_the_nearest_existing_directory_including_root() {
+        for existing in ["docs/slides/today", "docs", ""] {
+            let result =
+                browse_jbox_directory_with(r"\docs\slides\today\", true, |path| async move {
+                    if path == existing {
+                        Ok(vec![JBoxEntry {
+                            name: "child".into(),
+                            ..Default::default()
+                        }])
+                    } else {
+                        Err(AppError::JBoxDirectoryNotFound)
+                    }
+                })
+                .await
+                .unwrap();
+            assert_eq!(result.requested_path, "docs/slides/today");
+            assert_eq!(result.path, existing);
+            assert_eq!(result.fell_back, existing != result.requested_path);
+            assert_eq!(result.entries[0].name, "child");
+        }
+    }
+
+    #[tokio::test]
+    async fn stops_at_exact_path_or_propagates_auth_failure_during_fallback() {
+        let result = browse_jbox_directory_with("docs/missing", false, |path| async move {
+            assert_eq!(path, "docs/missing");
+            Err(AppError::JBoxDirectoryNotFound)
+        })
+        .await;
+        assert!(matches!(result, Err(AppError::JBoxDirectoryNotFound)));
+
+        let result = browse_jbox_directory_with("docs/missing", true, |path| async move {
+            match path.as_str() {
+                "docs/missing" => Err(AppError::JBoxDirectoryNotFound),
+                "docs" => Err(AppError::JBoxAuthExpired),
+                _ => panic!("must stop at the first authentication failure"),
+            }
+        })
+        .await;
+        assert!(matches!(result, Err(AppError::JBoxAuthExpired)));
     }
 }

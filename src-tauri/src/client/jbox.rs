@@ -6,7 +6,8 @@ use super::{
     Client,
 };
 use regex::Regex;
-use reqwest::header::{ACCEPT, ACCEPT_ENCODING, ACCEPT_LANGUAGE};
+use reqwest::header::{ACCEPT, ACCEPT_ENCODING, ACCEPT_LANGUAGE, LOCATION};
+use reqwest::StatusCode;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::json;
 use std::{
@@ -58,23 +59,42 @@ fn endpoint(base: &str, kind: &str, path: &str, info: &JBoxLoginInfo) -> String 
     }
 }
 
-async fn smh_body(response: reqwest::Response) -> Result<Vec<u8>> {
+#[derive(Clone, Copy)]
+enum SmhOperation {
+    Standard,
+    FilePreview,
+}
+
+fn smh_auth_expired(code: &str) -> bool {
+    matches!(
+        code,
+        "InvalidAccessToken"
+            | "AccessTokenNotMatchSpace"
+            | "AccessTokenExpired"
+            | "InvalidToken"
+            | "ExpiredToken"
+    )
+}
+
+async fn smh_body(response: reqwest::Response, operation: SmhOperation) -> Result<Vec<u8>> {
     let status = response.status();
+    if status == StatusCode::UNAUTHORIZED {
+        return Err(AppError::JBoxAuthExpired);
+    }
     let body = response
         .bytes()
         .await
         .map_err(reqwest::Error::without_url)?;
     let error = serde_json::from_slice::<JBoxErrorMessage>(&body).unwrap_or_default();
     match (status.as_u16(), error.code.as_str()) {
-        (401, _)
-        | (
-            _,
-            "InvalidAccessToken"
-            | "AccessTokenNotMatchSpace"
-            | "AccessTokenExpired"
-            | "InvalidToken"
-            | "ExpiredToken",
-        ) => Err(AppError::JBoxAuthExpired),
+        (_, code) if smh_auth_expired(code) => Err(AppError::JBoxAuthExpired),
+        (404, _) | (_, "DirectoryNotFound" | "FileNotFound" | "NoSuchKey")
+            if matches!(operation, SmhOperation::FilePreview) =>
+        {
+            Err(AppError::JBoxError(
+                "交大云盘中未找到该文件，可能已被移动或删除".into(),
+            ))
+        }
         (404, "") | (_, "DirectoryNotFound") => Err(AppError::JBoxDirectoryNotFound),
         (_, "SameNameDirectoryOrFileExists") => Err(AppError::JBoxNameConflict),
         _ if status.is_success() && error.status == 0 && error.code.is_empty() => Ok(body.to_vec()),
@@ -86,9 +106,26 @@ async fn smh_body(response: reqwest::Response) -> Result<Vec<u8>> {
     }
 }
 
-async fn smh_json<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<T> {
+async fn smh_json<T: DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+    operation: SmhOperation,
+) -> Result<T> {
     let response = request.send().await.map_err(reqwest::Error::without_url)?;
-    Ok(serde_json::from_slice(&smh_body(response).await?)?)
+    Ok(serde_json::from_slice(&smh_body(response, operation).await?)?)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FilePreviewInfo {
+    cos_url: Option<String>,
+    available_cos_urls: Option<Vec<String>>,
+}
+
+fn browser_safe_jbox_url(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && !url
+            .query_pairs()
+            .any(|(key, _)| key.eq_ignore_ascii_case("access_token"))
 }
 
 #[derive(Deserialize)]
@@ -161,6 +198,7 @@ impl Client {
                     ("access_token", &info.access_token),
                 ])
                 .json(&json!({"partNumberRange": chunks})),
+            SmhOperation::Standard,
         )
         .await
     }
@@ -180,7 +218,7 @@ impl Client {
             .send()
             .await
             .map_err(reqwest::Error::without_url)?;
-        match smh_body(response).await {
+        match smh_body(response, SmhOperation::Standard).await {
             Ok(_) | Err(AppError::JBoxNameConflict) => Ok(()),
             Err(error) => Err(error),
         }
@@ -214,7 +252,7 @@ impl Client {
             if let Some(marker) = &marker {
                 request = request.query(&[("marker", marker)]);
             }
-            let page: JBoxDirectoryListing = smh_json(request).await?;
+            let page: JBoxDirectoryListing = smh_json(request, SmhOperation::Standard).await?;
             for mut entry in page.contents {
                 entry.path = if path.is_empty() {
                     entry.name.clone()
@@ -231,6 +269,82 @@ impl Client {
             }
             marker = Some(next);
         }
+    }
+
+    pub async fn get_jbox_file_open_url(
+        &self,
+        file_path: &str,
+        info: &JBoxLoginInfo,
+    ) -> Result<String> {
+        self.get_jbox_file_open_url_at(JBOX_BASE_URL, file_path, info)
+            .await
+    }
+
+    async fn get_jbox_file_open_url_at(
+        &self,
+        base: &str,
+        file_path: &str,
+        info: &JBoxLoginInfo,
+    ) -> Result<String> {
+        let path = normalize_jbox_path(file_path)?;
+        if path.is_empty() {
+            return Err(AppError::JBoxError("云盘文件路径不能为空".into()));
+        }
+
+        let url = endpoint(base, "file", &path, info);
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let response = client
+            .get(format!("{url}?preview"))
+            .query(&[
+                ("type", "html"),
+                ("access_token", info.access_token.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(AppError::JBoxAuthExpired);
+        }
+        let redirect = response
+            .headers()
+            .get(LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .filter(|location| !location.is_empty())
+            .and_then(|location| Url::parse(base).ok()?.join(location).ok());
+        let body = response
+            .bytes()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        if serde_json::from_slice::<JBoxErrorMessage>(&body)
+            .is_ok_and(|error| smh_auth_expired(&error.code))
+        {
+            return Err(AppError::JBoxAuthExpired);
+        }
+        if status.is_redirection() {
+            if let Some(url) = redirect.filter(browser_safe_jbox_url) {
+                return Ok(url.into());
+            }
+        }
+
+        let preview: FilePreviewInfo = smh_json(
+            client.get(format!("{url}?info")).query(&[
+                ("purpose", "preview"),
+                ("access_token", info.access_token.as_str()),
+            ]),
+            SmhOperation::FilePreview,
+        )
+        .await?;
+        preview
+            .cos_url
+            .into_iter()
+            .chain(preview.available_cos_urls.into_iter().flatten())
+            .filter_map(|url| Url::parse(&url).ok())
+            .find(browser_safe_jbox_url)
+            .map(Into::into)
+            .ok_or_else(|| AppError::JBoxError("云盘没有返回可打开的文件链接".into()))
     }
 
     fn compute_chunk_size(file_size: usize) -> usize {
@@ -294,11 +408,14 @@ impl Client {
         info: &JBoxLoginInfo,
         strategy: JBoxConflictStrategy,
     ) -> Result<ConfirmChunkUploadResult> {
-        smh_json(self.cli.post(endpoint(base, "file", key, info)).query(&[
-            ("confirm", "null"),
-            ("conflict_resolution_strategy", strategy.as_query_value()),
-            ("access_token", &info.access_token),
-        ]))
+        smh_json(
+            self.cli.post(endpoint(base, "file", key, info)).query(&[
+                ("confirm", "null"),
+                ("conflict_resolution_strategy", strategy.as_query_value()),
+                ("access_token", &info.access_token),
+            ]),
+            SmhOperation::Standard,
+        )
         .await
     }
 
@@ -357,6 +474,7 @@ impl Client {
                         ("conflict_resolution_strategy", strategy.as_query_value()),
                         ("access_token", &info.access_token),
                     ]),
+                SmhOperation::Standard,
             )
             .await?;
             let mut request = self.cli.put(format!("https://{}{}", ctx.domain, ctx.path));
@@ -487,6 +605,172 @@ mod tests {
         first.assert_async().await;
         next.assert_async().await;
         missing.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn returns_the_preview_redirect_without_following_it() {
+        let server = MockServer::start_async().await;
+        let preview = server
+            .mock_async(|when, then| {
+                when.method(GET)
+                    .path("/api/v1/file/library/space/docs/a.pdf")
+                    .query_param("preview", "")
+                    .query_param("type", "html")
+                    .query_param("access_token", "test-token");
+                then.status(302)
+                    .header("Location", "/viewer/a.pdf?signature=xyz");
+            })
+            .await;
+        let viewer = server
+            .mock_async(|when, then| {
+                when.path("/viewer/a.pdf");
+                then.status(200);
+            })
+            .await;
+
+        let url = client()
+            .get_jbox_file_open_url_at(&server.base_url(), r"\docs\a.pdf", &info())
+            .await
+            .unwrap();
+        assert_eq!(url, server.url("/viewer/a.pdf?signature=xyz"));
+        preview.assert_async().await;
+        viewer.assert_hits_async(0).await;
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_file_info_and_uses_the_first_safe_cos_url() {
+        let server = MockServer::start_async().await;
+        for (name, metadata) in [
+            (
+                "a.pdf",
+                json!({ "cosUrl": "https://cdn.example/a.pdf?signature=xyz" }),
+            ),
+            (
+                "b.pdf",
+                json!({
+                    "cosUrl": "https://cdn.example/b.pdf?access_token=redacted",
+                    "availableCosUrls": ["file:///b.pdf", "https://cdn.example/b.pdf?signature=xyz"],
+                }),
+            ),
+        ] {
+            let path = format!("/api/v1/file/library/space/docs/{name}");
+            let preview = server
+                .mock_async(|when, then| {
+                    when.method(GET).path(&path).query_param("preview", "");
+                    then.status(200).body("<html>viewer</html>");
+                })
+                .await;
+            let metadata = server
+                .mock_async(|when, then| {
+                    when.method(GET)
+                        .path(&path)
+                        .query_param("info", "")
+                        .query_param("purpose", "preview")
+                        .query_param("access_token", "test-token");
+                    then.status(200).json_body(metadata);
+                })
+                .await;
+            assert_eq!(
+                client()
+                    .get_jbox_file_open_url_at(&server.base_url(), &format!("docs/{name}"), &info())
+                    .await
+                    .unwrap(),
+                format!("https://cdn.example/{name}?signature=xyz"),
+            );
+            preview.assert_async().await;
+            metadata.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn signals_expired_auth_from_http_status_or_smh_error_codes() {
+        let server = MockServer::start_async().await;
+        for (index, (status, code)) in [
+            (401, ""),
+            (403, "InvalidAccessToken"),
+            (403, "AccessTokenNotMatchSpace"),
+            (200, "AccessTokenExpired"),
+            (403, "InvalidToken"),
+            (403, "ExpiredToken"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let file = format!("docs/{index}.pdf");
+            let path = format!("/api/v1/file/library/space/{file}");
+            let preview = server
+                .mock_async(|when, then| {
+                    when.method(GET).path(&path).query_param("preview", "");
+                    then.status(status).json_body(json!({ "code": code }));
+                })
+                .await;
+            assert!(matches!(
+                client()
+                    .get_jbox_file_open_url_at(&server.base_url(), &file, &info())
+                    .await,
+                Err(AppError::JBoxAuthExpired)
+            ));
+            preview.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn reports_missing_files_from_file_info() {
+        let server = MockServer::start_async().await;
+        for (index, (status, code)) in [
+            (404, ""),
+            (404, "UnknownCode"),
+            (400, "DirectoryNotFound"),
+            (400, "FileNotFound"),
+            (400, "NoSuchKey"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let file = format!("docs/{index}.pdf");
+            let metadata = server
+                .mock_async(|when, then| {
+                    when.method(GET)
+                        .path(format!("/api/v1/file/library/space/{file}"))
+                        .query_param("info", "")
+                        .query_param("purpose", "preview");
+                    then.status(status).json_body(json!({ "code": code }));
+                })
+                .await;
+            assert!(matches!(
+                client().get_jbox_file_open_url_at(&server.base_url(), &file, &info()).await,
+                Err(AppError::JBoxError(message)) if message == "交大云盘中未找到该文件，可能已被移动或删除"
+            ));
+            metadata.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_browser_urls_containing_the_smh_access_token() {
+        let server = MockServer::start_async().await;
+        let path = "/api/v1/file/library/space/a.pdf";
+        let preview = server
+            .mock_async(|when, then| {
+                when.method(GET).path(path).query_param("preview", "");
+                then.status(302)
+                    .header("Location", "/viewer/a.pdf?%61ccess_token=redacted");
+            })
+            .await;
+        let metadata = server
+            .mock_async(|when, then| {
+                when.method(GET).path(path).query_param("info", "");
+                then.status(200).json_body(json!({
+                    "cosUrl": "https://cdn.example/a.pdf?access_token=redacted",
+                    "availableCosUrls": ["https://cdn.example/a.pdf?ACCESS_TOKEN=redacted"],
+                }));
+            })
+            .await;
+        assert!(matches!(
+            client().get_jbox_file_open_url_at(&server.base_url(), "a.pdf", &info()).await,
+            Err(AppError::JBoxError(message)) if message == "云盘没有返回可打开的文件链接"
+        ));
+        preview.assert_async().await;
+        metadata.assert_async().await;
     }
 
     #[tokio::test]

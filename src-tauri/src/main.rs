@@ -1251,6 +1251,19 @@ async fn list_jbox_directory(path: String) -> Result<Vec<model::JBoxEntry>> {
 }
 
 #[tauri::command]
+async fn browse_jbox_directory(
+    path: String,
+    fallback_to_ancestor: bool,
+) -> Result<app::jbox::JBoxDirectoryBrowse> {
+    APP.browse_jbox_directory(&path, fallback_to_ancestor).await
+}
+
+#[tauri::command]
+async fn get_jbox_file_open_url(path: String) -> Result<String> {
+    APP.get_jbox_file_open_url(&path).await
+}
+
+#[tauri::command]
 async fn create_jbox_directory(path: String) -> Result<()> {
     APP.create_jbox_directory(&path).await
 }
@@ -1483,6 +1496,8 @@ async fn main() -> Result<()> {
             upload_file,
             upload_file_as_pdf,
             list_jbox_directory,
+            browse_jbox_directory,
+            get_jbox_file_open_url,
             create_jbox_directory,
             // Annual Report
             generate_annual_report,
