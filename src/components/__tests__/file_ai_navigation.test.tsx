@@ -368,7 +368,7 @@ it("sorts folder files, separates preview from Canvas, and queues batches", asyn
     expect(mocks.noop).toHaveBeenCalledWith(expect.objectContaining({ id: pdf.id }));
     const pdfRow = within(preview.closest("tr")!);
     expect(pdfRow.queryByRole("link", { name: "在 Canvas 打开" })).not.toBeInTheDocument();
-    expect(preview.closest("tr")?.querySelector('svg[data-file-badge="PDF"]')).toBeInTheDocument();
+    expect(preview.closest("tr")?.querySelector('svg[data-testid="PictureAsPdfOutlinedIcon"]')).toBeInTheDocument();
     expect(screen.getByRole("columnheader", { name: "文件大小" })).toHaveStyle({ width: "100px", whiteSpace: "nowrap" });
     expect(screen.getByRole("columnheader", { name: "修改日期" })).toHaveStyle({ width: "186px", whiteSpace: "nowrap" });
     for (const cell of pdfRow.getAllByRole("cell").slice(2, 4)) {

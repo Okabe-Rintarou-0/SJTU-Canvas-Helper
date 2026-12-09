@@ -1,5 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
+import DescriptionOutlinedIcon from "@mui/icons-material/DescriptionOutlined";
+import PictureAsPdfOutlinedIcon from "@mui/icons-material/PictureAsPdfOutlined";
+import SlideshowOutlinedIcon from "@mui/icons-material/SlideshowOutlined";
+import TableChartOutlinedIcon from "@mui/icons-material/TableChartOutlined";
 import { Box, LinearProgress, Stack, Typography } from "@mui/material";
+import type { SvgIconComponent } from "@mui/icons-material";
 import { relaunch } from '@tauri-apps/plugin-process';
 import { check } from "@tauri-apps/plugin-updater";
 import dayjs, { Dayjs } from "dayjs";
@@ -196,13 +201,13 @@ export function assignmentNotNeedSubmit(assignment: Assignment) {
   );
 }
 
-type FileIconStyle = { color: string } & ({ label: "PDF" | "W" | "P" | "X" } | { Icon: LucideIcon });
+type FileIconStyle = { color: string } & ({ MuiIcon: SvgIconComponent } | { Icon: LucideIcon });
 
 const fileIconCategories: (FileIconStyle & { extensions: string[]; mime?: string })[] = [
-  { label: "PDF", color: "#dc2626", extensions: ["pdf"] },
-  { label: "W", color: "#2563eb", extensions: ["doc", "docx", "rtf", "odt", "wps"] },
-  { label: "P", color: "#ea580c", extensions: ["ppt", "pptx", "key", "odp", "dps"] },
-  { label: "X", color: "#16a34a", extensions: ["xls", "xlsx", "csv", "ods", "et"] },
+  { MuiIcon: PictureAsPdfOutlinedIcon, color: "#dc2626", extensions: ["pdf"] },
+  { MuiIcon: DescriptionOutlinedIcon, color: "#2563eb", extensions: ["doc", "docx", "rtf", "odt", "wps"] },
+  { MuiIcon: SlideshowOutlinedIcon, color: "#ea580c", extensions: ["ppt", "pptx", "key", "odp", "dps"] },
+  { MuiIcon: TableChartOutlinedIcon, color: "#16a34a", extensions: ["xls", "xlsx", "csv", "ods", "et"] },
   {
     Icon: FileCode, color: "#4f46e5",
     extensions: ["py", "js", "jsx", "ts", "tsx", "c", "cc", "cpp", "h", "hpp", "rs", "go", "java",
@@ -225,16 +230,9 @@ function renderFileIcon(file: FileModel, size: number) {
     ?? { Icon: FileGlyph, color: "#64748b" };
 
   return (
-    <Box component="span" sx={{ width: size, height: size, flexShrink: 0, display: "inline-flex", verticalAlign: "middle" }}>
-      {"label" in category ? (
-        <svg viewBox="0 0 20 20" width={size} height={size} aria-hidden="true" data-file-badge={category.label}>
-          <rect x="1" y="1" width="18" height="18" rx="4.5" fill={category.color} />
-          <text x="10" y="10" textAnchor="middle" dominantBaseline="central" fill="white"
-            fontFamily="sans-serif" fontWeight="700" fontSize={category.label === "PDF" ? 6.6 : 10.5}
-            letterSpacing={category.label === "PDF" ? -0.2 : undefined}>
-            {category.label}
-          </text>
-        </svg>
+    <Box component="span" sx={{ width: size, height: size, flexShrink: 0, display: "inline-flex", alignItems: "center", justifyContent: "center", verticalAlign: "middle" }}>
+      {"MuiIcon" in category ? (
+        <category.MuiIcon aria-hidden="true" sx={{ fontSize: size + 2, color: category.color }} />
       ) : (
         <category.Icon size={size} color={category.color} strokeWidth={1.75} aria-hidden="true" />
       )}
