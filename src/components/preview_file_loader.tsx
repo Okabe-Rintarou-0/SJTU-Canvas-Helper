@@ -71,6 +71,23 @@ export async function fetchPreviewSample(url: string, signal: AbortSignal) {
   }
 }
 
+const previewBlobs = new Map<string, Blob>();
+
+export function createPreviewBlobUrl(blob: Blob): string {
+  const url = URL.createObjectURL(blob);
+  previewBlobs.set(url, blob);
+  return url;
+}
+
+export function getPreviewBlob(uri: string | undefined): Blob | undefined {
+  return uri ? previewBlobs.get(uri) : undefined;
+}
+
+export function revokePreviewBlobUrl(url: string): void {
+  previewBlobs.delete(url);
+  URL.revokeObjectURL(url);
+}
+
 export function createPreviewRenderers(renderers: DocRenderer[], onFailure: () => void): DocRenderer[] {
   return renderers.map((Renderer) => {
     if (Renderer.fileLoader !== undefined) return Renderer;
@@ -80,15 +97,22 @@ export function createPreviewRenderers(renderers: DocRenderer[], onFailure: () =
     WithFileLoader.weight = Renderer.weight;
     WithFileLoader.fileLoader = ({ documentURI, signal, fileLoaderComplete, headers }) => {
       const fail = () => { if (!signal.aborted) onFailure(); };
-      void fetch(documentURI, { signal, headers }).then(async (response) => {
-        if (!response.ok) throw new Error("File unavailable");
-        const blob = await response.blob();
+      const readBlob = (blob: Blob) => {
         if (signal.aborted) return;
         const reader = new FileReader();
         reader.onload = () => { if (!signal.aborted) fileLoaderComplete(reader); };
         reader.onerror = fail;
         if (readAsText) reader.readAsText(blob);
         else reader.readAsDataURL(blob);
+      };
+      const localBlob = getPreviewBlob(documentURI);
+      if (localBlob) {
+        readBlob(localBlob);
+        return;
+      }
+      void fetch(documentURI, { signal, headers }).then(async (response) => {
+        if (!response.ok) throw new Error("File unavailable");
+        readBlob(await response.blob());
       }).catch(fail);
     };
     return WithFileLoader;

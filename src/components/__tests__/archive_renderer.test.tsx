@@ -22,6 +22,22 @@ vi.mock("@cyntler/react-doc-viewer", async () => {
 });
 afterEach(() => { cleanup(); vi.clearAllMocks(); vi.unstubAllGlobals(); });
 
+it("reads preloaded archive bytes directly without calling fetch", async () => {
+  const fetchSpy = vi.fn();
+  vi.stubGlobal("fetch", fetchSpy);
+  const bytes = new Uint8Array([0x50, 0x4b, 0x05, 0x06]).buffer;
+  const mainState: IMainState = {
+    currentFileNo: 0,
+    documents: [],
+    language: "en",
+    currentDocument: { uri: "https://example.test/files/1/download", fileName: "materials.zip", fileData: bytes },
+  };
+  render(<ArchiveRenderer mainState={mainState} />);
+
+  expect(await screen.findByRole("button", { name: /课件.txt/ })).toBeInTheDocument();
+  expect(fetchSpy).not.toHaveBeenCalled();
+});
+
 it("shows a localized download option if an external archive cannot be fetched", async () => {
   const uri = "https://example.test/materials.zip";
   vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));

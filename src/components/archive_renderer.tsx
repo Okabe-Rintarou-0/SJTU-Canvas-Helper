@@ -14,7 +14,15 @@ import { useAppMessage } from "../lib/message";
 import { LOG_LEVEL_ERROR } from "../lib/model";
 import { consoleLog, formatSize, getFileType } from "../lib/utils";
 import { PreviewErrorContext } from "./preview_error";
-import { createPreviewRenderers, isPreviewText, knownPreviewType, PREVIEW_SAMPLE_BYTES } from "./preview_file_loader";
+import {
+  createPreviewBlobUrl,
+  createPreviewRenderers,
+  getPreviewBlob,
+  isPreviewText,
+  knownPreviewType,
+  PREVIEW_SAMPLE_BYTES,
+  revokePreviewBlobUrl,
+} from "./preview_file_loader";
 import PreviewUnavailable from "./preview_unavailable";
 import { ArchiveSupportedRenderers } from "./renderers";
 
@@ -79,6 +87,7 @@ const ArchiveRow = memo(function ArchiveRow({ node, depth, expanded, selected, o
 export default function ArchiveRenderer({ mainState }: DocRendererProps) {
   const { currentDocument, requestHeaders } = mainState;
   const uri = currentDocument?.uri;
+  const fileData = currentDocument?.fileData;
   const archiveName = currentDocument?.fileName;
   const course = useContext(DownloadCourseContext);
   const [messageApi, contextHolder] = useAppMessage();
@@ -97,7 +106,7 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
   const selectedDoc = selection?.doc;
 
   useEffect(() => {
-    if (!uri) return;
+    if (!uri && !(fileData instanceof ArrayBuffer)) return;
     const controller = new AbortController();
     let archive: Awaited<ReturnType<typeof Archive.open>> | undefined;
     setLoading(true);
@@ -110,10 +119,22 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
     void (async () => {
       let reading = true;
       try {
-        // Keep the compressed bytes as a Blob instead of converting to and from a data URL.
-        const response = await fetch(uri, { signal: controller.signal, headers: requestHeaders });
-        if (!response.ok) throw new Error("无法载入压缩包");
-        const blob = await response.blob();
+        let blob: Blob;
+        if (fileData instanceof ArrayBuffer) {
+          blob = new Blob([fileData]);
+        } else {
+          const localBlob = getPreviewBlob(uri);
+          if (localBlob) {
+            blob = localBlob;
+          } else if (uri) {
+            // Keep the compressed bytes as a Blob instead of converting to and from a data URL.
+            const response = await fetch(uri, { signal: controller.signal, headers: requestHeaders });
+            if (!response.ok) throw new Error("无法载入压缩包");
+            blob = await response.blob();
+          } else {
+            throw new Error("无法载入压缩包");
+          }
+        }
         if (controller.signal.aborted) return;
         reading = false;
         Archive.init({ workerUrl: archiveWorkerUrl });
@@ -143,10 +164,10 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
       requestId.current += 1;
       readers.current.clear();
       if (archive) void archive.close();
-      if (chosenUri.current) URL.revokeObjectURL(chosenUri.current);
+      if (chosenUri.current) revokePreviewBlobUrl(chosenUri.current);
       chosenUri.current = undefined;
     };
-  }, [uri, archiveName, requestHeaders]);
+  }, [uri, fileData, archiveName, requestHeaders]);
 
   const select = useCallback(async (path: string) => {
     const reader = readers.current.get(path);
@@ -161,11 +182,22 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
       if (!fileType && isPreviewText(new Uint8Array(await file.slice(0, PREVIEW_SAMPLE_BYTES).arrayBuffer()))) {
         fileType = "txt";
       }
+      const resolvedType = fileType ?? extension;
+      const extractedData = resolvedType === "pdf" ? await file.arrayBuffer() : undefined;
       if (id !== requestId.current) return;
-      if (chosenUri.current) URL.revokeObjectURL(chosenUri.current);
-      chosenUri.current = URL.createObjectURL(file);
+      if (chosenUri.current) revokePreviewBlobUrl(chosenUri.current);
+      chosenUri.current = createPreviewBlobUrl(file);
       setFailedUri(undefined);
-      setSelection({ path, file, doc: { uri: chosenUri.current, fileName: file.name, fileType: fileType ?? extension } });
+      setSelection({
+        path,
+        file,
+        doc: {
+          uri: chosenUri.current,
+          fileName: file.name,
+          fileType: resolvedType,
+          ...(extractedData !== undefined ? { fileData: extractedData } : {}),
+        },
+      });
     } catch (failure) {
       if (id !== requestId.current) return;
       activePath.current = undefined;

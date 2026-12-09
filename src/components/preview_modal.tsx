@@ -28,10 +28,12 @@ import { getFileType } from "../lib/utils";
 import { PreviewErrorContext } from "./preview_error";
 import {
   archivePreviewType,
+  createPreviewBlobUrl,
   createPreviewRenderers,
   fetchPreviewSample,
   isPreviewText,
   knownPreviewType,
+  revokePreviewBlobUrl,
   textPreviewType,
 } from "./preview_file_loader";
 import PreviewUnavailable from "./preview_unavailable";
@@ -56,14 +58,16 @@ async function resolveLocalDocument(file: File, signal: AbortSignal, objectUrls:
   if (needsOfficeConversion(file)) {
     const content = await invoke<number[]>("convert_pptx_to_pdf", { file });
     signal.throwIfAborted();
-    const uri = URL.createObjectURL(new Blob([Uint8Array.from(content)], { type: "application/pdf" }));
+    const bytes = Uint8Array.from(content);
+    const uri = createPreviewBlobUrl(new Blob([bytes], { type: "application/pdf" }));
     objectUrls.push(uri);
-    return { uri, fileName: getPdfFileName(file.display_name), fileType: "pdf" };
+    return { uri, fileName: getPdfFileName(file.display_name), fileType: "pdf", fileData: bytes.buffer };
   }
 
   const extension = isPdfFile(file) ? "pdf" : await getFileType(file.display_name);
   let fileType = knownPreviewType(extension, file["content-type"] ?? "", BasicRenderers);
   let uri = file.url;
+  let fileData: ArrayBuffer | undefined;
   const canReadThroughCanvas = file.id > 0 && !file.external_type && /^https?:\/\//i.test(uri);
 
   if (!fileType && file.external_type !== "Link") {
@@ -91,11 +95,16 @@ async function resolveLocalDocument(file: File, signal: AbortSignal, objectUrls:
       });
     signal.throwIfAborted();
     if (content !== undefined) {
-      uri = URL.createObjectURL(new Blob([content]));
-      objectUrls.push(uri);
+      if (archivePreviewType(fileType)) {
+        // Pass archive bytes directly so ArchiveRenderer does not need to fetch a blob URL.
+        fileData = content;
+      } else {
+        uri = createPreviewBlobUrl(new Blob([content]));
+        objectUrls.push(uri);
+      }
     }
   }
-  return { uri, fileName: file.display_name, fileType: fileType ?? extension };
+  return { uri, fileName: file.display_name, fileType: fileType ?? extension, ...(fileData !== undefined ? { fileData } : {}) };
 }
 
 function isCanvasPreview(file: File) {
@@ -231,7 +240,7 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
       });
     return () => {
       controller.abort();
-      objectUrls.forEach((url) => URL.revokeObjectURL(url));
+      objectUrls.forEach((url) => revokePreviewBlobUrl(url));
     };
   }, [open, files, attempt, fail]);
 

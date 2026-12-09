@@ -14,7 +14,9 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
 vi.mock("../../lib/utils", () => ({ getFileType: async (name: string) => name.toLowerCase().split(".").pop() }));
 vi.mock("../archive_renderer", () => ({
   default: ({ mainState }: DocRendererProps) => (
-    <div data-testid="archive-renderer">{mainState.currentDocument?.uri}</div>
+    <div data-testid="archive-renderer" data-has-buffer={String(mainState.currentDocument?.fileData instanceof ArrayBuffer)}>
+      {mainState.currentDocument?.uri}
+    </div>
   ),
 }));
 vi.mock("@cyntler/react-doc-viewer", async () => {
@@ -177,7 +179,7 @@ it.each([["README.md", "md"], ["Dockerfile", "dockerfile"]])(
 it.each([
   { name: "资料.zip", type: "application/octet-stream", fileType: "zip" },
   { name: "Archive", type: "application/zip", fileType: "application/zip" },
-])("passes a blob URL to ArchiveRenderer for Canvas $name", async ({ name, type, fileType }) => {
+])("passes raw archive bytes directly to ArchiveRenderer for Canvas $name", async ({ name, type, fileType }) => {
   const file = { id: 58, url: "https://example.test/files/58/download", display_name: name, "content-type": type } as File;
   const createObjectURL = vi.fn(() => "blob:canvas-archive");
   const revokeObjectURL = vi.fn();
@@ -189,12 +191,14 @@ it.each([
   mocks.invoke.mockResolvedValueOnce(content);
   const view = render(<PreviewModal open files={[file]} />);
 
-  expect(await screen.findByTestId("archive-renderer")).toHaveTextContent("blob:canvas-archive");
+  const renderer = await screen.findByTestId("archive-renderer");
+  expect(renderer).toHaveTextContent(file.url);
+  expect(renderer).toHaveAttribute("data-has-buffer", "true");
   expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("read_canvas_preview_file", { fileId: 58 });
-  expect(createObjectURL).toHaveBeenCalledWith(expect.any(Blob));
-  expect(mocks.loads).toHaveBeenCalledWith([{ uri: "blob:canvas-archive", fileName: name, fileType }]);
+  expect(createObjectURL).not.toHaveBeenCalled();
+  expect(mocks.loads).toHaveBeenCalledWith([{ uri: file.url, fileName: name, fileType, fileData: content }]);
   view.unmount();
-  expect(revokeObjectURL).toHaveBeenCalledWith("blob:canvas-archive");
+  expect(revokeObjectURL).not.toHaveBeenCalled();
 });
 
 it.each([

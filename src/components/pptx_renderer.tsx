@@ -6,6 +6,7 @@ import { useContext, useEffect, useRef, useState } from "react";
 
 import type { SlideRequest, SlideResponse } from "../lib/pptx_preview_worker";
 import { PreviewErrorContext } from "./preview_error";
+import { getPreviewBlob } from "./preview_file_loader";
 
 export default function PptxRenderer({ mainState: { currentDocument } }: DocRendererProps) {
   return currentDocument && <SlidePreview key={currentDocument.uri} uri={currentDocument.uri} />;
@@ -37,9 +38,20 @@ function SlidePreview({ uri }: { uri: string }) {
       setSlide({ index: data.index, total: data.total, url: objectUrl });
       setLoading(false);
     };
+    let cancelled = false;
     preview.onerror = () => reportFailure?.();
-    preview.postMessage({ uri } satisfies SlideRequest);
+    const localBlob = getPreviewBlob(uri);
+    if (localBlob) {
+      void localBlob.arrayBuffer().then((data) => {
+        if (!cancelled) preview.postMessage({ data } satisfies SlideRequest, [data]);
+      }).catch(() => {
+        if (!cancelled) reportFailure?.();
+      });
+    } else {
+      preview.postMessage({ uri } satisfies SlideRequest);
+    }
     return () => {
+      cancelled = true;
       preview.terminate();
       worker.current = undefined;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
