@@ -5,8 +5,8 @@ import { check } from "@tauri-apps/plugin-updater";
 import dayjs, { Dayjs } from "dayjs";
 import { toUint8Array } from "js-base64";
 import {
-  File as FileGlyph, FileArchive, FileCode, FileImage, FileSpreadsheet, FileText, FileVideoCamera,
-  FileVolume, Presentation,
+  File as FileGlyph, FileArchive, FileCode, FileImage, FileText, FileVideoCamera, FileVolume,
+  type LucideIcon,
 } from "lucide-react";
 import { getConfig } from "./config";
 import {
@@ -196,11 +196,13 @@ export function assignmentNotNeedSubmit(assignment: Assignment) {
   );
 }
 
-const fileIconCategories = [
-  { Icon: FileText, color: "#dc2626", extensions: ["pdf"] },
-  { Icon: FileText, color: "#2563eb", extensions: ["doc", "docx", "rtf", "odt", "wps"] },
-  { Icon: Presentation, color: "#ea580c", extensions: ["ppt", "pptx", "key", "odp", "dps"] },
-  { Icon: FileSpreadsheet, color: "#16a34a", extensions: ["xls", "xlsx", "csv", "ods", "et"] },
+type FileIconStyle = { color: string } & ({ label: "PDF" | "W" | "P" | "X" } | { Icon: LucideIcon });
+
+const fileIconCategories: (FileIconStyle & { extensions: string[]; mime?: string })[] = [
+  { label: "PDF", color: "#dc2626", extensions: ["pdf"] },
+  { label: "W", color: "#2563eb", extensions: ["doc", "docx", "rtf", "odt", "wps"] },
+  { label: "P", color: "#ea580c", extensions: ["ppt", "pptx", "key", "odp", "dps"] },
+  { label: "X", color: "#16a34a", extensions: ["xls", "xlsx", "csv", "ods", "et"] },
   {
     Icon: FileCode, color: "#4f46e5",
     extensions: ["py", "js", "jsx", "ts", "tsx", "c", "cc", "cpp", "h", "hpp", "rs", "go", "java",
@@ -218,13 +220,24 @@ function renderFileIcon(file: FileModel, size: number) {
   const name = (file.display_name || file.filename || "").toLowerCase();
   const dot = name.lastIndexOf(".");
   const extension = dot > 0 ? name.slice(dot + 1) : "";
-  const { Icon, color } = fileIconCategories.find((category) => category.extensions.includes(extension))
+  const category: FileIconStyle = fileIconCategories.find(({ extensions }) => extensions.includes(extension))
     ?? fileIconCategories.find(({ mime }) => mime && file.mime_class?.startsWith(mime))
     ?? { Icon: FileGlyph, color: "#64748b" };
 
   return (
     <Box component="span" sx={{ width: size, height: size, flexShrink: 0, display: "inline-flex", verticalAlign: "middle" }}>
-      <Icon size={size} color={color} strokeWidth={1.75} aria-hidden="true" />
+      {"label" in category ? (
+        <svg viewBox="0 0 20 20" width={size} height={size} aria-hidden="true" data-file-badge={category.label}>
+          <rect x="1" y="1" width="18" height="18" rx="4.5" fill={category.color} />
+          <text x="10" y="10" textAnchor="middle" dominantBaseline="central" fill="white"
+            fontFamily="sans-serif" fontWeight="700" fontSize={category.label === "PDF" ? 6.6 : 10.5}
+            letterSpacing={category.label === "PDF" ? -0.2 : undefined}>
+            {category.label}
+          </text>
+        </svg>
+      ) : (
+        <category.Icon size={size} color={category.color} strokeWidth={1.75} aria-hidden="true" />
+      )}
     </Box>
   );
 }

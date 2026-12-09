@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import type { File } from "../../lib/model";
@@ -23,6 +24,23 @@ const plan: SyncPlan = {
     relativeFolder: "", outputFormat: "original", outputName: name, status: "new", reason: "",
   })),
 };
+
+it.each([
+  ["local", "\\\\server\\share\\课程/课件", "\\\\server\\share \\ 课程 \\ 课件"],
+  ["local", "/home/course/课件", "/home / course / 课件"],
+  ["cloud", "/Canvas//2024-2025 春/大学英语 (5)/", "交大云盘 / Canvas / 2024-2025 春 / 大学英语 (5)"],
+] as const)("shows the same %s path levels before and after scanning %s", async (target, path, formatted) => {
+  vi.mocked(invoke).mockResolvedValueOnce({ ...plan, targetDir: path });
+  const syncTargets = { ...targets, [target === "local" ? "localDir" : "cloudDir"]: path };
+  render(<FileSyncDialog courses={[]} validScope currentFolder="" targets={syncTargets}
+    changeCloudStrategy={async () => {}} close={vi.fn()} start={vi.fn()} />);
+
+  if (target === "cloud") fireEvent.click(screen.getByRole("radio", { name: "同步到交大云盘" }));
+  expect(screen.getByRole("group", { name: "同步目录预览" })).toHaveTextContent(formatted);
+  fireEvent.click(screen.getByRole("button", { name: "下一步：检查差异" }));
+  await screen.findByRole("button", { name: "开始同步（3）" });
+  expect(screen.getByRole("dialog")).toHaveTextContent(formatted);
+});
 
 async function launchRun(specs: TaskSpec[]) {
   const openLocalDir = vi.fn();

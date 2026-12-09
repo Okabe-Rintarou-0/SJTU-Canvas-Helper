@@ -122,9 +122,11 @@ type FileSortKey = "size" | "modified";
 type FileSort = { key: FileSortKey; direction: "asc" | "desc" };
 
 const fileSortColumns = [
-  { key: "size", label: "文件大小", width: 118 },
-  { key: "modified", label: "修改日期", width: 154 },
+  { key: "size", label: "文件大小", width: 100 },
+  { key: "modified", label: "修改日期", width: 186 },
 ] as const;
+
+const fileMetadataCellSx = { color: "text.secondary", whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" };
 
 const entryLinkSx = {
   fontWeight: 600,
@@ -970,8 +972,7 @@ export default function FilesPage() {
                                   {localIndicator && (
                                     <Tooltip describeChild title={<>
                                       <div>{localIndicator.label}{status?.legacy ? "（旧目录）" : ""}</div>
-                                      <div>{status?.path}</div>
-                                      <div>单击打开本地文件 · Ctrl+单击打开所在目录</div>
+                                      <div>单击打开 · Ctrl+单击打开目录</div>
                                     </>}>
                                       <IconButton size="small" aria-label={localIndicator.label} sx={syncStatusButtonSx}
                                         onClick={(event) => openLocal(file, event.ctrlKey || event.metaKey)}>
@@ -982,8 +983,7 @@ export default function FilesPage() {
                                   {status?.cloudSynced && (
                                     <Tooltip describeChild title={<>
                                       <div>{cloudLabel}</div>
-                                      <div>{joinCloudPath("交大云盘", cloudFilePath(file))}</div>
-                                      <div>单击在云盘打开文件 · Ctrl+单击在云盘打开所在目录</div>
+                                      <div>单击打开 · Ctrl+单击打开目录</div>
                                     </>}>
                                       <Box component="span" sx={{ display: "inline-flex" }}>
                                         <IconButton size="small" aria-label={cloudLabel} sx={syncStatusButtonSx}
@@ -1004,10 +1004,10 @@ export default function FilesPage() {
                                 </Box>
                               </Stack>
                             </TableCell>
-                            <TableCell align="right" sx={{ color: "text.secondary" }}>
+                            <TableCell align="right" sx={fileMetadataCellSx}>
                               {size === undefined ? "—" : formatSize(size)}
                             </TableCell>
-                            <TableCell align="right" sx={{ color: "text.secondary" }}>{date}</TableCell>
+                            <TableCell align="right" sx={fileMetadataCellSx}>{date}</TableCell>
                             <TableCell align="right">
                               <Stack
                                 direction="row"
@@ -1058,8 +1058,8 @@ export default function FilesPage() {
                               </MuiLink>
                             </Stack>
                           </TableCell>
-                          <TableCell align="right" sx={{ color: "text.secondary" }}>—</TableCell>
-                          <TableCell align="right" sx={{ color: "text.secondary" }}>{date}</TableCell>
+                          <TableCell align="right" sx={fileMetadataCellSx}>—</TableCell>
+                          <TableCell align="right" sx={fileMetadataCellSx}>{date}</TableCell>
                           <TableCell align="right">
                             <Button size="small" disabled={!targets} onClick={() => setSyncDialog({ folder: relativeFolders.get(folder.id) ?? currentRelative })}>同步此目录</Button>
                           </TableCell>

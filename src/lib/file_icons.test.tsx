@@ -12,10 +12,26 @@ it("recognizes uppercase external file extensions before query strings and fragm
 });
 
 it.each([
-  ["Lecture.PDF", "", "file-text", "#dc2626"],
-  ["作业.docx", "", "file-text", "#2563eb"],
-  ["Slides.pptx", "", "presentation", "#ea580c"],
-  ["成绩.xlsx", "", "file-spreadsheet", "#16a34a"],
+  ["Lecture.PDF", "PDF", "#dc2626"],
+  ["作业.docx", "W", "#2563eb"],
+  ["Slides.pptx", "P", "#ea580c"],
+  ["成绩.csv", "X", "#16a34a"],
+])("renders the document badge for %s at both sizes", (display_name, label, color) => {
+  const file = { display_name } as File;
+  const { container } = render(<>{getFileIcon(file)}{getBigFileIcon(file)}</>);
+  const badges = container.querySelectorAll(`[data-file-badge="${label}"]`);
+  expect(badges).toHaveLength(2);
+  for (const [badge, size] of [[badges[0], "20"], [badges[1], "36"]] as const) {
+    expect(badge).toHaveTextContent(label);
+    expect(badge).toHaveAttribute("viewBox", "0 0 20 20");
+    expect(badge).toHaveAttribute("width", size);
+    expect(badge).toHaveAttribute("height", size);
+    expect(badge).toHaveAttribute("aria-hidden", "true");
+    expect(badge.querySelector("rect")).toHaveAttribute("fill", color);
+  }
+});
+
+it.each([
   ["实验.ipynb", "", "file-code", "#4f46e5"],
   ["README.md", "", "file-text", "#64748b"],
   ["资料.7z", "", "file-archive", "#a16207"],
@@ -45,5 +61,5 @@ it.each([
 it("uses the stored filename when there is no display name", () => {
   const file = { display_name: "", filename: "Slides.PPTX" } as File;
   const { container } = render(getFileIcon(file));
-  expect(container.querySelector("svg")).toHaveClass("lucide-presentation");
+  expect(container.querySelector("svg")).toHaveAttribute("data-file-badge", "P");
 });

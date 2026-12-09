@@ -19,7 +19,7 @@ import {
 } from "@mui/material";
 import { alpha } from "@mui/material/styles";
 import { invoke } from "@tauri-apps/api/core";
-import { useId, useMemo, useRef, useState } from "react";
+import { Fragment, useId, useMemo, useRef, useState } from "react";
 import {
   diffGroups, formatTermName, initialSyncChoices, isActionableDiff, safeFileSegment, syncItemKey,
   type CloudConflictStrategy, type GlobalSyncPlan, type GlobalSyncSelection, type SyncPlan,
@@ -52,6 +52,44 @@ const taskStatusIcons = {
   succeeded: <CheckCircleRoundedIcon color="success" fontSize="small" />,
 };
 const placeholderSx = { bgcolor: "action.hover", color: "text.secondary", borderRadius: 0.5, px: 0.5, whiteSpace: "nowrap" };
+
+function splitPreviewPath(target: SyncTarget, path: string) {
+  if (target === "cloud") {
+    return { prefix: "", segments: ["交大云盘", ...path.split("/").filter(Boolean)], separator: " / " };
+  }
+
+  const segments = path.split(/[/\\]+/).filter(Boolean);
+  const separator = path.includes("\\") || /^[a-z]:/i.test(path) ? " \\ " : " / ";
+  if (path.startsWith("\\\\")) {
+    const share = segments.splice(0, 2).join("\\");
+    return { prefix: "", segments: ["\\\\" + share, ...segments], separator };
+  }
+
+  const prefix = /^[/\\]/.test(path) ? path[0] : "";
+  return { prefix, segments, separator };
+}
+
+function PathPreview({ target, path, suffix = [] }: {
+  target: SyncTarget;
+  path: string;
+  suffix?: (string | { placeholder: string })[];
+}) {
+  const { prefix, segments, separator } = splitPreviewPath(target, path || "根目录");
+  const parts = [...segments, ...suffix];
+  const driveRoot = parts.length === 1 && /^[a-z]:[/\\]+$/i.test(path);
+  return (
+    <>
+      {prefix}
+      {parts.map((part, index) => (
+        <Fragment key={index}>
+          {index > 0 && <Box component="span" sx={{ color: "text.secondary" }}>{separator}</Box>}
+          {typeof part === "string" ? part : <Box component="span" sx={placeholderSx}>{part.placeholder}</Box>}
+        </Fragment>
+      ))}
+      {driveRoot && "\\"}
+    </>
+  );
+}
 
 function taskProgress(task: Task) {
   return typeof task.progress === "number" && Number.isFinite(task.progress)
@@ -164,7 +202,7 @@ export default function FileSyncDialog({
   const folderPrefix = scope === "folder" ? currentFolder : scope === "initial" ? initialFolder ?? "" : "";
   const termNames = new Set(selectedCourses.map(({ term }) => formatTermName(term.name)));
   const sharedTerm = (scope === "term" || scope === "custom") && termNames.size === 1 ? [...termNames][0] : undefined;
-  const multiRoot = target === "local" ? savePath?.trim() || "本地下载根目录" : "交大云盘 / Canvas";
+  const multiRoot = target === "local" ? savePath?.trim() || "本地下载根目录" : "Canvas";
 
   const runTasks = useMemo(() => {
     const ids = new Set(runTaskIds);
@@ -357,15 +395,15 @@ export default function FileSyncDialog({
               <Box role="group" aria-label="同步目录预览" sx={{ p: 1.5, border: 1, borderColor: "divider", borderRadius: 1 }}>
                 <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>
                   {singleScope ? (
-                    targets ? (target === "local" ? targets.localDir : "交大云盘 / " + targets.cloudDir) : "正在读取同步目录…"
-                  ) : selectedCourses.length === 0 && includePersonalFiles ? (
-                    multiRoot + " / 我的Canvas文件"
+                    targets ? <PathPreview target={target} path={target === "local" ? targets.localDir : targets.cloudDir} />
+                      : "正在读取同步目录…"
                   ) : (
-                    <>
-                      {multiRoot}{" / "}
-                      {sharedTerm ? safeFileSegment(sharedTerm) : <Box component="span" sx={placeholderSx}>{"<学期>"}</Box>}
-                      {" / "}<Box component="span" sx={placeholderSx}>{"<课程名>"}</Box>{target === "local" && " / 课件"}
-                    </>
+                    <PathPreview target={target} path={multiRoot}
+                      suffix={selectedCourses.length === 0 && includePersonalFiles ? ["我的Canvas文件"] : [
+                        sharedTerm ? safeFileSegment(sharedTerm) : { placeholder: "<学期>" },
+                        { placeholder: "<课程名>" },
+                        ...(target === "local" ? ["课件"] : []),
+                      ]} />
                   )}
                 </Typography>
                 {singleScope && target === "local" && (
@@ -407,7 +445,7 @@ export default function FileSyncDialog({
               {singlePlan && (
                 <>
                   <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>
-                    {target === "cloud" && "交大云盘 / "}{singlePlan.targetDir || "根目录"}
+                    <PathPreview target={target} path={singlePlan.targetDir} />
                   </Typography>
                   <Stack direction="row" useFlexGap flexWrap="wrap" gap={0.75}>
                     {diffGroups.map(({ status, title }) => (
@@ -478,7 +516,7 @@ export default function FileSyncDialog({
                     </AccordionSummary>
                     <AccordionDetails>
                       <Typography variant="body2" color="text.secondary" sx={{ mb: 1, overflowWrap: "anywhere" }}>
-                        {target === "cloud" && "交大云盘 / "}{plan.targetDir || "根目录"}
+                        <PathPreview target={target} path={plan.targetDir} />
                       </Typography>
                       {actionable.length ? renderDiffRows(scopeKey, actionable, "全选") :
                         <Typography variant="body2" color="text.secondary">此范围内没有待同步的文件</Typography>}
