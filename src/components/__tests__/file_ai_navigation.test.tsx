@@ -10,8 +10,8 @@ import type { Course, DraggableItem } from "../../lib/model";
 import { createDataMock } from "../../test/app_data_mock";
 
 const mocks = vi.hoisted(() => ({
-  invoke: vi.fn(), save: vi.fn(), openDialog: vi.fn(), openExternal: vi.fn(), listen: vi.fn(), enqueueTask: vi.fn(), enqueuePDFMerge: vi.fn(), noop: vi.fn(), empty: [],
-  courses: [] as Course[], selectedCourseId: -1,
+  invoke: vi.fn(), save: vi.fn(), openDialog: vi.fn(), openExternal: vi.fn(), listen: vi.fn(), enqueueTask: vi.fn().mockImplementation((task) => task.id), enqueuePDFMerge: vi.fn(), noop: vi.fn(), empty: [],
+  courses: [] as Course[], selectedCourseId: -1, savePath: undefined as string | undefined,
   files: [{ id: 12, key: "file", uuid: "file", display_name: "作业.pdf", url: "https://example.com/file", size: 20 }],
   messages: { info: vi.fn(), error: vi.fn(), warning: vi.fn(), success: vi.fn() },
 }));
@@ -23,7 +23,7 @@ vi.mock("../../lib/task_runtime", () => ({ enqueueTask: mocks.enqueueTask }));
 vi.mock("../../lib/task_hooks", () => ({ useLegacyTasks: () => mocks.empty, useTasks: () => mocks.empty }));
 vi.mock("../../lib/pdf_tasks", () => ({ enqueuePDFMerge: mocks.enqueuePDFMerge }));
 vi.mock("../../lib/hooks", () => ({
-  useConfigSelector: (selector: (state: unknown) => unknown) => selector({ config: { data: undefined } }),
+  useConfigSelector: (selector: (state: unknown) => unknown) => selector({ config: { data: { save_path: mocks.savePath } } }),
   useCourses: () => ({ data: mocks.courses }), useSelectedCourse: () => ({ selectedCourseId: mocks.selectedCourseId, setSelectedCourseId: mocks.noop }),
   useExternalFiles: () => ({ data: mocks.files }), useBaseURL: () => ({ data: "https://example.com" }),
   usePreview: () => ({ previewer: null, onHoverEntry: mocks.noop, onLeaveEntry: mocks.noop, setPreviewEntry: mocks.noop, setEntries: mocks.noop }),
@@ -300,6 +300,7 @@ it("previews folder-scoped differences before queuing local synchronization", as
       kind: "sync", source: "files", context: course.name, outputPath: syncTargets.localDir + "/讲义/作业.pdf",
     }));
     expect(mocks.enqueueTask).toHaveBeenNthCalledWith(2, expect.objectContaining({ name: "删除 1 个本地文件" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "完成" }));
     fireEvent.click(screen.getByRole("button", { name: "同步" }));
     const wholeCourse = within(screen.getByRole("dialog", { name: "同步 Canvas 文件" }));
     expect(wholeCourse.getByRole("combobox", { name: "同步范围" })).toHaveTextContent("当前课程 · " + course.name);
@@ -324,8 +325,7 @@ it("resolves my-files cloud conflicts by renaming the selected copy", async () =
   fireEvent.click(screen.getByRole("button", { name: "我的文件" }));
   fireEvent.click(screen.getByRole("button", { name: "同步" }));
   expect(screen.getByRole("combobox", { name: "同步范围" })).toHaveTextContent("全部我的文件");
-  fireEvent.mouseDown(screen.getByRole("combobox", { name: "同步到" }));
-  fireEvent.click(screen.getByRole("option", { name: "交大云盘" }));
+  fireEvent.click(screen.getByRole("radio", { name: "同步到交大云盘" }));
   expect(await screen.findByText("交大云盘 / " + syncTargets.cloudDir)).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "下一步：检查差异" }));
   expect(mocks.invoke).toHaveBeenCalledWith("plan_files_sync", { request: { course: undefined, target: "cloud", folderPrefix: "", outputFormat: "original" } });
@@ -368,7 +368,7 @@ it("sorts folder files, separates preview from Canvas, and queues batches", asyn
     expect(mocks.noop).toHaveBeenCalledWith(expect.objectContaining({ id: pdf.id }));
     const pdfRow = within(preview.closest("tr")!);
     expect(pdfRow.queryByRole("link", { name: "在 Canvas 打开" })).not.toBeInTheDocument();
-    expect(pdfRow.getByText("pdf").closest("svg")).toBeInTheDocument();
+    expect(preview.closest("tr")?.querySelector("svg.lucide-file-text")).toBeInTheDocument();
     expect(preview).toHaveAttribute("title", "单击预览 · Ctrl+单击在 Canvas 打开");
 
     mocks.noop.mockClear();
@@ -641,11 +641,21 @@ it("shows scan progress, lets users revise the wizard configuration, and keeps P
   const rendered = render(dialog);
   expect(screen.getByText("配置同步选项")).toBeVisible();
   expect(screen.getByText("检查差异并确认")).toBeVisible();
+  expect(screen.getByText("执行同步")).toBeVisible();
+  const targets = within(screen.getByRole("radiogroup", { name: "同步目标" }));
+  const local = targets.getByRole("radio", { name: "同步到本地目录" });
+  const cloud = targets.getByRole("radio", { name: "同步到交大云盘" });
+  expect(local).toBeChecked();
+  expect(cloud).not.toBeChecked();
+  fireEvent.keyDown(local, { key: "ArrowRight" });
+  expect(cloud).toBeChecked();
+  expect(cloud).toHaveFocus();
+  fireEvent.click(local);
+  expect(local).toBeChecked();
   const pdf = screen.getByRole("checkbox", { name: "Office 文档自动转为 PDF" });
   expect(pdf).not.toBeChecked();
   fireEvent.click(pdf);
-  fireEvent.mouseDown(screen.getByRole("combobox", { name: "同步到" }));
-  fireEvent.click(screen.getByRole("option", { name: "交大云盘" }));
+  fireEvent.click(screen.getByRole("radio", { name: "同步到交大云盘" }));
   expect(screen.getByText("交大云盘 / " + syncTargets.cloudDir)).toBeVisible();
   expect(screen.queryByRole("button", { name: /更改目录|选择云盘目录/ })).not.toBeInTheDocument();
   fireEvent.mouseDown(screen.getByRole("combobox", { name: "同步范围" }));
@@ -659,8 +669,11 @@ it("shows scan progress, lets users revise the wizard configuration, and keeps P
   } });
   expect(screen.getByRole("progressbar", { name: "正在比对文件差异" })).toBeVisible();
   expect(screen.getByText("正在比对文件差异…")).toBeVisible();
-  expect(screen.getByText(/目标：交大云盘 · 范围：仅当前目录 · 讲义 · 格式：Office 转 PDF/)).toBeVisible();
-  expect(screen.getByRole("button", { name: "修改配置" })).toBeVisible();
+  const summary = within(screen.getByRole("group", { name: "同步配置" }));
+  for (const label of ["交大云盘", "仅当前目录 · 讲义", "Office 转 PDF", "重命名保留副本"]) {
+    expect(summary.getByText(label)).toBeVisible();
+  }
+  expect(screen.queryByRole("button", { name: "修改配置" })).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: "上一步" })).toBeEnabled();
   expect(screen.getByRole("button", { name: "开始同步" })).toBeDisabled();
 
@@ -684,11 +697,12 @@ it("shows scan progress, lets users revise the wizard configuration, and keeps P
 });
 
 it("queues each global sync selection for its own course or my files scope", async () => {
-  const course = { id: 37, name: "成功课程", term: { id: 2, name: "Fall", start_at: "2000-01-01", end_at: "2099-01-01" } } as Course;
-  const inaccessible = { ...course, id: 38, name: "受限课程", term: { ...course.term, end_at: "2001-01-01" } };
+  const course = { id: 37, name: "成功课程", term: { id: 2, name: "2025-2026-2", start_at: "2000-01-01", end_at: "2099-01-01" } } as Course;
+  const inaccessible = { ...course, id: 38, name: "受限课程", term: { ...course.term, name: "2025-2026学年春季学期", end_at: "2001-01-01" } };
   const file = { ...mocks.files[0], filename: "作业.pptx", display_name: "作业.pptx", folder_id: 2 };
   const mine = { ...mocks.files[0], id: 40, uuid: "my-file" };
   mocks.courses = [course, inaccessible];
+  mocks.savePath = "D:\\Canvas";
   mocks.enqueueTask.mockClear();
   mocks.invoke.mockImplementation(async (command) => {
     if (command === "plan_global_files_sync") return {
@@ -722,14 +736,20 @@ it("queues each global sync selection for its own course or my files scope", asy
       request: { courses, includeMyFiles, target: "local", outputFormat },
     });
     expect(scope()).toHaveTextContent("本学期课程");
-    expect(screen.getByText("本地下载根目录 / 学期 / 课程名 / 课件")).toBeVisible();
+    const preview = screen.getByRole("group", { name: "同步目录预览" });
+    expect(preview).toHaveTextContent("D:\\Canvas / 2025-2026 春 / <课程名> / 课件");
+    fireEvent.click(screen.getByRole("radio", { name: "同步到交大云盘" }));
+    expect(preview).toHaveTextContent("交大云盘 / Canvas / 2025-2026 春 / <课程名>");
+    fireEvent.click(screen.getByRole("radio", { name: "同步到本地目录" }));
     next();
     expect(mocks.invoke).toHaveBeenCalledWith("plan_global_files_sync", request([course]));
     expect(await screen.findByText("受限课程 · 没有访问权限")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "修改配置" }));
+    expect(screen.getByRole("group", { name: "同步配置" })).toHaveTextContent("本学期课程 · 1 门");
+    fireEvent.click(screen.getByRole("button", { name: "配置同步选项" }));
 
     fireEvent.mouseDown(scope());
     fireEvent.click(screen.getByRole("option", { name: "全部课程" }));
+    expect(screen.getByRole("group", { name: "同步目录预览" })).toHaveTextContent("<学期>");
     next();
     expect(mocks.invoke).toHaveBeenCalledWith("plan_global_files_sync", request([course, inaccessible]));
     expect(await screen.findByText("受限课程 · 没有访问权限")).toBeVisible();
@@ -740,6 +760,7 @@ it("queues each global sync selection for its own course or my files scope", asy
     expect(screen.getByRole("checkbox", { name: /成功课程/ })).toBeChecked();
     expect(screen.getByRole("checkbox", { name: /受限课程/ })).not.toBeChecked();
     fireEvent.click(screen.getByRole("checkbox", { name: /受限课程/ }));
+    expect(screen.getByRole("group", { name: "同步目录预览" })).toHaveTextContent("2025-2026 春 / <课程名>");
     fireEvent.click(screen.getByRole("checkbox", { name: "包含我的文件" }));
     const pdf = screen.getByRole("checkbox", { name: "Office 文档自动转为 PDF" });
     expect(pdf).not.toBeChecked();
@@ -775,6 +796,7 @@ it("queues each global sync selection for its own course or my files scope", asy
       account: "Planned", targetDir: "D:/Mine", keepBoth: false,
     }));
   } finally {
+    mocks.savePath = undefined;
     mocks.courses = [];
   }
 });

@@ -11,22 +11,39 @@ it("recognizes uppercase external file extensions before query strings and fragm
     .toEqual(["index", "Link"]);
 });
 
-it("uses the visible filename for both icons and falls back to the stored filename", () => {
-  const file = { display_name: "Lecture.PDF", filename: "unused.docx", mime_class: "" } as File;
-  const { container, rerender } = render(<>{getFileIcon(file)}{getBigFileIcon(file)}</>);
-  const extensions = () => [...container.querySelectorAll("svg text")].map((node) => node.textContent);
-  expect(extensions()).toEqual(["pdf", "pdf"]);
-  const fallback = { ...file, display_name: "", filename: "Slides.PPTX" };
-  rerender(<>{getFileIcon(fallback)}{getBigFileIcon(fallback)}</>);
-  expect(extensions()).toEqual(["pptx", "pptx"]);
+it.each([
+  ["Lecture.PDF", "", "file-text", "#dc2626"],
+  ["作业.docx", "", "file-text", "#2563eb"],
+  ["Slides.pptx", "", "presentation", "#ea580c"],
+  ["成绩.xlsx", "", "file-spreadsheet", "#16a34a"],
+  ["实验.ipynb", "", "file-code", "#4f46e5"],
+  ["README.md", "", "file-text", "#64748b"],
+  ["资料.7z", "", "file-archive", "#a16207"],
+  ["截图.png", "", "file-image", "#0891b2"],
+  ["实验截图", "image/png", "file-image", "#0891b2"],
+  ["录屏.mp4", "", "file-video-camera", "#7c3aed"],
+  ["实验录屏", "video", "file-video-camera", "#7c3aed"],
+  ["录音.flac", "", "file-volume", "#0f766e"],
+  ["实验录音", "audio/wav", "file-volume", "#0f766e"],
+  ["data.unknown", "", "file", "#64748b"],
+  [".gitignore", "", "file", "#64748b"],
+])("renders the Lucide glyph for %s (%s) at both sizes", (display_name, mime_class, icon, color) => {
+  const file = { display_name, filename: "unused.docx", mime_class } as File;
+  const { container } = render(<>{getFileIcon(file)}{getBigFileIcon(file)}</>);
+  const glyphs = container.querySelectorAll("svg");
+  expect(glyphs).toHaveLength(2);
+  for (const [glyph, size] of [[glyphs[0], "20"], [glyphs[1], "36"]] as const) {
+    expect(glyph).toHaveClass("lucide-" + icon);
+    expect(glyph).toHaveAttribute("stroke", color);
+    expect(glyph).toHaveAttribute("stroke-width", "1.75");
+    expect(glyph).toHaveAttribute("width", size);
+    expect(glyph).toHaveAttribute("height", size);
+    expect(glyph).toHaveAttribute("aria-hidden", "true");
+  }
 });
 
-it("labels academic files and falls back to a glyph for extensionless files and dotfiles", () => {
-  const notebook = { display_name: "实验.ipynb", mime_class: "" } as File;
-  const dotfile = { ...notebook, display_name: ".gitignore" };
-  const image = { ...notebook, display_name: "实验截图", mime_class: "image" };
-  const { container } = render(<>{getFileIcon(notebook)}{getFileIcon(dotfile)}{getFileIcon(image)}</>);
-  expect(container.querySelectorAll("svg")).toHaveLength(3);
-  expect([...container.querySelectorAll("svg text")].map((node) => node.textContent)).toEqual(["ipynb"]);
-  expect(container.querySelectorAll("svg > g:last-child")).toHaveLength(3);
+it("uses the stored filename when there is no display name", () => {
+  const file = { display_name: "", filename: "Slides.PPTX" } as File;
+  const { container } = render(getFileIcon(file));
+  expect(container.querySelector("svg")).toHaveClass("lucide-presentation");
 });

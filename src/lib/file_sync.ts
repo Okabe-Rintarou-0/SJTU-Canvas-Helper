@@ -96,6 +96,26 @@ export interface LocalFileStatus {
   legacy: boolean;
 }
 
+/** Keep the course path preview in sync with term_name in src-tauri/src/utils/download.rs. */
+export function formatTermName(value: string) {
+  const years = /(20[0-9]{2})\s*[-_/]\s*(20[0-9]{2})/.exec(value);
+  if (!years) return value.trim();
+
+  const suffix = value.slice(years.index + years[0].length);
+  const lower = suffix.toLowerCase();
+  const semester = /第?\s*([一二三123])\s*学期/.exec(suffix)?.[1];
+  const tail = suffix.trim().replace(/^[-_/]+/, "").trim();
+
+  const seasons = [
+    { name: "秋", english: "fall", ordinal: "一", number: "1" },
+    { name: "春", english: "spring", ordinal: "二", number: "2" },
+    { name: "夏", english: "summer", ordinal: "三", number: "3" },
+  ];
+  const season = seasons.find(({ name, english, ordinal, number }) =>
+    suffix.includes(name) || lower.includes(english) || semester === ordinal || semester === number || tail === number);
+  return season ? years[1] + "-" + years[2] + " " + season.name : value.trim();
+}
+
 export function joinCloudPath(...parts: string[]) {
   return parts.filter(Boolean).join("/");
 }

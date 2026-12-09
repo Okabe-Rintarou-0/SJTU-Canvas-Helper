@@ -1,19 +1,33 @@
 import ArrowBackRoundedIcon from "@mui/icons-material/ArrowBackRounded";
 import ArrowForwardRoundedIcon from "@mui/icons-material/ArrowForwardRounded";
+import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
+import CloudRoundedIcon from "@mui/icons-material/CloudRounded";
+import CloudSyncRoundedIcon from "@mui/icons-material/CloudSyncRounded";
+import CloudUploadRoundedIcon from "@mui/icons-material/CloudUploadRounded";
+import ComputerRoundedIcon from "@mui/icons-material/ComputerRounded";
+import DescriptionRoundedIcon from "@mui/icons-material/DescriptionRounded";
+import ErrorRoundedIcon from "@mui/icons-material/ErrorRounded";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
+import FolderOpenRoundedIcon from "@mui/icons-material/FolderOpenRounded";
+import PictureAsPdfRoundedIcon from "@mui/icons-material/PictureAsPdfRounded";
+import ScheduleRoundedIcon from "@mui/icons-material/ScheduleRounded";
+import SchoolRoundedIcon from "@mui/icons-material/SchoolRounded";
 import {
-  Accordion, AccordionDetails, AccordionSummary, Alert, Box, Button, Checkbox, Chip, Dialog,
-  DialogActions, DialogContent, DialogTitle, FormControlLabel, LinearProgress, MenuItem, Stack,
-  Step, StepButton, StepLabel, Stepper, TextField, Typography,
+  Accordion, AccordionDetails, AccordionSummary, Alert, Box, Button, ButtonBase, Checkbox, Chip,
+  CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel,
+  LinearProgress, MenuItem, Stack, Step, StepButton, StepLabel, Stepper, TextField, Tooltip, Typography,
 } from "@mui/material";
+import { alpha } from "@mui/material/styles";
 import { invoke } from "@tauri-apps/api/core";
-import { useMemo, useRef, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 import {
-  diffGroups, initialSyncChoices, isActionableDiff, syncItemKey,
+  diffGroups, formatTermName, initialSyncChoices, isActionableDiff, safeFileSegment, syncItemKey,
   type CloudConflictStrategy, type GlobalSyncPlan, type GlobalSyncSelection, type SyncPlan,
   type SyncPlanItem, type SyncResolution, type SyncTarget, type SyncTargets,
 } from "../lib/file_sync";
 import type { Course } from "../lib/model";
+import { useTasks } from "../lib/task_hooks";
+import { taskManager, type Task } from "../lib/task_manager";
 import { formatSize } from "../lib/utils";
 import { SyncDiffActions, SyncDiffRows } from "./sync_diff_rows";
 
@@ -26,6 +40,58 @@ const cloudStrategies: Record<CloudUpdateStrategy, string> = {
   rename: "重命名保留副本",
 };
 
+const targetOptions = [
+  { value: "local", Icon: ComputerRoundedIcon, title: "同步到本地目录", description: "下载并按课程归档到本机硬盘，离线随时查阅" },
+  { value: "cloud", Icon: CloudUploadRoundedIcon, title: "同步到交大云盘", description: "上传至 pan.sjtu.edu.cn，支持多端访问与历史版本" },
+] as const;
+
+const taskPriority = { failed: 0, running: 1, queued: 2, succeeded: 3 };
+const taskStatusIcons = {
+  failed: <ErrorRoundedIcon color="error" fontSize="small" />,
+  queued: <ScheduleRoundedIcon color="action" fontSize="small" />,
+  succeeded: <CheckCircleRoundedIcon color="success" fontSize="small" />,
+};
+const placeholderSx = { bgcolor: "action.hover", color: "text.secondary", borderRadius: 0.5, px: 0.5, whiteSpace: "nowrap" };
+
+function taskProgress(task: Task) {
+  return typeof task.progress === "number" && Number.isFinite(task.progress)
+    ? Math.min(100, Math.max(0, task.progress))
+    : undefined;
+}
+
+function SyncTaskRow({ task, showContext }: { task: Task; showContext: boolean }) {
+  const progress = taskProgress(task);
+  return (
+    <Stack component="li" direction="row" alignItems="center" spacing={1}
+      sx={{ minHeight: 36, px: 1, borderBottom: 1, borderColor: "divider", "&:last-of-type": { borderBottom: 0 } }}>
+      <Box sx={{ width: 20, flexShrink: 0, display: "grid", placeItems: "center" }}>
+        {task.status === "running" ? <CircularProgress size={14} aria-hidden="true" /> : taskStatusIcons[task.status]}
+      </Box>
+      <Stack direction="row" alignItems="baseline" spacing={0.75} sx={{ minWidth: 0, flex: 1 }}>
+        <Typography variant="body2" noWrap title={task.name} sx={{ minWidth: 0 }}>{task.name}</Typography>
+        {showContext && task.context && (
+          <Typography variant="caption" color="text.secondary" noWrap title={task.context} sx={{ minWidth: 0, maxWidth: "45%" }}>
+            {task.context}
+          </Typography>
+        )}
+      </Stack>
+      {task.status === "failed" ? (
+        <Stack direction="row" alignItems="center" spacing={0.5} sx={{ flexShrink: 0 }}>
+          <Tooltip title={task.error ?? "执行失败"} describeChild>
+            <Typography variant="caption" color="error" tabIndex={0}>失败</Typography>
+          </Tooltip>
+          <Button size="small" aria-label={"重试 " + task.name} onClick={() => taskManager.retry(task.id)}
+            sx={{ minWidth: 0 }}>重试</Button>
+        </Stack>
+      ) : (
+        <Typography variant="caption" color="text.secondary" noWrap sx={{ flexShrink: 0 }}>
+          {task.stage}{task.status === "running" && progress !== undefined && " " + Math.round(progress) + "%"}
+        </Typography>
+      )}
+    </Stack>
+  );
+}
+
 function coursesInCurrentTerm(courses: Course[], now: number) {
   return courses.filter(({ term }) => {
     const start = Date.parse(term.start_at ?? "");
@@ -35,7 +101,7 @@ function coursesInCurrentTerm(courses: Course[], now: number) {
 }
 
 export default function FileSyncDialog({
-  course, courses, validScope, currentFolder, initialFolder, targets, changeCloudStrategy, close, start,
+  course, courses, validScope, currentFolder, initialFolder, targets, savePath, changeCloudStrategy, close, start, openLocalDir, openCloudDir,
 }: {
   course?: Course;
   courses: Course[];
@@ -43,9 +109,12 @@ export default function FileSyncDialog({
   currentFolder: string;
   initialFolder?: string;
   targets?: SyncTargets;
+  savePath?: string;
   changeCloudStrategy: (strategy: CloudUpdateStrategy) => Promise<void>;
   close: () => void;
-  start: (scopes: GlobalSyncSelection[], account: string) => void;
+  start: (scopes: GlobalSyncSelection[], account: string) => string[];
+  openLocalDir?: (root: string, folder: string) => void;
+  openCloudDir?: (root: string, folder: string) => void;
 }) {
   const currentTermCourses = useMemo(() => coursesInCurrentTerm(courses, Date.now()), [courses]);
   const [step, setStep] = useState(0);
@@ -65,6 +134,10 @@ export default function FileSyncDialog({
   const [removed, setRemoved] = useState<Set<string>>(() => new Set());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [runTaskIds, setRunTaskIds] = useState<string[]>([]);
+  const tasks = useTasks();
+  const radioId = useId();
+  const radioRefs = useRef<Partial<Record<SyncTarget, HTMLButtonElement | null>>>({});
   const scanVersion = useRef(0);
 
   const singleScope = scope === "current" || scope === "folder" || scope === "initial";
@@ -83,20 +156,37 @@ export default function FileSyncDialog({
   const selectedCourses = scope === "term" ? currentTermCourses :
     scope === "all" ? courses : courses.filter((entry) => custom.has(entry.id));
   const includePersonalFiles = scope === "custom" && includeMyFiles;
-  const scopeSummary = scope === "custom"
-    ? scopeLabel.custom + "（" + selectedCourses.length + " 门" + (includePersonalFiles ? " · 包含我的文件" : "") + "）"
-    : scope === "current" && course ? course.name : scopeLabel[scope];
+  const scopeSummary = singleScope
+    ? scope === "current" && course ? course.name : scopeLabel[scope]
+    : (scope === "custom" ? "自定义" : scopeLabel[scope]) + " · " + selectedCourses.length + " 门" +
+      (includePersonalFiles ? " · 包含我的文件" : "");
   const canScan = singleScope ? Boolean(targets) : selectedCourses.length > 0 || includePersonalFiles;
-  const targetPath = singleScope
-    ? targets && (target === "local" ? targets.localDir : "交大云盘 / " + targets.cloudDir)
-    : target === "local" ? "本地下载根目录 / 学期 / 课程名 / 课件" : "交大云盘 / Canvas / 学期 / 课程名";
+  const folderPrefix = scope === "folder" ? currentFolder : scope === "initial" ? initialFolder ?? "" : "";
+  const termNames = new Set(selectedCourses.map(({ term }) => formatTermName(term.name)));
+  const sharedTerm = (scope === "term" || scope === "custom") && termNames.size === 1 ? [...termNames][0] : undefined;
+  const multiRoot = target === "local" ? savePath?.trim() || "本地下载根目录" : "交大云盘 / Canvas";
+
+  const runTasks = useMemo(() => {
+    const ids = new Set(runTaskIds);
+    return tasks.filter(({ id }) => ids.has(id)).sort((a, b) => taskPriority[a.status] - taskPriority[b.status]);
+  }, [tasks, runTaskIds]);
+  const queuedTasks = runTasks.filter(({ status }) => status === "queued");
+  const runningTasks = runTasks.filter(({ status }) => status === "running");
+  const failedTasks = runTasks.filter(({ status }) => status === "failed");
+  const succeededCount = runTasks.filter(({ status }) => status === "succeeded").length;
+  const completed = succeededCount + failedTasks.length;
+  const removedCount = runTaskIds.length - runTasks.length;
+  const active = runningTasks.length + queuedTasks.length > 0;
+  const percent = runTasks.length
+    ? (completed * 100 + runningTasks.reduce((sum, task) => sum + (taskProgress(task) ?? 0), 0)) / runTasks.length
+    : 100;
 
   const resolutionFor = (scopeKey: string, item: SyncPlanItem) => choices[scopeKey]?.[syncItemKey(item)] ?? "skip";
   const selections: GlobalSyncSelection[] = [];
   let bytes = 0;
   let actionCount = 0;
   let deleteCount = 0;
-  for (const entry of result?.scopes ?? []) {
+  for (const entry of (step === 1 ? result?.scopes : undefined) ?? []) {
     if (!entry.plan) continue;
     const items = entry.plan.items.filter(isActionableDiff).flatMap((item) => {
       const resolution = resolutionFor(entry.scopeKey, item);
@@ -116,6 +206,7 @@ export default function FileSyncDialog({
     });
   }
   const singlePlan = singleScope ? result?.scopes[0]?.plan : undefined;
+  const openTargetDir = target === "local" ? openLocalDir : openCloudDir;
 
   async function scan() {
     const version = ++scanVersion.current;
@@ -126,7 +217,6 @@ export default function FileSyncDialog({
     try {
       let next: GlobalSyncPlan;
       if (singleScope && targets) {
-        const folderPrefix = scope === "folder" ? currentFolder : scope === "initial" ? initialFolder : "";
         const plan = await invoke<SyncPlan>("plan_files_sync", {
           request: { course, target, folderPrefix, outputFormat },
         });
@@ -198,25 +288,54 @@ export default function FileSyncDialog({
                 : <StepLabel>配置同步选项</StepLabel>}
             </Step>
             <Step><StepLabel>检查差异并确认</StepLabel></Step>
+            <Step><StepLabel>执行同步</StepLabel></Step>
           </Stepper>
           {step === 0 ? (
             <>
-              <Stack direction={{ xs: "column", sm: "row" }} gap={1.5}>
-                <TextField select fullWidth size="small" label="同步到" value={target}
-                  onChange={(event) => setTarget(event.target.value as SyncTarget)}>
-                  <MenuItem value="local">本地目录</MenuItem>
-                  <MenuItem value="cloud">交大云盘</MenuItem>
-                </TextField>
-                <TextField select fullWidth size="small" label="同步范围" value={scope}
-                  onChange={(event) => setScope(event.target.value as SyncScope)}>
-                  {validScope && <MenuItem value="current">{scopeLabel.current}</MenuItem>}
-                  {validScope && currentFolder && <MenuItem value="folder">{scopeLabel.folder}</MenuItem>}
-                  {validScope && initialFolder && initialFolder !== currentFolder && <MenuItem value="initial">{scopeLabel.initial}</MenuItem>}
-                  <MenuItem value="term">{scopeLabel.term}</MenuItem>
-                  <MenuItem value="all">{scopeLabel.all}</MenuItem>
-                  <MenuItem value="custom">{scopeLabel.custom}</MenuItem>
-                </TextField>
+              <Stack role="radiogroup" aria-label="同步目标" direction={{ xs: "column", sm: "row" }} gap={1.5}>
+                {targetOptions.map(({ value, Icon, title, description }) => {
+                  const selected = target === value;
+                  const descriptionId = radioId + "-" + value;
+                  return (
+                    <ButtonBase key={value} component="button" role="radio" aria-label={title}
+                      aria-describedby={descriptionId} aria-checked={selected} tabIndex={selected ? 0 : -1}
+                      ref={(element) => { radioRefs.current[value] = element; }}
+                      onClick={() => setTarget(value)}
+                      onKeyDown={(event) => {
+                        if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
+                        event.preventDefault();
+                        const next = value === "local" ? "cloud" : "local";
+                        setTarget(next);
+                        radioRefs.current[next]?.focus();
+                      }}
+                      sx={(theme) => ({
+                        flex: 1, minWidth: 0, p: 1.75, gap: 1.25, alignItems: "flex-start", justifyContent: "flex-start",
+                        textAlign: "left", border: 1, borderRadius: 2, borderColor: selected ? "primary.main" : "divider",
+                        bgcolor: selected ? alpha(theme.palette.primary.main, 0.08) : "background.paper",
+                        "&:hover": { borderColor: "primary.main" },
+                        "&.Mui-focusVisible": { outline: "2px solid", outlineColor: "primary.main", outlineOffset: 2 },
+                      })}>
+                      <Icon color={selected ? "primary" : "action"} />
+                      <Box component="span" sx={{ flex: 1, minWidth: 0 }}>
+                        <Typography component="span" variant="body2" fontWeight={700} display="block">{title}</Typography>
+                        <Typography component="span" id={descriptionId} variant="caption" color="text.secondary" display="block">
+                          {description}
+                        </Typography>
+                      </Box>
+                      {selected && <CheckCircleRoundedIcon color="primary" fontSize="small" />}
+                    </ButtonBase>
+                  );
+                })}
               </Stack>
+              <TextField select fullWidth size="small" label="同步范围" value={scope}
+                onChange={(event) => setScope(event.target.value as SyncScope)}>
+                {validScope && <MenuItem value="current">{scopeLabel.current}</MenuItem>}
+                {validScope && currentFolder && <MenuItem value="folder">{scopeLabel.folder}</MenuItem>}
+                {validScope && initialFolder && initialFolder !== currentFolder && <MenuItem value="initial">{scopeLabel.initial}</MenuItem>}
+                <MenuItem value="term">{scopeLabel.term}</MenuItem>
+                <MenuItem value="all">{scopeLabel.all}</MenuItem>
+                <MenuItem value="custom">{scopeLabel.custom}</MenuItem>
+              </TextField>
               {scope === "custom" && (
                 <Stack>
                   <Stack role="group" aria-label="选择课程" sx={{ maxHeight: 220, overflow: "auto", px: 1 }}>
@@ -235,8 +354,20 @@ export default function FileSyncDialog({
                     onChange={(_, checked) => setIncludeMyFiles(checked)} />} />
                 </Stack>
               )}
-              <Box sx={{ p: 1.5, border: 1, borderColor: "divider", borderRadius: 1 }}>
-                <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>{targetPath || "正在读取同步目录…"}</Typography>
+              <Box role="group" aria-label="同步目录预览" sx={{ p: 1.5, border: 1, borderColor: "divider", borderRadius: 1 }}>
+                <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>
+                  {singleScope ? (
+                    targets ? (target === "local" ? targets.localDir : "交大云盘 / " + targets.cloudDir) : "正在读取同步目录…"
+                  ) : selectedCourses.length === 0 && includePersonalFiles ? (
+                    multiRoot + " / 我的Canvas文件"
+                  ) : (
+                    <>
+                      {multiRoot}{" / "}
+                      {sharedTerm ? safeFileSegment(sharedTerm) : <Box component="span" sx={placeholderSx}>{"<学期>"}</Box>}
+                      {" / "}<Box component="span" sx={placeholderSx}>{"<课程名>"}</Box>{target === "local" && " / 课件"}
+                    </>
+                  )}
+                </Typography>
                 {singleScope && target === "local" && (
                   <Typography variant="caption" color="text.secondary">下载根目录可在「设置」中修改</Typography>
                 )}
@@ -253,15 +384,18 @@ export default function FileSyncDialog({
               <FormControlLabel label="Office 文档自动转为 PDF" control={<Checkbox size="small" checked={convertPdf}
                 onChange={(_, checked) => setConvertPdf(checked)} />} />
             </>
-          ) : (
+          ) : step === 1 ? (
             <>
-              <Stack direction="row" alignItems="center" justifyContent="space-between" gap={1}
-                sx={{ px: 1.5, py: 0.75, bgcolor: "action.hover", borderRadius: 1 }}>
-                <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>
-                  目标：{targetLabel} · 范围：{scopeSummary} · 格式：{convertPdf ? "Office 转 PDF" : "原文件"}
-                  {target === "cloud" && " · 更新方式：" + cloudStrategies[cloudStrategy]}
-                </Typography>
-                <Button size="small" sx={{ flexShrink: 0 }} onClick={backToConfig}>修改配置</Button>
+              <Stack role="group" aria-label="同步配置" direction="row" flexWrap="wrap" useFlexGap gap={0.75}>
+                <Chip size="small" variant="outlined" icon={target === "local" ? <ComputerRoundedIcon /> : <CloudRoundedIcon />}
+                  label={targetLabel} />
+                <Chip size="small" variant="outlined" icon={singleScope ? <FolderOpenRoundedIcon /> : <SchoolRoundedIcon />}
+                  label={scopeSummary} />
+                <Chip size="small" variant="outlined" color={convertPdf ? "primary" : "default"}
+                  icon={convertPdf ? <PictureAsPdfRoundedIcon /> : <DescriptionRoundedIcon />}
+                  label={convertPdf ? "Office 转 PDF" : "保持原文件"} />
+                {target === "cloud" && <Chip size="small" variant="outlined" icon={<CloudSyncRoundedIcon />}
+                  label={cloudStrategy === "overwrite" ? "覆盖更新" : cloudStrategies.rename} />}
               </Stack>
               {busy && (
                 <Stack spacing={0.75} role="status">
@@ -353,29 +487,87 @@ export default function FileSyncDialog({
                 );
               })}
             </>
+          ) : (
+            <>
+              {active ? (
+                <Alert severity="info">同步正在后台执行，你可以随时安全关闭此窗口或切换到其他页面，后续可在页面底部的「文件任务」中查看进度。</Alert>
+              ) : failedTasks.length > 0 ? (
+                <Alert severity="warning">同步已结束：成功 {succeededCount} 项，失败 {failedTasks.length} 项。</Alert>
+              ) : (
+                <Alert severity="success">同步已完成（共完成 {succeededCount} 项）。</Alert>
+              )}
+              <Stack spacing={0.75}>
+                <Stack direction="row" alignItems="baseline" flexWrap="wrap" useFlexGap gap={1}>
+                  <Typography variant="body2" fontWeight={600}>已完成 {completed} / {runTasks.length}</Typography>
+                  <Typography variant="caption" color="text.secondary">
+                    运行中 {runningTasks.length} · 排队 {queuedTasks.length} · 失败 {failedTasks.length}
+                    {removedCount > 0 && " · 已移除 " + removedCount}
+                  </Typography>
+                  <Typography variant="body2" fontWeight={600} sx={{ ml: "auto", fontVariantNumeric: "tabular-nums" }}>
+                    {Math.round(percent)}%
+                  </Typography>
+                </Stack>
+                <LinearProgress aria-label="同步总进度" variant="determinate" value={percent} />
+              </Stack>
+              {runTasks.length > 0 && (
+                <Box component="ul" aria-label="本次同步任务"
+                  sx={{ listStyle: "none", m: 0, p: 0, maxHeight: 280, overflow: "auto", border: 1, borderColor: "divider", borderRadius: 1 }}>
+                  {runTasks.map((task) => <SyncTaskRow key={task.id} task={task} showContext={!singleScope} />)}
+                </Box>
+              )}
+            </>
           )}
         </Stack>
       </DialogContent>
       <DialogActions sx={{ flexWrap: "wrap" }}>
-        {step === 1 && result && (
-          <Typography variant="body2" sx={{ mr: "auto", ml: 1 }}>
-            {actionCount} 项操作 · 传输 {formatSize(bytes)}{deleteCount > 0 && " · 删除 " + deleteCount + " 个本地文件"}
-          </Typography>
-        )}
-        <Button onClick={cancel}>取消</Button>
-        {step === 0 ? (
-          <Button variant="contained" endIcon={<ArrowForwardRoundedIcon />} disabled={!canScan} onClick={() => void scan()}>
-            下一步：检查差异
-          </Button>
-        ) : (
+        {step === 0 && (
           <>
+            <Button onClick={cancel}>取消</Button>
+            <Button variant="contained" endIcon={<ArrowForwardRoundedIcon />} disabled={!canScan} onClick={() => void scan()}>
+              下一步：检查差异
+            </Button>
+          </>
+        )}
+        {step === 1 && (
+          <>
+            {result && (
+              <Typography variant="body2" sx={{ mr: "auto", ml: 1 }}>
+                {actionCount} 项操作 · 传输 {formatSize(bytes)}{deleteCount > 0 && " · 删除 " + deleteCount + " 个本地文件"}
+              </Typography>
+            )}
+            <Button onClick={cancel}>取消</Button>
             <Button startIcon={<ArrowBackRoundedIcon />} onClick={backToConfig}>上一步</Button>
-            <Button variant="contained" disabled={!result || !actionCount || busy}
-              onClick={() => { if (result) start(selections, result.account); }}>
+            <Button variant="contained" disabled={!result || !actionCount || busy} onClick={() => {
+              if (!result) return;
+              setRunTaskIds([...new Set(start(selections, result.account))]);
+              setStep(2);
+            }}>
               {actionCount ? "开始同步（" + actionCount + "）" : "开始同步"}
             </Button>
           </>
         )}
+        {step === 2 && (active ? (
+          <>
+            {queuedTasks.length > 0 && (
+              <Button size="small" sx={{ mr: "auto" }} onClick={() => queuedTasks.forEach(({ id }) => taskManager.cancel(id))}>
+                取消排队中任务
+              </Button>
+            )}
+            <Button variant="contained" onClick={cancel}>后台运行并关闭</Button>
+          </>
+        ) : (
+          <>
+            {singlePlan && openTargetDir && (
+              <Button size="small" sx={{ mr: "auto" }} onClick={() => openTargetDir(singlePlan.targetDir, folderPrefix)}>
+                {target === "local" ? "打开本地目录" : "打开交大云盘"}
+              </Button>
+            )}
+            {failedTasks.length > 0 && (
+              <Button onClick={() => failedTasks.forEach(({ id }) => taskManager.retry(id))}>重试失败项</Button>
+            )}
+            <Button variant="contained" onClick={cancel}>完成</Button>
+          </>
+        ))}
       </DialogActions>
     </Dialog>
   );

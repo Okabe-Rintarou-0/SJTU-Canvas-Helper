@@ -79,6 +79,7 @@ import { useReferenceLocation } from "../lib/agent_reference_location";
 import { positiveReferenceId } from "../lib/agent_references";
 import {
   useBaseURL,
+  useConfigSelector,
   useCourses,
   useExternalFiles,
   usePreview,
@@ -285,6 +286,7 @@ export default function FilesPage() {
   const fileTasks = tasks.filter((task) => task.source === "files");
   const standaloneTasks = fileTasks.filter((task) => task.kind === "sync" || task.kind === "pdf-merge" || task.kind === "pdf-save");
   const baseURL = useBaseURL();
+  const savePath = useConfigSelector((state) => state.config.data?.save_path);
   const externalFiles = useExternalFiles(section === COURSE_FILES && showExternal ? selectedCourseId : -1);
 
   const notify = (message: string, severity: SnackSeverity = "info") => {
@@ -483,8 +485,10 @@ export default function FilesPage() {
     notify(String(error), "error");
   }
 
-  function openDirectory(folder = currentRelative) {
-    void invoke("open_sync_target_dir", { course: selectedDownloadCourse, folderPath: folder }).catch(reportError);
+  function openDirectory(folder = currentRelative, targetDir?: string) {
+    void invoke("open_sync_target_dir", {
+      course: selectedDownloadCourse, folderPath: folder, ...(targetDir && { targetDir }),
+    }).catch(reportError);
   }
 
   function fileLink(file: File) {
@@ -548,7 +552,7 @@ export default function FilesPage() {
     const path = destination.savePath ?? legacyPath ?? joinCloudPath(root ?? scope, folder, safeFileSegment(name));
     const outputLock = "file-output:" + path.replace(/\\/g, "/").replace(/\/+/g, "/").toLowerCase();
     const command = "download_" + (course ? "course" : "my") + "_file" + (outputFormat === "pdf" ? "_as_pdf" : "");
-    enqueueTask({
+    const id = enqueueTask({
       id: JSON.stringify(["download", account, scope, file.uuid, outputFormat, path, destination.keepBoth]),
       name, source: "files", kind: sync ? "sync" : outputFormat === "pdf" ? "conversion" : "file",
       context: course?.name ?? "我的 Canvas 文件", outputPath: path,
@@ -565,6 +569,7 @@ export default function FilesPage() {
         setOpen(() => invoke("open_local_path", { path: saved }));
       },
     });
+    return [id];
   }
 
   function enqueueUpload(file: File, outputFormat: FileOutputFormat = "original", options: {
@@ -572,40 +577,40 @@ export default function FilesPage() {
   } = {}, syncScope?: { course?: Course; account: string }) {
     const rootDir = options.root ?? targets?.cloudDir;
     const account = syncScope?.account ?? targets?.account;
-    if (rootDir === undefined || account === undefined) return;
+    if (rootDir === undefined || account === undefined) return [];
     const course = syncScope ? syncScope.course : selectedDownloadCourse;
     const folder = options.folder ?? relativeFolder(file);
     const syncRecord = { course, rootDir, relativeFolder: folder, account };
-    enqueueTask(createCloudUploadTask(file, outputFormat, joinCloudPath(rootDir, folder), course?.name ?? "我的 Canvas 文件", {
+    const id = enqueueTask(createCloudUploadTask(file, outputFormat, joinCloudPath(rootDir, folder), course?.name ?? "我的 Canvas 文件", {
       conflictStrategy: options.strategy ?? targets?.settings.cloudConflictStrategy, syncRecord, overrideName: options.overrideName, sync: options.sync,
     }));
+    return [id];
   }
 
   function queueSync(selection: SyncSelection, scope: { course?: Course; account: string }) {
-    for (const { item, resolution } of selection.items) {
+    const ids = selection.items.flatMap(({ item, resolution }) => {
       if (selection.target === "local") {
-        enqueueDownload(item.file, item.outputFormat, item.relativeFolder, {
+        return enqueueDownload(item.file, item.outputFormat, item.relativeFolder, {
           targetDir: selection.targetDir, overrideName: item.outputName, keepBoth: resolution === "keep", legacyPath: item.legacyPath, sync: true,
         }, scope);
-      } else {
-        enqueueUpload(item.file, item.outputFormat, {
-          root: selection.targetDir, folder: item.relativeFolder, strategy: resolution === "keep" ? "rename" : "overwrite",
-          overrideName: item.outputName, sync: true,
-        }, scope);
       }
-    }
+      return enqueueUpload(item.file, item.outputFormat, {
+        root: selection.targetDir, folder: item.relativeFolder, strategy: resolution === "keep" ? "rename" : "overwrite",
+        overrideName: item.outputName, sync: true,
+      }, scope);
+    });
     if (selection.removed.length) {
-      enqueueTask({
+      ids.push(enqueueTask({
         id: "sync-delete:" + crypto.randomUUID(), name: "删除 " + selection.removed.length + " 个本地文件",
         kind: "sync", source: "files", locks: ["local-file-sync"], stage: "正在核对并删除文件",
         run: () => invoke("delete_sync_local_files", { ...scope, files: selection.removed }),
-      });
+      }));
     }
+    return ids;
   }
 
   function startSync(scopes: GlobalSyncSelection[], account: string) {
-    for (const { course, selection } of scopes) queueSync(selection, { course, account });
-    setSyncDialog(null);
+    return scopes.flatMap(({ course, selection }) => queueSync(selection, { course, account }));
   }
 
   const batchFiles = useMemo(() => {
@@ -711,8 +716,10 @@ export default function FilesPage() {
 
       {syncDialog && (
         <FileSyncDialog course={selectedDownloadCourse} courses={courses.data} validScope={validScope}
-          currentFolder={currentRelative} initialFolder={syncDialog.folder} targets={targets}
-          changeCloudStrategy={changeCloudStrategy} close={() => setSyncDialog(null)} start={startSync} />
+          currentFolder={currentRelative} initialFolder={syncDialog.folder} targets={targets} savePath={savePath}
+          changeCloudStrategy={changeCloudStrategy} close={() => setSyncDialog(null)} start={startSync}
+          openLocalDir={(root, folder) => openDirectory(folder, root)}
+          openCloudDir={(root, folder) => void openCloudFolder(joinCloudPath(root, folder), true).catch(reportError)} />
       )}
       {uploadDialog && targets && (
         <JBoxUploadDialog

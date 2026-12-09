@@ -4,7 +4,10 @@ import { relaunch } from '@tauri-apps/plugin-process';
 import { check } from "@tauri-apps/plugin-updater";
 import dayjs, { Dayjs } from "dayjs";
 import { toUint8Array } from "js-base64";
-import { FileIcon, defaultStyles, type DefaultExtensionType } from "react-file-icon";
+import {
+  File as FileGlyph, FileArchive, FileCode, FileImage, FileSpreadsheet, FileText, FileVideoCamera,
+  FileVolume, Presentation,
+} from "lucide-react";
 import { getConfig } from "./config";
 import {
   Assignment,
@@ -193,24 +196,35 @@ export function assignmentNotNeedSubmit(assignment: Assignment) {
   );
 }
 
-const fileIconStyleAliases = new Map<string, DefaultExtensionType>([
-  ["7z", "7zip"], ["ipynb", "json"], ["tsx", "ts"],
-]);
+const fileIconCategories = [
+  { Icon: FileText, color: "#dc2626", extensions: ["pdf"] },
+  { Icon: FileText, color: "#2563eb", extensions: ["doc", "docx", "rtf", "odt", "wps"] },
+  { Icon: Presentation, color: "#ea580c", extensions: ["ppt", "pptx", "key", "odp", "dps"] },
+  { Icon: FileSpreadsheet, color: "#16a34a", extensions: ["xls", "xlsx", "csv", "ods", "et"] },
+  {
+    Icon: FileCode, color: "#4f46e5",
+    extensions: ["py", "js", "jsx", "ts", "tsx", "c", "cc", "cpp", "h", "hpp", "rs", "go", "java",
+      "kt", "swift", "sh", "bash", "sql", "html", "css", "scss", "xml", "yaml", "yml", "toml", "ini",
+      "ipynb", "tex", "m", "r", "vue", "php", "rb", "json"],
+  },
+  { Icon: FileText, color: "#64748b", extensions: ["md", "txt", "log"] },
+  { Icon: FileArchive, color: "#a16207", extensions: ["zip", "7z", "rar", "tar", "gz", "bz2", "xz"] },
+  { Icon: FileImage, color: "#0891b2", mime: "image", extensions: ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "heic"] },
+  { Icon: FileVideoCamera, color: "#7c3aed", mime: "video", extensions: ["mp4", "mov", "mkv", "avi", "flv", "webm", "m4v"] },
+  { Icon: FileVolume, color: "#0f766e", mime: "audio", extensions: ["mp3", "wav", "flac", "aac", "ogg", "m4a"] },
+];
 
-const mimeIconStyles = new Map<string, DefaultExtensionType>([
-  ["audio", "mp3"], ["image", "png"], ["video", "mp4"], ["zip", "zip"],
-]);
-
-function renderFileIcon(file: FileModel, width: number) {
-  const name = (file.display_name || file.filename).toLowerCase();
+function renderFileIcon(file: FileModel, size: number) {
+  const name = (file.display_name || file.filename || "").toLowerCase();
   const dot = name.lastIndexOf(".");
   const extension = dot > 0 ? name.slice(dot + 1) : "";
-  const style = Object.prototype.hasOwnProperty.call(defaultStyles, extension)
-    ? extension as DefaultExtensionType
-    : fileIconStyleAliases.get(extension) ?? mimeIconStyles.get(file.mime_class?.split("/")[0]) ?? "txt";
+  const { Icon, color } = fileIconCategories.find((category) => category.extensions.includes(extension))
+    ?? fileIconCategories.find(({ mime }) => mime && file.mime_class?.startsWith(mime))
+    ?? { Icon: FileGlyph, color: "#64748b" };
+
   return (
-    <Box aria-hidden="true" sx={{ width, flexShrink: 0, display: "inline-flex", "& svg": { width: "100%", height: "auto", display: "block" } }}>
-      <FileIcon {...defaultStyles[style]} extension={extension.length <= 5 ? extension : undefined} />
+    <Box component="span" sx={{ width: size, height: size, flexShrink: 0, display: "inline-flex", verticalAlign: "middle" }}>
+      <Icon size={size} color={color} strokeWidth={1.75} aria-hidden="true" />
     </Box>
   );
 }
