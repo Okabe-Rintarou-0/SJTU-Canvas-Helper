@@ -23,7 +23,7 @@ export default function ImageRenderer({
 }: DocRendererProps) {
     if (!currentDocument) return null;
 
-    const raw = currentDocument.fileData as string | undefined;
+    const raw = typeof currentDocument.fileData === "string" ? currentDocument.fileData : undefined;
     const base64 = raw?.startsWith("data:")
         ? raw
         : prefixMap[currentDocument.fileType ?? ""] + getBase64Data(raw);
@@ -38,7 +38,7 @@ export default function ImageRenderer({
         >
             <Box
                 component="img"
-                src={base64}
+                src={raw === undefined ? currentDocument.uri : base64}
                 alt={currentDocument.fileName ?? "preview"}
                 sx={{
                     maxWidth: "100%",

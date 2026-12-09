@@ -27,6 +27,11 @@ export interface ScopedFile {
   relativeFolder: string;
 }
 
+export interface SyncPlanSelection {
+  files: ScopedFile[];
+  folders: string[];
+}
+
 export interface SyncPlanItem extends ScopedFile {
   outputFormat: FileOutputFormat;
   outputName: string;
@@ -90,6 +95,7 @@ export interface LocalFormatStatus {
   status: "synced" | "remote_updated" | "local_modified" | "conflict";
   path: string;
   legacy: boolean;
+  previewCached?: boolean;
 }
 
 export interface CloudFormatStatus {

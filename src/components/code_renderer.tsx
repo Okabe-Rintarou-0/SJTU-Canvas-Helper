@@ -1,3 +1,4 @@
+import { decodePreviewText } from "./preview_file_loader";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import CodeRoundedIcon from "@mui/icons-material/CodeRounded";
 import KeyboardArrowDownRoundedIcon from "@mui/icons-material/KeyboardArrowDownRounded";
@@ -93,7 +94,10 @@ export default function CodeRenderer({
   const lineHeight = 21;
 
   const data = useMemo(
-    () => currentDocument?.fileData != null ? decodeBase64Data(currentDocument.fileData as string) : "",
+    () => {
+      const data = currentDocument?.fileData;
+      return data instanceof ArrayBuffer ? decodePreviewText(data) : decodeBase64Data(data as string);
+    },
     [currentDocument?.fileData]
   );
 

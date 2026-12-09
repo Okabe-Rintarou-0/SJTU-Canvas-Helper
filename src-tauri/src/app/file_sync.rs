@@ -78,8 +78,16 @@ pub struct SyncPlanRequest {
     pub target: SyncTarget,
     pub folder_prefix: Option<String>,
     pub target_dir: Option<String>,
+    pub selection: Option<SyncPlanSelection>,
     #[serde(default)]
     pub output_format: Option<OutputFormat>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPlanSelection {
+    files: Vec<ScopedFile>,
+    folders: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -195,6 +203,7 @@ struct LocalFormatStatus {
     status: &'static str,
     path: String,
     legacy: bool,
+    preview_cached: bool,
 }
 
 #[derive(Serialize)]
@@ -488,7 +497,10 @@ fn millis(time: &str) -> Option<i64> {
 }
 
 fn local_fingerprint(path: &Path) -> Option<Fingerprint> {
-    let meta = fs::metadata(path).ok()?;
+    fingerprint_from_metadata(&fs::metadata(path).ok()?)
+}
+
+fn fingerprint_from_metadata(meta: &fs::Metadata) -> Option<Fingerprint> {
     if !meta.is_file() {
         return None;
     }
@@ -505,6 +517,39 @@ fn local_fingerprint(path: &Path) -> Option<Fingerprint> {
         mtime_ms,
         crc64: None,
     })
+}
+
+fn recorded_local_path(root: &Path, legacy: Option<(&Path, &Course)>, record: &ManifestFile) -> Result<PathBuf> {
+    if let Some(path) = record.explicit_path.as_deref() {
+        return absolute(path);
+    }
+    local_path(root, legacy, &record.relative_folder, &record.output_name)
+}
+
+fn clean_preview_fingerprint(saved: &Fingerprint, current: &Fingerprint) -> bool {
+    use crate::client::basic::PREVIEW_FILE_LIMIT;
+    saved.size.is_some_and(|size| size <= PREVIEW_FILE_LIMIT as u64)
+        && saved.mtime_ms.is_some()
+        && saved == current
+}
+
+fn read_clean_preview(path: &Path, saved: &Fingerprint) -> Result<Vec<u8>> {
+    use crate::client::basic::PREVIEW_FILE_LIMIT;
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let is_clean = |file: &fs::File| -> Result<bool> {
+        Ok(fingerprint_from_metadata(&file.metadata()?)
+            .is_some_and(|current| clean_preview_fingerprint(saved, &current)))
+    };
+    if !is_clean(&file)? {
+        return Err(invalid("本地文件已更改或超出预览大小限制"));
+    }
+    let mut bytes = Vec::with_capacity(saved.size.unwrap_or(0) as usize);
+    (&mut file).take(PREVIEW_FILE_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+    if Some(bytes.len() as u64) != saved.size || !is_clean(&file)? {
+        return Err(invalid("读取期间本地文件已更改"));
+    }
+    Ok(bytes)
 }
 
 fn target_changed(previous: &Fingerprint, current: &Fingerprint) -> bool {
@@ -826,6 +871,7 @@ impl App {
                 target: SyncTarget::Local,
                 folder_prefix: None,
                 target_dir: None,
+                selection: None,
                 output_format: Some(OutputFormat::Original),
             })
             .await?;
@@ -859,7 +905,7 @@ impl App {
                 let label = course.as_ref().map_or_else(|| MY_FILES.into(), |course| course.name.clone());
                 let store = SyncStore { scope: scope_key.clone(), ..store.clone() };
                 let result = self.plan_with_store(SyncPlanRequest {
-                    course: course.clone(), target, folder_prefix: None, target_dir: None, output_format,
+                    course: course.clone(), target, folder_prefix: None, target_dir: None, selection: None, output_format,
                 }, &store).await;
                 let (plan, error) = match result {
                     Ok(plan) => (Some(plan), None),
@@ -902,10 +948,35 @@ impl App {
         let files = self
             .scoped_files(course.map(|course| course.id), &store.token)
             .await?;
-        let entries: Vec<_> = files
-            .into_iter()
-            .filter(|entry| in_scope(&entry.relative_folder, &prefix))
-            .collect();
+        let scoped = request.selection.is_some();
+        let entries = if let Some(selection) = request.selection {
+            let folders = selection.folders.iter().map(|folder| normalized_folder(folder))
+                .collect::<Result<Vec<_>>>()?;
+            let mut selected: HashMap<_, _> = selection.files.into_iter()
+                .map(|entry| ((entry.file.id, entry.file.uuid.clone()), entry))
+                .collect();
+            let mut entries: Vec<_> = files.into_iter().filter(|entry| {
+                in_scope(&entry.relative_folder, &prefix) &&
+                    (selected.remove(&(entry.file.id, entry.file.uuid.clone())).is_some() ||
+                        folders.iter().any(|folder| in_scope(&entry.relative_folder, folder)))
+            }).collect();
+            for (_, mut entry) in selected {
+                entry.relative_folder = normalized_folder(&entry.relative_folder)?;
+                if !in_scope(&entry.relative_folder, &prefix) {
+                    continue;
+                }
+                // Keep explicitly selected external files. A missing Canvas file is shown as unavailable.
+                if entry.file.folder_id > 0 {
+                    entry.file.url.clear();
+                }
+                entries.push(entry);
+            }
+            entries.sort_by(|a, b| (&a.relative_folder, file_name(&a.file), a.file.id)
+                .cmp(&(&b.relative_folder, file_name(&b.file), b.file.id)));
+            entries
+        } else {
+            files.into_iter().filter(|entry| in_scope(&entry.relative_folder, &prefix)).collect()
+        };
         let remote: HashSet<_> = entries.iter().map(|entry| entry.file.id).collect();
         let cloud = if target == SyncTarget::Cloud {
             let dirs: BTreeSet<_> = entries
@@ -996,7 +1067,7 @@ impl App {
             });
         }
         let mut remote_removed = Vec::new();
-        if target == SyncTarget::Local {
+        if target == SyncTarget::Local && !scoped {
             for (key, record) in manifest {
                 if record.external
                     || remote.contains(&record.file_id)
@@ -1193,12 +1264,36 @@ impl App {
             .filter(|_| same_local_path(&root, Path::new(&targets.local_dir)))
             .map(|course| (store.save_dir.as_path(), course));
         let path = local_path(&root, legacy, folder, name)?;
-        let path = if reveal {
-            path.parent().ok_or_else(|| invalid("找不到所在目录"))?
+        let path = display_path(&path);
+        if reveal {
+            self.reveal_local_path(&path).await
         } else {
-            &path
-        };
-        self.open_local_path(&display_path(path))
+            self.open_local_path(&path)
+        }
+    }
+
+    pub async fn read_synced_file_preview(
+        &self,
+        course: Option<&Course>,
+        file: &File,
+        format: OutputFormat,
+        convert: bool,
+    ) -> Result<Vec<u8>> {
+        let store = self.sync_store(course, None).await?;
+        let targets = store.targets(course, store.settings().await?);
+        let root = absolute(&targets.local_dir)?;
+        let manifest = store.manifest(SyncTarget::Local, &targets.local_dir).await?;
+        let record = manifest.get(&file_key(file.id, &file.uuid, format, file.folder_id <= 0))
+            .filter(|record| !record.remote_changed(file))
+            .ok_or_else(|| invalid("文件没有可用的本地缓存"))?;
+        let legacy = course.map(|course| (store.save_dir.as_path(), course));
+        let path = recorded_local_path(&root, legacy, record)?;
+        let fingerprint = record.fingerprint.clone();
+        let bytes = tokio::task::spawn_blocking(move || read_clean_preview(&path, &fingerprint)).await??;
+        if convert && format == OutputFormat::Original {
+            return Self::convert_preview_bytes(&file.display_name, bytes).await;
+        }
+        Ok(bytes)
     }
 
     pub async fn inspect_files_local_status(
@@ -1262,7 +1357,11 @@ impl App {
                         }
                         (entry.relative_folder.as_str(), name)
                     };
-                    let path = local_path(&root, legacy, folder, &name)?;
+                    let path = if let Some(record) = record {
+                        recorded_local_path(&root, legacy, record)?
+                    } else {
+                        local_path(&root, legacy, folder, &name)?
+                    };
                     let Some(fingerprint) = local_fingerprint(&path) else {
                         continue;
                     };
@@ -1279,6 +1378,9 @@ impl App {
                     local_formats.push(LocalFormatStatus {
                         format,
                         status: local_format_status(&file, format, record, &fingerprint),
+                        preview_cached: record.is_some_and(|record| {
+                            !record.remote_changed(&file) && clean_preview_fingerprint(&record.fingerprint, &fingerprint)
+                        }),
                         path: display_path(&path),
                         legacy: !path.starts_with(&root),
                     });
@@ -1527,6 +1629,23 @@ mod tests {
             parent_folder_id,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn preview_rechecks_the_sync_fingerprint_before_reading() {
+        let temp = Fixture::new();
+        let path = temp.0.join("课件.pdf");
+        fs::write(&path, b"original").unwrap();
+        let saved = local_fingerprint(&path).unwrap();
+        assert_eq!(read_clean_preview(&path, &saved).unwrap(), b"original");
+
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)).unwrap();
+        assert!(read_clean_preview(&path, &saved).is_err());
+
+        file.set_len(crate::client::basic::PREVIEW_FILE_LIMIT as u64 + 1).unwrap();
+        let too_large = local_fingerprint(&path).unwrap();
+        assert!(read_clean_preview(&path, &too_large).is_err());
     }
 
     #[test]
@@ -1889,7 +2008,7 @@ mod tests {
             ("/api/v1/courses/1/folders", json!(folders)),
             (
                 "/api/v1/courses/1/files",
-                json!([updated, conflict, current.clone(), missing, locked, office]),
+                json!([updated, conflict, current.clone(), sibling, missing.clone(), locked, office.clone()]),
             ),
         ] {
             server
@@ -1912,6 +2031,7 @@ mod tests {
                     target: SyncTarget::Local,
                     folder_prefix: Some("讲义".into()),
                     target_dir: None,
+                    selection: None,
                     output_format: Some(OutputFormat::Original),
                 },
                 &store,
@@ -1943,6 +2063,35 @@ mod tests {
         assert_eq!(plan.remote_removed[0].name, "旧课件.pdf");
         assert!(Path::new(&plan.remote_removed[0].path).is_file());
 
+        let selected = app.plan_with_store(SyncPlanRequest {
+            course: Some(course.clone()),
+            target: SyncTarget::Local,
+            folder_prefix: None,
+            target_dir: None,
+            selection: Some(SyncPlanSelection {
+                files: vec![
+                    ScopedFile { file: missing, relative_folder: "讲义/实验".into() },
+                    ScopedFile { file: office, relative_folder: "讲义旧版".into() },
+                ],
+                folders: vec!["讲义".into()],
+            }),
+            output_format: Some(OutputFormat::Pdf),
+        }, &store).await.unwrap();
+        assert_eq!(
+            selected.items.iter().map(|item| item.entry.file.id).collect::<BTreeSet<_>>(),
+            BTreeSet::from([1, 2, 3, 6, 7, 8]),
+        );
+        assert!(selected.remote_removed.is_empty());
+        assert!(Path::new(&plan.remote_removed[0].path).is_file());
+        for item in &selected.items {
+            if item.entry.file.id == 8 {
+                assert_eq!(item.output_format, OutputFormat::Pdf);
+                assert_eq!(item.output_name, "幻灯片.pdf");
+            } else {
+                assert_eq!(item.output_format, OutputFormat::Original);
+            }
+        }
+
         for endpoint in ["/api/v1/courses/2/folders", "/api/v1/courses/2/files"] {
             server.mock_async(|when, then| {
                 when.method(GET).path(endpoint);
@@ -1961,6 +2110,7 @@ mod tests {
             target: SyncTarget::Local,
             folder_prefix: None,
             target_dir: None,
+            selection: None,
             output_format: None,
         }, &store).await.unwrap();
         let office_item = local.items.iter().find(|item| item.entry.file.id == 8).unwrap();

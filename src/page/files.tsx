@@ -8,13 +8,12 @@ import { useLegacyTasks, useTasks } from "../lib/task_hooks";
 import { enqueuePDFMerge } from "../lib/pdf_tasks";
 import TaskItem from "../components/task_item";
 import { invoke } from "@tauri-apps/api/core";
-import { open, save } from "@tauri-apps/plugin-dialog";
+import { save } from "@tauri-apps/plugin-dialog";
 import { open as openExternal } from "@tauri-apps/plugin-shell";
 import FileSyncDialog from "../components/file_sync_dialog";
 import JBoxUploadDialog, { type JBoxUploadConfirmation } from "../components/jbox_upload_dialog";
 import { WorkspaceHero } from "../components/workspace_hero";
-import { joinCloudPath, safeFileSegment, type GlobalSyncSelection, type LocalFileStatus, type ScopedFile, type SyncSelection, type CloudConflictStrategy, type SyncTargets } from "../lib/file_sync";
-import ArrowDropDownRoundedIcon from "@mui/icons-material/ArrowDropDownRounded";
+import { joinCloudPath, safeFileSegment, type GlobalSyncSelection, type LocalFileStatus, type ScopedFile, type SyncSelection, type SyncPlanSelection, type CloudConflictStrategy, type SyncTargets } from "../lib/file_sync";
 import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
 import CloudDoneRoundedIcon from "@mui/icons-material/CloudDoneRounded";
 import CloudRoundedIcon from "@mui/icons-material/CloudRounded";
@@ -40,8 +39,6 @@ import {
   IconButton,
   InputAdornment,
   Link as MuiLink,
-  Menu,
-  MenuItem,
   Skeleton,
   Stack,
   Table,
@@ -62,6 +59,7 @@ import { useInRouterContext, useSearchParams } from "react-router-dom";
 import {
   lazy,
   Suspense,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -137,13 +135,6 @@ const entryLinkSx = {
   cursor: "pointer",
   p: 0,
 } as const;
-
-function parentLocalDir(path: string) {
-  const separator = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
-  if (separator < 0) return undefined;
-  const parent = path.slice(0, separator);
-  return separator === 0 || /^[a-z]:$/i.test(parent) ? path.slice(0, separator + 1) : parent;
-}
 
 function modificationDate(entry: Entry) {
   if (isFile(entry) && entry.modified_at && Number.isFinite(Date.parse(entry.modified_at))) {
@@ -286,8 +277,8 @@ export default function FilesPage() {
   const [loadingEntries, setLoadingEntries] = useState(false);
   const operating = loadingFolders || loadingEntries;
   const [currentFolderId, setCurrentFolderId] = useState(0);
-  const [syncDialog, setSyncDialog] = useState<{ folder?: string } | null>(null);
-  const [uploadDialog, setUploadDialog] = useState<{ files: File[]; batch: boolean } | null>(null);
+  const [syncDialog, setSyncDialog] = useState<{ folder?: string; selection?: SyncPlanSelection } | null>(null);
+  const [uploadDialog, setUploadDialog] = useState<File | null>(null);
   const [targetState, setTargetState] = useState<{ scope: string; value: SyncTargets }>();
   const [selectedFolderIds, setSelectedFolderIds] = useState<number[]>([]);
   const [searchTree, setSearchTree] = useState(false);
@@ -299,7 +290,6 @@ export default function FilesPage() {
   const [keyword, setKeyword] = useState<string>("");
   const [openFileOrderSelectModal, setOpenFileOrderSelectModal] =
     useState<boolean>(false);
-  const [downloadMenuAnchor, setDownloadMenuAnchor] = useState<HTMLElement | null>(null);
   const [messageApi] = useAppMessage();
   const courses = useCourses();
   const selectedDownloadCourse = section === COURSE_FILES ? courses.data.find((course) => course.id === selectedCourseId) : undefined;
@@ -310,8 +300,15 @@ export default function FilesPage() {
     ...(file.external_type === "File" && { moduleItem: true }),
   });
   const downloadCourse = selectedDownloadCourse ? downloadCourseContext(selectedDownloadCourse) : undefined;
+  const getSyncedSource = useCallback((file: File) => {
+    const formats = localStatuses.get(file.id + ":" + file.uuid)?.localFormats;
+    const original = formats?.find(({ format, status, previewCached }) => format === "original" && status === "synced" && previewCached);
+    const pdf = formats?.find(({ format, status, previewCached }) => format === "pdf" && status === "synced" && previewCached);
+    const cached = /\.(doc|ppt)$/i.test(file.display_name) ? pdf ?? original : original ?? pdf;
+    return cached && { course: selectedDownloadCourse, format: cached.format };
+  }, [localStatuses, selectedDownloadCourse]);
   const { previewer, onHoverEntry, onLeaveEntry, setPreviewEntry, setEntries } =
-    usePreview();
+    usePreview(undefined, undefined, true, getSyncedSource);
   const tasks = useTasks();
   const fileTasks = tasks.filter((task) => task.source === "files");
   const standaloneTasks = fileTasks.filter((task) => task.kind === "sync" || task.kind === "pdf-merge" || task.kind === "pdf-save");
@@ -370,7 +367,6 @@ export default function FilesPage() {
     setTreeError("");
     setLoadingTree(false);
     setLocalStatuses(new Map());
-    setDownloadMenuAnchor(null);
     setAllFolders([]);
     setFiles([]);
     setFolders([]);
@@ -405,7 +401,6 @@ export default function FilesPage() {
     if (folderId === currentFolderId) return;
     setSelectedFiles([]);
     setSelectedFolderIds([]);
-    setDownloadMenuAnchor(null);
     setFiles([]);
     setFolders([]);
     setLoadingEntries(true);
@@ -564,8 +559,7 @@ export default function FilesPage() {
 
   function openLocal(file: File, folder = false) {
     const path = localStatus(file)?.path;
-    const target = folder && path ? parentLocalDir(path) : path;
-    if (target) void invoke("open_local_path", { path: target }).catch(reportError);
+    if (path) void invoke(folder ? "reveal_local_path" : "open_local_path", { path }).catch(reportError);
   }
 
   function enqueueDownload(
@@ -643,21 +637,21 @@ export default function FilesPage() {
     return scopes.flatMap(({ course, selection }) => queueSync(selection, { course, account }));
   }
 
+  const selectedFolderPaths = useMemo(() =>
+    selectedFolderIds.flatMap((id) => relativeFolders.get(id) ?? []), [selectedFolderIds, relativeFolders]);
   const batchFiles = useMemo(() => {
-    if (!selectedFolderIds.length || !treeFiles) return selectedFiles;
-    const prefixes = selectedFolderIds.map((id) => relativeFolders.get(id)).filter((path) => path !== undefined);
+    if (!selectedFolderPaths.length || !treeFiles) return selectedFiles;
     const selected = new Map(selectedFiles.map((file) => [file.uuid, file]));
     for (const { file, relativeFolder } of treeFiles) {
-      if (prefixes.some((prefix) => !prefix || relativeFolder === prefix || relativeFolder.startsWith(prefix + "/"))) selected.set(file.uuid, file);
+      if (selectedFolderPaths.some((prefix) => !prefix || relativeFolder === prefix || relativeFolder.startsWith(prefix + "/"))) selected.set(file.uuid, file);
     }
     return [...selected.values()];
-  }, [selectedFiles, selectedFolderIds, treeFiles, relativeFolders]);
+  }, [selectedFiles, selectedFolderPaths, treeFiles]);
   const supportedMergeFiles = useMemo(() => batchFiles.filter((file) => file.url && isMergableFileType(file.display_name)), [batchFiles]);
   const selectedKeys = new Set(selectedFiles.map((file) => file.key));
   const visibleKeys = new Set(visibleFiles.map((file) => file.key));
   const selectedVisibleCount = visibleFiles.filter((file) => selectedKeys.has(file.key)).length;
   const hiddenSelected = selectedFiles.length - selectedVisibleCount;
-  const transferableFiles = batchFiles.filter((file) => file.url);
   const batchBusy = selectedFolderIds.length > 0 && !treeFiles;
 
   async function prepareDefaultLocalDir(folder: string) {
@@ -673,23 +667,7 @@ export default function FilesPage() {
     }
   }
 
-  async function promptDownloadFiles(
-    files: File[],
-    batch: boolean,
-    outputFormat: FileOutputFormat = "original",
-  ) {
-    if (batch) {
-      const defaultPath = await prepareDefaultLocalDir("");
-      const targetDir = await open({ directory: true, multiple: false, defaultPath });
-      if (typeof targetDir !== "string") return;
-      const targetsToDownload = outputFormat === "pdf" ? files.filter(canConvertFileToPdf) : files;
-      targetsToDownload.forEach((file) =>
-        enqueueDownload(file, outputFormat, relativeFolder(file), { targetDir }),
-      );
-      return;
-    }
-    const file = files[0];
-    if (!file) return;
+  async function promptDownloadFile(file: File) {
     const folder = relativeFolder(file);
     const dir = await prepareDefaultLocalDir(folder);
     const outputName = safeFileSegment(
@@ -713,27 +691,14 @@ export default function FilesPage() {
 
   function confirmCloudUpload(result: JBoxUploadConfirmation) {
     if (!uploadDialog || !targets) return;
-    const { files: targetFiles, batch } = uploadDialog;
+    const file = uploadDialog;
     setUploadDialog(null);
-    for (const file of targetFiles) {
-      const format: FileOutputFormat =
-        result.outputFormat === "pdf" && canConvertFileToPdf(file) ? "pdf" : "original";
-      const folder = batch
-        ? relativeFolder(file)
-        : result.customDir
-          ? ""
-          : relativeFolder(file);
-      const root = batch
-        ? result.targetDir
-        : result.customDir
-          ? result.targetDir
-          : targets.cloudDir;
-      enqueueUpload(file, format, {
-        root,
-        folder,
-        strategy: result.strategy,
-      });
-    }
+    const format = result.outputFormat === "pdf" && canConvertFileToPdf(file) ? "pdf" : "original";
+    enqueueUpload(file, format, {
+      root: result.customDir ? result.targetDir : targets.cloudDir,
+      folder: result.customDir ? "" : relativeFolder(file),
+      strategy: result.strategy,
+    });
   }
 
   return (
@@ -746,20 +711,16 @@ export default function FilesPage() {
 
       {syncDialog && (
         <FileSyncDialog course={selectedDownloadCourse} courses={courses.data} validScope={validScope}
-          currentFolder={currentRelative} initialFolder={syncDialog.folder} targets={targets} savePath={savePath}
+          currentFolder={currentRelative} initialFolder={syncDialog.folder} selection={syncDialog.selection} targets={targets} savePath={savePath}
           changeCloudStrategy={changeCloudStrategy} close={() => setSyncDialog(null)} start={startSync}
           openLocalDir={(root, folder) => openDirectory(folder, root)}
           openCloudDir={(root, folder) => void openCloudFolder(joinCloudPath(root, folder), true).catch(reportError)} />
       )}
       {uploadDialog && targets && (
         <JBoxUploadDialog
-          files={uploadDialog.files}
-          batch={uploadDialog.batch}
-          defaultDir={
-            uploadDialog.batch
-              ? targets.cloudDir
-              : joinCloudPath(targets.cloudDir, relativeFolder(uploadDialog.files[0]))
-          }
+          files={[uploadDialog]}
+          batch={false}
+          defaultDir={joinCloudPath(targets.cloudDir, relativeFolder(uploadDialog))}
           defaultStrategy={targets.settings.cloudConflictStrategy}
           close={() => setUploadDialog(null)}
           confirm={confirmCloudUpload}
@@ -775,19 +736,6 @@ export default function FilesPage() {
         handleCancel={() => setOpenFileOrderSelectModal(false)}
         files={supportedMergeFiles}
       />
-
-      <Menu
-        anchorEl={downloadMenuAnchor}
-        open={Boolean(downloadMenuAnchor)}
-        onClose={() => setDownloadMenuAnchor(null)}
-        anchorOrigin={{ vertical: "bottom", horizontal: "right" }}
-        transformOrigin={{ vertical: "top", horizontal: "right" }}
-      >
-        <MenuItem onClick={() => {
-          setDownloadMenuAnchor(null);
-          void promptDownloadFiles(transferableFiles, true, "pdf").catch(reportError);
-        }}>Office 转 PDF 下载</MenuItem>
-      </Menu>
 
       <Stack spacing={2} sx={{ width: "100%" }}>
         <WorkspaceHero
@@ -1043,11 +991,11 @@ export default function FilesPage() {
                               >
                                 {file.url && <>
                                   <Button size="small" aria-label="下载" title="下载" sx={fileActionSx}
-                                    startIcon={<DownloadRoundedIcon />} onClick={() => void promptDownloadFiles([file], false).catch(reportError)}>
+                                    startIcon={<DownloadRoundedIcon />} onClick={() => void promptDownloadFile(file).catch(reportError)}>
                                     <Box component="span" sx={fileActionLabelSx}>下载</Box>
                                   </Button>
                                   <Button size="small" aria-label="上传云盘" title="上传云盘" sx={fileActionSx} disabled={!targets}
-                                    startIcon={<UploadFileRoundedIcon />} onClick={() => setUploadDialog({ files: [file], batch: false })}>
+                                    startIcon={<UploadFileRoundedIcon />} onClick={() => setUploadDialog(file)}>
                                     <Box component="span" sx={fileActionLabelSx}>上传云盘</Box>
                                   </Button>
                                 </>}
@@ -1154,23 +1102,17 @@ export default function FilesPage() {
                 >
                   <Box sx={{ flex: "1 0 auto" }}>
                     <Typography variant="body2">
-                      {batchBusy ? (treeError ? "无法读取所选目录" : "正在读取所选目录…") :
-                        "已选 " + batchFiles.length + " 个文件" + (selectedFolderIds.length ? " · " + selectedFolderIds.length + " 个目录" : "")}
+                      已选 {selectedFiles.length} 个文件{selectedFolderIds.length > 0 && ` / ${selectedFolderIds.length} 个文件夹`}
                     </Typography>
                     {hiddenSelected > 0 && <Typography variant="caption" color="text.secondary">其中 {hiddenSelected} 个不在当前筛选结果中</Typography>}
                   </Box>
                   <Stack direction="row" gap={0.5} flexWrap="wrap">
-                    <Button size="small" onClick={() => { setSelectedFiles([]); setSelectedFolderIds([]); setDownloadMenuAnchor(null); }}>清空选择</Button>
-                    <Button size="small" startIcon={<DownloadRoundedIcon />} disabled={batchBusy || !transferableFiles.length}
-                      onClick={() => void promptDownloadFiles(transferableFiles, true).catch(reportError)}>批量下载</Button>
-                    {transferableFiles.some(canConvertFileToPdf) && (
-                      <IconButton size="small" aria-label="批量下载选项" disabled={batchBusy}
-                        onClick={(event) => setDownloadMenuAnchor(event.currentTarget)}>
-                        <ArrowDropDownRoundedIcon fontSize="small" />
-                      </IconButton>
-                    )}
-                    <Button size="small" startIcon={<UploadFileRoundedIcon />} disabled={batchBusy || !transferableFiles.length || !targets}
-                      onClick={() => setUploadDialog({ files: transferableFiles, batch: true })}>批量上传云盘</Button>
+                    <Button size="small" onClick={() => { setSelectedFiles([]); setSelectedFolderIds([]); }}>清空选择</Button>
+                    <Button size="small" startIcon={<SyncRoundedIcon />} disabled={!targets}
+                      onClick={() => setSyncDialog({ selection: {
+                        files: selectedFiles.map((file) => ({ file, relativeFolder: relativeFolder(file) })),
+                        folders: selectedFolderPaths,
+                      } })}>同步所选</Button>
                     <Button size="small" disabled={batchBusy || supportedMergeFiles.length < 2}
                       onClick={() => setOpenFileOrderSelectModal(true)}>合并 Word/PDF/PPTX</Button>
                   </Stack>

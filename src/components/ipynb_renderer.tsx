@@ -1,3 +1,4 @@
+import { decodePreviewText } from "./preview_file_loader";
 import DataObjectRoundedIcon from "@mui/icons-material/DataObjectRounded";
 import { DocRendererProps } from "@cyntler/react-doc-viewer";
 import { decodeBase64Data } from "../lib/utils";
@@ -10,7 +11,8 @@ export default function JupiterNotebookRenderer({
     mainState: { currentDocument },
 }: DocRendererProps) {
     if (!currentDocument || currentDocument.fileData === undefined) return null;
-    const data = JSON.parse(decodeBase64Data(currentDocument.fileData as string));
+    const { fileData } = currentDocument;
+    const data = JSON.parse(fileData instanceof ArrayBuffer ? decodePreviewText(fileData) : decodeBase64Data(fileData as string));
 
     return (
         <RendererShell

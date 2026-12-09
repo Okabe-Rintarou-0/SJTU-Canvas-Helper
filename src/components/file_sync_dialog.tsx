@@ -19,19 +19,21 @@ import {
 } from "@mui/material";
 import { alpha } from "@mui/material/styles";
 import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
 import { Fragment, useId, useMemo, useRef, useState } from "react";
 import {
   diffGroups, formatTermName, initialSyncChoices, isActionableDiff, safeFileSegment, syncItemKey,
   type CloudConflictStrategy, type GlobalSyncPlan, type GlobalSyncSelection, type SyncPlan,
-  type SyncPlanItem, type SyncResolution, type SyncTarget, type SyncTargets,
+  type SyncPlanItem, type SyncPlanSelection, type SyncResolution, type SyncTarget, type SyncTargets,
 } from "../lib/file_sync";
 import type { Course } from "../lib/model";
 import { useTasks } from "../lib/task_hooks";
 import { taskManager, type Task } from "../lib/task_manager";
 import { formatSize } from "../lib/utils";
 import { SyncDiffActions, SyncDiffRows } from "./sync_diff_rows";
+import JBoxDirPickerDialog from "./jbox_dir_picker_dialog";
 
-type SyncScope = "current" | "folder" | "initial" | "term" | "all" | "custom";
+type SyncScope = "selected" | "current" | "folder" | "initial" | "term" | "all" | "custom";
 type CloudUpdateStrategy = Exclude<CloudConflictStrategy, "ask">;
 type Choices = Record<string, SyncResolution>;
 
@@ -139,13 +141,14 @@ function coursesInCurrentTerm(courses: Course[], now: number) {
 }
 
 export default function FileSyncDialog({
-  course, courses, validScope, currentFolder, initialFolder, targets, savePath, changeCloudStrategy, close, start, openLocalDir, openCloudDir,
+  course, courses, validScope, currentFolder, initialFolder, selection, targets, savePath, changeCloudStrategy, close, start, openLocalDir, openCloudDir,
 }: {
   course?: Course;
   courses: Course[];
   validScope: boolean;
   currentFolder: string;
   initialFolder?: string;
+  selection?: SyncPlanSelection;
   targets?: SyncTargets;
   savePath?: string;
   changeCloudStrategy: (strategy: CloudUpdateStrategy) => Promise<void>;
@@ -158,6 +161,7 @@ export default function FileSyncDialog({
   const [step, setStep] = useState(0);
   const [target, setTarget] = useState<SyncTarget>("local");
   const [scope, setScope] = useState<SyncScope>(() => {
+    if (selection) return "selected";
     if (!validScope) return "term";
     if (!initialFolder) return "current";
     return initialFolder === currentFolder ? "folder" : "initial";
@@ -166,6 +170,8 @@ export default function FileSyncDialog({
   const [includeMyFiles, setIncludeMyFiles] = useState(false);
   const [singleCloudStrategy, setSingleCloudStrategy] = useState<CloudUpdateStrategy>();
   const [multiCloudStrategy, setMultiCloudStrategy] = useState<CloudUpdateStrategy>("overwrite");
+  const [targetOverrides, setTargetOverrides] = useState<Partial<Record<SyncTarget, string>>>({});
+  const [pickingCloudDir, setPickingCloudDir] = useState(false);
   const [convertPdf, setConvertPdf] = useState(false);
   const [result, setResult] = useState<GlobalSyncPlan>();
   const [choices, setChoices] = useState<Record<string, Choices>>({});
@@ -178,8 +184,10 @@ export default function FileSyncDialog({
   const radioRefs = useRef<Partial<Record<SyncTarget, HTMLButtonElement | null>>>({});
   const scanVersion = useRef(0);
 
-  const singleScope = scope === "current" || scope === "folder" || scope === "initial";
+  const singleScope = scope === "selected" || scope === "current" || scope === "folder" || scope === "initial";
+  const selectionLabel = selection ? `已选 ${selection.files.length} 个文件 / ${selection.folders.length} 个文件夹` : "";
   const scopeLabel: Record<SyncScope, string> = {
+    selected: selectionLabel,
     current: course ? "当前课程 · " + course.name : "全部我的文件",
     folder: "仅当前目录 · " + currentFolder,
     initial: "指定目录 · " + (initialFolder ?? ""),
@@ -188,6 +196,8 @@ export default function FileSyncDialog({
     custom: "自定义选择课程",
   };
   const targetLabel = target === "local" ? "本地目录" : "交大云盘";
+  const targetOverride = targetOverrides[target];
+  const displayedTarget = targetOverride ?? (target === "local" ? targets?.localDir : targets?.cloudDir);
   const savedCloudStrategy = targets?.settings.cloudConflictStrategy === "rename" ? "rename" : "overwrite";
   const cloudStrategy = singleScope ? singleCloudStrategy ?? savedCloudStrategy : multiCloudStrategy;
   const defaultResolution: SyncResolution = target === "cloud" && cloudStrategy === "rename" ? "keep" : "overwrite";
@@ -232,7 +242,7 @@ export default function FileSyncDialog({
       bytes += item.file.size;
       return [{ item, resolution }];
     });
-    const deletions = singleScope && target === "local"
+    const deletions = !selection && singleScope && target === "local"
       ? entry.plan.remoteRemoved.filter((item) => item.canDelete && removed.has(item.key))
       : [];
     if (!items.length && !deletions.length) continue;
@@ -256,10 +266,10 @@ export default function FileSyncDialog({
       let next: GlobalSyncPlan;
       if (singleScope && targets) {
         const plan = await invoke<SyncPlan>("plan_files_sync", {
-          request: { course, target, folderPrefix, outputFormat },
+          request: { course, target, folderPrefix, outputFormat, ...(selection && { selection, targetDir: targetOverride }) },
         });
         if (version !== scanVersion.current) return;
-        if (target === "cloud" && singleCloudStrategy && singleCloudStrategy !== targets.settings.cloudConflictStrategy) {
+        if (!selection && target === "cloud" && singleCloudStrategy && singleCloudStrategy !== targets.settings.cloudConflictStrategy) {
           await changeCloudStrategy(singleCloudStrategy);
         }
         next = { account: targets.account, scopes: [{ scopeKey: "current", label: scopeLabel[scope], course, plan }] };
@@ -277,6 +287,16 @@ export default function FileSyncDialog({
       if (version === scanVersion.current) setError(String(reason));
     } finally {
       if (version === scanVersion.current) setBusy(false);
+    }
+  }
+
+  async function pickLocalDirectory() {
+    setError("");
+    try {
+      const dir = await open({ directory: true, multiple: false, defaultPath: displayedTarget });
+      if (typeof dir === "string") setTargetOverrides((previous) => ({ ...previous, local: dir }));
+    } catch (reason) {
+      setError(String(reason));
     }
   }
 
@@ -315,8 +335,9 @@ export default function FileSyncDialog({
   }
 
   return (
+    <>
     <Dialog open onClose={cancel} fullWidth maxWidth="md" aria-labelledby="file-sync-title">
-      <DialogTitle id="file-sync-title">同步 Canvas 文件</DialogTitle>
+      <DialogTitle id="file-sync-title">{selection ? "同步所选" : "同步 Canvas 文件"}</DialogTitle>
       <DialogContent dividers>
         <Stack spacing={2}>
           <Stepper activeStep={step} sx={{ mb: 0.5 }}>
@@ -365,6 +386,7 @@ export default function FileSyncDialog({
                   );
                 })}
               </Stack>
+              {selection ? <Typography variant="body2">{selectionLabel}</Typography> : (
               <TextField select fullWidth size="small" label="同步范围" value={scope}
                 onChange={(event) => setScope(event.target.value as SyncScope)}>
                 {validScope && <MenuItem value="current">{scopeLabel.current}</MenuItem>}
@@ -373,7 +395,7 @@ export default function FileSyncDialog({
                 <MenuItem value="term">{scopeLabel.term}</MenuItem>
                 <MenuItem value="all">{scopeLabel.all}</MenuItem>
                 <MenuItem value="custom">{scopeLabel.custom}</MenuItem>
-              </TextField>
+              </TextField>)}
               {scope === "custom" && (
                 <Stack>
                   <Stack role="group" aria-label="选择课程" sx={{ maxHeight: 220, overflow: "auto", px: 1 }}>
@@ -395,7 +417,7 @@ export default function FileSyncDialog({
               <Box role="group" aria-label="同步目录预览" sx={{ p: 1.5, border: 1, borderColor: "divider", borderRadius: 1 }}>
                 <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>
                   {singleScope ? (
-                    targets ? <PathPreview target={target} path={target === "local" ? targets.localDir : targets.cloudDir} />
+                    displayedTarget !== undefined ? <PathPreview target={target} path={displayedTarget} />
                       : "正在读取同步目录…"
                   ) : (
                     <PathPreview target={target} path={multiRoot}
@@ -406,12 +428,24 @@ export default function FileSyncDialog({
                       ]} />
                   )}
                 </Typography>
-                {singleScope && target === "local" && (
+                {selection && targets ? (
+                  <Stack direction="row" alignItems="center" sx={{ mt: 0.5 }} gap={0.75}>
+                    <Typography variant="caption" color="text.secondary" sx={{ flex: 1 }}>
+                      {targetOverride === undefined ? "默认同步目录" : "临时目录 · 仅用于本次同步"} · 保留课程子目录结构
+                    </Typography>
+                    <Button size="small" onClick={() => target === "local" ? void pickLocalDirectory() : setPickingCloudDir(true)}>
+                      更改本次目录
+                    </Button>
+                    {targetOverride !== undefined && <Button size="small" onClick={() => {
+                      setTargetOverrides((previous) => ({ ...previous, [target]: undefined }));
+                    }}>恢复默认</Button>}
+                  </Stack>
+                ) : singleScope && target === "local" && (
                   <Typography variant="caption" color="text.secondary">下载根目录可在「设置」中修改</Typography>
                 )}
               </Box>
               {target === "cloud" && (
-                <TextField select size="small" label="默认云盘更新方式" value={cloudStrategy} onChange={(event) => {
+                <TextField select size="small" label={selection ? "本次云盘更新方式" : "默认云盘更新方式"} value={cloudStrategy} onChange={(event) => {
                   const strategy = event.target.value as CloudUpdateStrategy;
                   if (singleScope) setSingleCloudStrategy(strategy); else setMultiCloudStrategy(strategy);
                 }}>
@@ -419,7 +453,8 @@ export default function FileSyncDialog({
                   <MenuItem value="rename">{cloudStrategies.rename}</MenuItem>
                 </TextField>
               )}
-              <FormControlLabel label="Office 文档自动转为 PDF" control={<Checkbox size="small" checked={convertPdf}
+              {error && <Alert severity="error">{error}</Alert>}
+              <FormControlLabel label={selection ? "Office 文档自动转为 PDF，其余文件保留原格式" : "Office 文档自动转为 PDF"} control={<Checkbox size="small" checked={convertPdf}
                 onChange={(_, checked) => setConvertPdf(checked)} />} />
             </>
           ) : step === 1 ? (
@@ -452,7 +487,7 @@ export default function FileSyncDialog({
                       <Chip key={status} size="small" variant="outlined"
                         label={title + " " + singlePlan.items.filter((item) => item.status === status).length} />
                     ))}
-                    {target === "local" && <Chip size="small" variant="outlined" label={"远端已移除 " + singlePlan.remoteRemoved.length} />}
+                    {!selection && target === "local" && <Chip size="small" variant="outlined" label={"远端已移除 " + singlePlan.remoteRemoved.length} />}
                     <Chip size="small" label={"合计 " + formatSize(singlePlan.items.reduce((sum, item) => sum + item.file.size, 0))} />
                   </Stack>
                   {singlePlan.items.some((item) => item.legacyPath) && (
@@ -472,7 +507,7 @@ export default function FileSyncDialog({
                         </Accordion>
                       );
                     })}
-                    {target === "local" && singlePlan.remoteRemoved.length > 0 && (
+                    {!selection && target === "local" && singlePlan.remoteRemoved.length > 0 && (
                       <Accordion disableGutters elevation={0} sx={{ border: 1, borderColor: "divider" }}>
                         <AccordionSummary expandIcon={<ExpandMoreRoundedIcon />}>
                           <Typography fontWeight={600}>远端已移除（{singlePlan.remoteRemoved.length}）</Typography>
@@ -608,5 +643,10 @@ export default function FileSyncDialog({
         ))}
       </DialogActions>
     </Dialog>
+    {pickingCloudDir && <JBoxDirPickerDialog initialPath={displayedTarget}
+      close={() => setPickingCloudDir(false)} select={(path) => {
+        setTargetOverrides((previous) => ({ ...previous, cloud: path }));
+      }} />}
+    </>
   );
 }

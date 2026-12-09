@@ -14,7 +14,7 @@ import {
   Tabs,
   Typography,
 } from "@mui/material";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { read, Sheet2JSONOpts, utils, WorkBook, WorkSheet } from "xlsx";
 
 import { useAppMessage } from "../lib/message";
@@ -22,7 +22,7 @@ import { getBase64Data } from "../lib/utils";
 import RendererShell from "./renderer_shell";
 
 interface XlsxRow {
-  [key: string]: any;
+  [key: string]: unknown;
 }
 
 interface XlsxData {
@@ -33,6 +33,26 @@ interface XlsxData {
 const SHEET_TO_JSON_OPTS: Sheet2JSONOpts = {
   raw: false,
   defval: "",
+};
+
+const extractHeader = (ws: WorkSheet): string[] => {
+  const header: string[] = [];
+  const ref = ws["!ref"];
+  if (!ref) {
+    return header;
+  }
+
+  const columnCount = utils.decode_range(ref).e.c + 1;
+  for (let i = 0; i < columnCount; i += 1) {
+    const cellAddress = `${utils.encode_col(i)}1`;
+    if (cellAddress in ws && ws[cellAddress]?.v !== undefined) {
+      header.push(String(ws[cellAddress].v));
+    } else {
+      header.push(`Column ${i + 1}`);
+    }
+  }
+
+  return header;
 };
 
 export default function XlsxRenderer({
@@ -46,70 +66,7 @@ export default function XlsxRenderer({
   const [rowsPerPage, setRowsPerPage] = useState(20);
   const [messageApi, contextHolder] = useAppMessage();
 
-  useEffect(() => {
-    if (!currentDocument || !currentDocument.fileData) return;
-    setLoading(true);
-    setCurrentData(undefined);
-    setWorkBook(undefined);
-    setCurrentSheet("");
-
-    try {
-      const base64 = getBase64Data(currentDocument.fileData as string);
-      const workbook = read(base64, { type: "base64" });
-      setWorkBook(workbook);
-
-      if (workbook.SheetNames.length > 0) {
-        const initialSheet = workbook.SheetNames[0];
-        handleSetSheet(workbook, initialSheet);
-      }
-    } catch (error) {
-      messageApi.error(
-        `Failed to parse Excel file: ${
-          error instanceof Error ? error.message : String(error)
-        }`
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, [currentDocument, messageApi]);
-
-  useEffect(() => {
-    setPage(0);
-  }, [currentSheet, currentData?.rows.length]);
-
-  const paginatedRows = useMemo(() => {
-    if (!currentData) {
-      return [];
-    }
-    const start = page * rowsPerPage;
-    return currentData.rows.slice(start, start + rowsPerPage);
-  }, [currentData, page, rowsPerPage]);
-
-  if (!currentDocument || !currentDocument.fileData) {
-    return null;
-  }
-
-  const extractHeader = (ws: WorkSheet): string[] => {
-    const header: string[] = [];
-    const ref = ws["!ref"];
-    if (!ref) {
-      return header;
-    }
-
-    const columnCount = utils.decode_range(ref).e.c + 1;
-    for (let i = 0; i < columnCount; i += 1) {
-      const cellAddress = `${utils.encode_col(i)}1`;
-      if (cellAddress in ws && ws[cellAddress]?.v !== undefined) {
-        header.push(String(ws[cellAddress].v));
-      } else {
-        header.push(`Column ${i + 1}`);
-      }
-    }
-
-    return header;
-  };
-
-  function handleSetSheet(workbook: WorkBook, sheetName: string) {
+  const handleSetSheet = useCallback((workbook: WorkBook, sheetName: string) => {
     const sheet = workbook.Sheets[sheetName];
     if (!sheet) {
       messageApi.error(`Sheet "${sheetName}" not found`);
@@ -128,6 +85,51 @@ export default function XlsxRenderer({
         }`
       );
     }
+  }, [messageApi]);
+
+  useEffect(() => {
+    if (!currentDocument || !currentDocument.fileData) return;
+    setLoading(true);
+    setCurrentData(undefined);
+    setWorkBook(undefined);
+    setCurrentSheet("");
+
+    try {
+      const { fileData } = currentDocument;
+      const workbook = fileData instanceof ArrayBuffer
+        ? read(fileData, { type: "array" })
+        : read(getBase64Data(fileData as string), { type: "base64" });
+      setWorkBook(workbook);
+
+      if (workbook.SheetNames.length > 0) {
+        const initialSheet = workbook.SheetNames[0];
+        handleSetSheet(workbook, initialSheet);
+      }
+    } catch (error) {
+      messageApi.error(
+        `Failed to parse Excel file: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, [currentDocument, handleSetSheet, messageApi]);
+
+  useEffect(() => {
+    setPage(0);
+  }, [currentSheet, currentData?.rows.length]);
+
+  const paginatedRows = useMemo(() => {
+    if (!currentData) {
+      return [];
+    }
+    const start = page * rowsPerPage;
+    return currentData.rows.slice(start, start + rowsPerPage);
+  }, [currentData, page, rowsPerPage]);
+
+  if (!currentDocument || !currentDocument.fileData) {
+    return null;
   }
 
   return (

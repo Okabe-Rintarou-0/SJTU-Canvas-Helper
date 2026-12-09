@@ -1,22 +1,24 @@
-import DocViewer, { type DocRendererProps, type IDocument } from "@cyntler/react-doc-viewer";
+import type { DocRendererProps, IDocument } from "@cyntler/react-doc-viewer";
 import { invoke } from "@tauri-apps/api/core";
 import ArticleRoundedIcon from "@mui/icons-material/ArticleRounded";
 import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
 import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
+import FolderOpenRoundedIcon from "@mui/icons-material/FolderOpenRounded";
 import FolderRoundedIcon from "@mui/icons-material/FolderRounded";
-import InsertDriveFileRoundedIcon from "@mui/icons-material/InsertDriveFileRounded";
 import { Box, Button, CircularProgress, Divider, List, ListItemButton, Stack, Typography } from "@mui/material";
 import { Archive } from "libarchive.js";
-import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { DownloadCourseContext } from "../lib/download_context";
 import { useAppMessage } from "../lib/message";
 import { LOG_LEVEL_ERROR } from "../lib/model";
-import { consoleLog, formatSize, getFileType } from "../lib/utils";
+import { configStore } from "../lib/store";
+import { consoleLog, formatSize, renderFileNameIcon, resolveFileType } from "../lib/utils";
+import { ARCHIVE_ENTRY_LIMIT, readZipDirectory } from "../lib/zip_preview";
 import { PreviewErrorContext } from "./preview_error";
 import {
+  blobBytes,
   createPreviewBlobUrl,
-  createPreviewRenderers,
   getPreviewBlob,
   isPreviewText,
   knownPreviewType,
@@ -28,53 +30,84 @@ import { ArchiveSupportedRenderers } from "./renderers";
 
 type EntryReader = { size: number; extract: () => Promise<File> };
 type ArchiveNode = { name: string; path: string; children?: ArchiveNode[]; size?: number };
+type Selection = { path: string; doc: IDocument; bytes: ArrayBuffer };
+type ArchiveInstance = { readers: Map<string, EntryReader>; cache: Map<string, Promise<Selection>>; urls: Set<string> };
 
 const archiveWorkerUrl = new URL("libarchive.js/dist/worker-bundle.js", import.meta.url).toString();
 
-function buildTree(root: object) {
-  const readers = new Map<string, EntryReader>();
-  const tree: ArchiveNode[] = [];
-  const queue = [{ source: root, nodes: tree, parent: "" }];
-  for (let i = 0; i < queue.length; i += 1) {
-    const { source, nodes, parent } = queue[i];
-    for (const [name, entry] of Object.entries(source)) {
-      const path = parent + "/" + name;
-      if (typeof entry.extract === "function") {
-        readers.set(path, entry);
-        nodes.push({ name, path, size: entry.size });
-      } else if (name !== "node_modules") {
-        const children: ArchiveNode[] = [];
-        nodes.push({ name, path, children });
-        queue.push({ source: entry, nodes: children, parent: path });
-      }
+function* archiveEntries(root: object, parent = ""): Generator<{ path: string; reader?: EntryReader }> {
+  for (const [name, entry] of Object.entries(root)) {
+    const path = parent + "/" + name;
+    if (typeof entry.extract === "function") yield { path, reader: entry };
+    else {
+      yield { path };
+      yield* archiveEntries(entry, path);
     }
+  }
+}
+
+function buildTree(entries: Iterable<{ path: string; reader?: EntryReader }>) {
+  const tree: ArchiveNode[] = [];
+  const directories = new Map<string, ArchiveNode[]>([["", tree]]);
+  const readers = new Map<string, EntryReader>();
+  for (const { path, reader } of entries) {
+    const parts = path.split("/").filter(Boolean);
+    if (!parts.length || parts.some((part) => part === "node_modules" || part === "." || part === "..")) continue;
+    const name = reader ? parts.pop()! : undefined;
+    let parent = "";
+    let siblings = tree;
+    for (const part of parts) {
+      parent += "/" + part;
+      let children = directories.get(parent);
+      if (!children) {
+        children = [];
+        directories.set(parent, children);
+        siblings.push({ name: part, path: parent, children });
+      }
+      siblings = children;
+    }
+    if (reader && name !== undefined) {
+      const filePath = parent + "/" + name;
+      if (readers.has(filePath)) continue;
+      readers.set(filePath, reader);
+      siblings.push({ name, path: filePath, size: reader.size });
+    }
+  }
+  for (const nodes of directories.values()) {
+    nodes.sort((a, b) => Number(!a.children) - Number(!b.children) ||
+      a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }));
   }
   return { tree, readers };
 }
 
-const ArchiveRow = memo(function ArchiveRow({ node, depth, expanded, selected, onSelect, onToggle }: {
+const ArchiveRow = memo(function ArchiveRow({ node, depth, expanded, selected, focused, onFocus, onSelect, onToggle }: {
   node: ArchiveNode;
   depth: number;
   expanded: boolean;
   selected: boolean;
+  focused: boolean;
+  onFocus: (path: string) => void;
   onSelect: (path: string) => void;
   onToggle: (path: string) => void;
 }) {
   const directory = Boolean(node.children);
   const size = node.size == null ? null : formatSize(node.size);
-  const Icon = directory ? FolderRoundedIcon : InsertDriveFileRoundedIcon;
+  const FolderIcon = expanded ? FolderOpenRoundedIcon : FolderRoundedIcon;
   const Disclosure = expanded ? ExpandMoreRoundedIcon : ChevronRightRoundedIcon;
   return (
     <ListItemButton dense disableRipple selected={selected}
+      role="treeitem" aria-level={depth + 1} aria-selected={selected}
+      tabIndex={focused ? 0 : -1}
       aria-expanded={directory ? expanded : undefined}
+      onFocus={() => onFocus(node.path)}
       onClick={() => directory ? onToggle(node.path) : onSelect(node.path)}
       sx={{
         height: 29, minHeight: 29, py: 0, pr: 0.75, pl: 0.5 + Math.min(depth, 8) * 1.35,
         gap: 0.5, borderRadius: 1, contentVisibility: "auto", containIntrinsicSize: "auto 29px",
-        "& svg": { fontSize: 16, flexShrink: 0 },
+        "& svg": { flexShrink: 0 },
       }}>
-      {directory ? <Disclosure color="action" /> : <Box sx={{ width: 16, flexShrink: 0 }} />}
-      <Icon color={directory ? "primary" : "action"} />
+      {directory ? <Disclosure color="action" sx={{ fontSize: 16 }} /> : <Box sx={{ width: 16, flexShrink: 0 }} />}
+      {directory ? <FolderIcon color="primary" sx={{ fontSize: 16 }} /> : renderFileNameIcon(node.name, 16)}
       <Typography variant="caption" noWrap title={node.name} sx={{ flex: 1, minWidth: 0 }}
         fontWeight={directory || selected ? 650 : 400}>
         {node.name}
@@ -93,60 +126,76 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
   const [messageApi, contextHolder] = useAppMessage();
   const [tree, setTree] = useState<ArchiveNode[]>([]);
   const [expanded, setExpanded] = useState(() => new Set<string>());
-  const [selection, setSelection] = useState<{ path: string; file: File; doc: IDocument }>();
+  const [focusedPath, setFocusedPath] = useState<string>();
+  const [paneWidth, setPaneWidth] = useState<number>();
+  const [selection, setSelection] = useState<Selection>();
   const [pendingPath, setPendingPath] = useState<string>();
+  const [showSpinner, setShowSpinner] = useState(false);
   const [failedUri, setFailedUri] = useState<string>();
   const [loading, setLoading] = useState(true);
   const [downloading, setDownloading] = useState(false);
   const [error, setError] = useState<string>();
-  const readers = useRef(new Map<string, EntryReader>());
-  const activePath = useRef<string | undefined>(undefined);
+  const instance = useRef<ArchiveInstance>();
+  const activePath = useRef<string>();
   const requestId = useRef(0);
-  const chosenUri = useRef<string | undefined>(undefined);
-  const selectedDoc = selection?.doc;
 
   useEffect(() => {
     if (!uri && !(fileData instanceof ArrayBuffer)) return;
     const controller = new AbortController();
+    const opened: ArchiveInstance = { readers: new Map(), cache: new Map(), urls: new Set() };
+    instance.current = opened;
     let archive: Awaited<ReturnType<typeof Archive.open>> | undefined;
     setLoading(true);
     setError(undefined);
     setTree([]);
     setExpanded(new Set());
+    setFocusedPath(undefined);
     setSelection(undefined);
+    setFailedUri(undefined);
     setPendingPath(undefined);
     activePath.current = undefined;
     void (async () => {
       let reading = true;
       try {
-        let blob: Blob;
-        if (fileData instanceof ArrayBuffer) {
-          blob = new Blob([fileData]);
-        } else {
-          const localBlob = getPreviewBlob(uri);
-          if (localBlob) {
-            blob = localBlob;
-          } else if (uri) {
-            // Keep the compressed bytes as a Blob instead of converting to and from a data URL.
-            const response = await fetch(uri, { signal: controller.signal, headers: requestHeaders });
-            if (!response.ok) throw new Error("无法载入压缩包");
-            blob = await response.blob();
-          } else {
-            throw new Error("无法载入压缩包");
+        let blob = fileData instanceof ArrayBuffer ? new Blob([fileData]) : getPreviewBlob(uri);
+        if (!blob) {
+          if (!uri) throw new Error("无法载入压缩包");
+          const response = await fetch(uri, { signal: controller.signal, headers: requestHeaders });
+          if (!response.ok) throw new Error("无法载入压缩包");
+          blob = await response.blob();
+        }
+        controller.signal.throwIfAborted();
+        reading = false;
+        let result: ReturnType<typeof buildTree> | undefined;
+        if (/\.zip$/i.test(archiveName ?? "") || currentDocument?.fileType === "zip" ||
+            currentDocument?.fileType === "application/zip" || currentDocument?.fileType === "application/x-zip-compressed") {
+          try {
+            const entries = readZipDirectory(fileData instanceof ArrayBuffer ? fileData : await blobBytes(blob));
+            result = buildTree(entries.map((entry) => ({ path: entry.path, reader: entry.directory ? undefined : entry })));
+          } catch {
+            // Use libarchive for ZIP variants the direct index cannot read.
           }
         }
-        if (controller.signal.aborted) return;
-        reading = false;
-        Archive.init({ workerUrl: archiveWorkerUrl });
-        archive = await Archive.open(new File([blob], archiveName ?? "archive"));
-        if (controller.signal.aborted) {
-          await archive.close();
-          return;
+        if (!result) {
+          controller.signal.throwIfAborted();
+          Archive.init({ workerUrl: archiveWorkerUrl });
+          const workerArchive = await Archive.open(new File([blob], archiveName ?? "archive"));
+          if (controller.signal.aborted) {
+            await workerArchive.close();
+            return;
+          }
+          archive = workerArchive;
+          result = buildTree(archiveEntries(await archive.getFilesObject()));
         }
-        const contents = await archive.getFilesObject();
-        if (controller.signal.aborted) return;
-        const result = buildTree(contents);
-        readers.current = result.readers;
+        controller.signal.throwIfAborted();
+        opened.readers = result.readers;
+        const initial = new Set<string>();
+        let nodes = result.tree;
+        while (nodes.length === 1 && nodes[0].children) {
+          initial.add(nodes[0].path);
+          nodes = nodes[0].children;
+        }
+        setExpanded(initial);
         setTree(result.tree);
       } catch (failure) {
         if (!controller.signal.aborted) {
@@ -161,60 +210,69 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
     })();
     return () => {
       controller.abort();
-      requestId.current += 1;
-      readers.current.clear();
-      if (archive) void archive.close();
-      if (chosenUri.current) revokePreviewBlobUrl(chosenUri.current);
-      chosenUri.current = undefined;
+      instance.current = undefined;
+      opened.urls.forEach(revokePreviewBlobUrl);
+      if (archive) void archive.close().catch(() => undefined);
     };
-  }, [uri, fileData, archiveName, requestHeaders]);
+  }, [uri, fileData, archiveName, currentDocument?.fileType, requestHeaders]);
 
   const select = useCallback(async (path: string) => {
-    const reader = readers.current.get(path);
-    if (!reader || activePath.current === path) return;
+    const opened = instance.current;
+    const reader = opened?.readers.get(path);
+    if (!opened || !reader || activePath.current === path) return;
     activePath.current = path;
     const id = ++requestId.current;
+    const currentRequest = () => instance.current === opened && id === requestId.current;
+    setShowSpinner(false);
     setPendingPath(path);
     try {
-      const file = await reader.extract();
-      const extension = await getFileType(file.name);
-      let fileType = knownPreviewType(extension, file.type, ArchiveSupportedRenderers);
-      if (!fileType && isPreviewText(new Uint8Array(await file.slice(0, PREVIEW_SAMPLE_BYTES).arrayBuffer()))) {
-        fileType = "txt";
+      let entry = opened.cache.get(path);
+      if (!entry) {
+        entry = (async () => {
+          if (reader.size > ARCHIVE_ENTRY_LIMIT) throw new Error("文件过大（超过 64 MB）");
+          const file = await reader.extract();
+          const bytes = await blobBytes(file);
+          const extension = resolveFileType(file.name, configStore.getState().config.data?.serve_as_plaintext);
+          const type = knownPreviewType(extension, file.type, ArchiveSupportedRenderers);
+          const fileType = type ?? (isPreviewText(new Uint8Array(bytes, 0, Math.min(bytes.byteLength, PREVIEW_SAMPLE_BYTES))) ? "txt" : extension);
+          const mime = file.type || (fileType === "svg" ? "image/svg+xml" : "");
+          if (instance.current !== opened) throw new DOMException("Archive closed", "AbortError");
+          const uri = createPreviewBlobUrl(new Blob([bytes], { type: mime }));
+          opened.urls.add(uri);
+          return { path, bytes, doc: { uri, fileName: file.name, fileType, fileData: bytes } };
+        })();
+        opened.cache.set(path, entry);
       }
-      const resolvedType = fileType ?? extension;
-      const extractedData = resolvedType === "pdf" ? await file.arrayBuffer() : undefined;
-      if (id !== requestId.current) return;
-      if (chosenUri.current) revokePreviewBlobUrl(chosenUri.current);
-      chosenUri.current = createPreviewBlobUrl(file);
-      setFailedUri(undefined);
-      setSelection({
-        path,
-        file,
-        doc: {
-          uri: chosenUri.current,
-          fileName: file.name,
-          fileType: resolvedType,
-          ...(extractedData !== undefined ? { fileData: extractedData } : {}),
-        },
-      });
+      const result = await entry;
+      if (currentRequest()) {
+        setFailedUri(undefined);
+        setSelection(result);
+      }
     } catch (failure) {
-      if (id !== requestId.current) return;
+      opened.cache.delete(path);
+      if (!currentRequest()) return;
       activePath.current = undefined;
       consoleLog(LOG_LEVEL_ERROR, failure);
       messageApi.error("文件解压失败：" + (failure instanceof Error ? failure.message : String(failure)));
     } finally {
-      if (id === requestId.current) setPendingPath(undefined);
+      if (currentRequest()) setPendingPath(undefined);
     }
   }, [messageApi]);
+
+  useEffect(() => {
+    if (!pendingPath) return;
+    const timer = window.setTimeout(() => setShowSpinner(true), 120);
+    return () => window.clearTimeout(timer);
+  }, [pendingPath]);
 
   const download = async () => {
     if (!selection || downloading) return;
     setDownloading(true);
     try {
-      const { file } = selection;
-      const content = Array.from(new Uint8Array(await file.arrayBuffer()));
-      await invoke("save_file_content", { content, fileName: file.name, ...(course ? { course } : {}) });
+      await invoke("save_file_content", {
+        content: Array.from(new Uint8Array(selection.bytes)),
+        fileName: selection.doc.fileName, ...(course ? { course } : {}),
+      });
       messageApi.success("下载成功", 0.5);
     } catch (failure) {
       messageApi.error("下载失败：" + String(failure));
@@ -243,171 +301,116 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
     append(tree, 0);
     return rows;
   }, [tree, expanded]);
-  const selectedPath = pendingPath ?? selection?.path;
-  const selectedName = pendingPath?.split("/").pop() ?? selection?.file.name;
-  const extracting = pendingPath !== undefined;
+  const handleTreeKeys = (event: KeyboardEvent) => {
+    const items = [...event.currentTarget.querySelectorAll<HTMLElement>("[role=treeitem]")];
+    const index = items.indexOf(event.target as HTMLElement);
+    const row = visibleRows[index];
+    if (!row) return;
+    let next = index;
+    switch (event.key) {
+      case "ArrowDown": next++; break;
+      case "ArrowUp": next--; break;
+      case "ArrowRight":
+        if (row.node.children && !expanded.has(row.node.path)) toggleExpanded(row.node.path);
+        else if (visibleRows[index + 1]?.depth === row.depth + 1) next++;
+        break;
+      case "ArrowLeft":
+        if (row.node.children && expanded.has(row.node.path)) toggleExpanded(row.node.path);
+        else if (row.depth > 0) {
+          next = index - 1;
+          while (visibleRows[next]?.depth >= row.depth) next--;
+        }
+        break;
+      default: return;
+    }
+    event.preventDefault();
+    items[next]?.focus();
+  };
 
+  const selectedDoc = selection?.doc;
+  const fileType = selectedDoc?.fileType;
+  const Renderer = useMemo(() => {
+    if (!fileType) return undefined;
+    return ArchiveSupportedRenderers
+      .filter((renderer) => renderer.fileTypes.includes(fileType))
+      .reduce<typeof ArchiveSupportedRenderers[number] | undefined>(
+        (best, renderer) => !best || renderer.weight > best.weight ? renderer : best, undefined);
+  }, [fileType]);
   const previewFailed = useCallback(() => setFailedUri(selectedDoc?.uri), [selectedDoc?.uri]);
-  const renderers = useMemo(() => createPreviewRenderers(ArchiveSupportedRenderers, previewFailed), [previewFailed]);
-  const selectedViewer = useMemo(() => {
-    if (!selectedDoc) return null;
-    if (failedUri === selectedDoc.uri) {
-      return <PreviewUnavailable document={selectedDoc} fileName={selectedDoc.fileName ?? ""} failed />;
+  const viewer = useMemo(() => {
+    if (!selectedDoc) return undefined;
+    if (!Renderer || failedUri === selectedDoc.uri) {
+      return <PreviewUnavailable document={selectedDoc} fileName={selectedDoc.fileName ?? ""} failed={failedUri === selectedDoc.uri} />;
     }
     return (
       <PreviewErrorContext.Provider value={previewFailed}>
-        <DocViewer key={selectedDoc.uri}
-          config={{ header: { disableHeader: true }, noRenderer: { overrideComponent: PreviewUnavailable } }}
-          pluginRenderers={renderers} documents={[selectedDoc]}
-          style={{ height: "100%", backgroundColor: "transparent" }}
-        />
+        <Renderer mainState={{ ...mainState, documents: [selectedDoc], currentFileNo: 0, currentDocument: selectedDoc }} />
       </PreviewErrorContext.Provider>
     );
-  }, [selectedDoc, failedUri, previewFailed, renderers]);
+  }, [Renderer, failedUri, mainState, previewFailed, selectedDoc]);
+  const tabPath = visibleRows.some(({ node }) => node.path === focusedPath) ? focusedPath : visibleRows[0]?.node.path;
 
   if (!currentDocument) return null;
+  if (loading) return <Box sx={{ flex: 1, display: "grid", placeItems: "center" }}><CircularProgress aria-label="正在解析压缩包" /></Box>;
+  if (error) return <PreviewUnavailable document={currentDocument} fileName={archiveName ?? ""} error={error} failed />;
 
   return (
-    <>
+    <Box sx={{
+      display: "grid", width: "100%", height: "100%", minHeight: 0,
+      gridTemplateColumns: { xs: "minmax(0, 1fr)", sm: `min(${paneWidth === undefined ? "clamp(166px, 23%, 260px)" : paneWidth + "px"}, 65%) 6px minmax(0, 1fr)` },
+      gridTemplateRows: { xs: "minmax(104px, 34%) minmax(0, 1fr)", sm: "minmax(0, 1fr)" },
+      "& [data-preview-surface]": { border: 0, borderRadius: 0 },
+    }}>
       {contextHolder}
-      <Stack sx={{ width: "100%", height: "100%", minHeight: 0,
-        "& [data-preview-surface]": { border: 0, borderRadius: 0 },
-      }}>
-        {loading ? (
-          <Box
-            sx={{
-              minHeight: 280,
-              display: "grid",
-              placeItems: "center",
-            }}
-          >
-            <Stack spacing={1.5} alignItems="center">
-              <CircularProgress />
-              <Typography variant="body2" color="text.secondary">
-                正在解析压缩包...
-              </Typography>
-            </Stack>
+      <Stack sx={{ minHeight: 0, minWidth: 0, bgcolor: "action.hover" }}>
+        <Typography variant="subtitle2" fontWeight={700} sx={{ px: 1.25, py: 0.75 }}>压缩包目录</Typography>
+        <Divider />
+        {tree.length ? (
+          <Box sx={{ flex: 1, minHeight: 0, overflow: "auto", p: 0.5 }}>
+            <List disablePadding role="tree" aria-label="压缩包目录" onKeyDown={handleTreeKeys}>
+              {visibleRows.map(({ node, depth }) => (
+                <ArchiveRow key={node.path + (node.children ? "/" : "")} node={node} depth={depth}
+                  expanded={expanded.has(node.path)} selected={(pendingPath ?? selection?.path) === node.path}
+                  focused={tabPath === node.path} onFocus={setFocusedPath} onSelect={select} onToggle={toggleExpanded} />
+              ))}
+            </List>
           </Box>
-        ) : error ? (
-          <PreviewUnavailable document={currentDocument} fileName={archiveName ?? ""} error={error} failed />
-        ) : (
-          <Box
-            sx={{
-              display: "grid",
-              gridTemplateColumns: { xs: "minmax(0, 1fr)", sm: "clamp(166px, 23%, 260px) minmax(0, 1fr)" },
-              gridTemplateRows: { xs: "minmax(104px, 34%) minmax(0, 1fr)", sm: "minmax(0, 1fr)" },
-              height: "100%",
-              minHeight: 0,
-            }}
-          >
-            <Box
-              sx={{
-                display: "flex",
-                flexDirection: "column",
-                minHeight: 0,
-                minWidth: 0,
-                borderRight: { xs: 0, sm: 1 },
-                borderBottom: { xs: 1, sm: 0 },
-                borderColor: "divider",
-                bgcolor: "action.hover",
-              }}
-            >
-              <Stack
-                direction="row"
-                justifyContent="space-between"
-                alignItems="center"
-                sx={{ px: 1.25, py: 0.75, flexShrink: 0 }}
-              >
-                <Typography variant="subtitle2" fontWeight={700}>
-                  压缩包目录
-                </Typography>
-              </Stack>
-              <Divider />
-              {tree.length > 0 ? (
-                <Box sx={{ flex: 1, minHeight: 0, overflow: "auto", px: 0.5, py: 0.5 }}>
-                  <List disablePadding>
-                    {visibleRows.map(({ node, depth }) => (
-                      <ArchiveRow
-                        key={node.path}
-                        node={node}
-                        depth={depth}
-                        expanded={expanded.has(node.path)}
-                        selected={selectedPath === node.path}
-                        onSelect={select}
-                        onToggle={toggleExpanded}
-                      />
-                    ))}
-                  </List>
-                </Box>
-                ) : (
-                  <Box
-                    sx={{
-                      minHeight: 220,
-                      display: "grid",
-                      placeItems: "center",
-                      p: 3,
-                    }}
-                  >
-                    <Typography variant="body2" color="text.secondary">
-                      压缩包为空
-                    </Typography>
-                  </Box>
-                )}
-            </Box>
-
-            <Box sx={{ display: "flex", flexDirection: "column", minHeight: 0, minWidth: 0 }}>
-              <Stack
-                direction="row"
-                justifyContent="space-between"
-                alignItems="center"
-                sx={{ px: 1.5, py: 0.5, gap: 1, minHeight: 38, flexShrink: 0 }}
-              >
-                <Typography variant="subtitle2" noWrap title={selectedName}>
-                  {selectedName ?? "文件预览"}
-                </Typography>
-                {selection && !extracting && (
-                  <Button size="small" startIcon={<DownloadRoundedIcon />}
-                    disabled={downloading} onClick={() => void download()}>
-                    下载文件
-                  </Button>
-                )}
-              </Stack>
-              <Divider />
-              <Box sx={{ flex: 1, minHeight: 0 }}>
-                {extracting ? (
-                  <Stack alignItems="center" spacing={1} sx={{ p: 3 }} role="status">
-                    <CircularProgress size={20} />
-                    <Typography variant="body2" color="text.secondary">正在解压文件…</Typography>
-                  </Stack>
-                ) : selection ? (
-                  selectedViewer
-                ) : (
-                  <Box
-                    sx={{
-                      minHeight: 320,
-                      display: "grid",
-                      placeItems: "center",
-                      p: 3,
-                    }}
-                  >
-                    <Stack spacing={1.25} alignItems="center">
-                      <ArticleRoundedIcon
-                        sx={{ fontSize: 40, color: "text.secondary" }}
-                      />
-                      <Typography variant="body1" sx={{ fontWeight: 700 }}>
-                        暂无预览内容
-                      </Typography>
-                      <Typography variant="body2" color="text.secondary">
-                        从左侧目录选择一个文件后，这里会显示对应内容。
-                      </Typography>
-                    </Stack>
-                  </Box>
-                )}
-              </Box>
-            </Box>
-          </Box>
-        )}
+        ) : <Typography variant="body2" color="text.secondary" sx={{ p: 2 }}>压缩包为空</Typography>}
       </Stack>
-    </>
+      <Box role="separator" aria-label="调整目录宽度" aria-orientation="vertical" tabIndex={0}
+        onPointerDown={(event) => event.currentTarget.setPointerCapture(event.pointerId)}
+        onPointerMove={(event) => {
+          if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+          const left = event.currentTarget.parentElement?.getBoundingClientRect().left ?? 0;
+          setPaneWidth(Math.max(144, Math.round(event.clientX - left)));
+        }}
+        onKeyDown={(event) => {
+          if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+          event.preventDefault();
+          const width = event.currentTarget.previousElementSibling?.getBoundingClientRect().width ?? 166;
+          setPaneWidth(Math.max(144, width + (event.key === "ArrowLeft" ? -16 : 16)));
+        }}
+        sx={{ display: { xs: "none", sm: "block" }, cursor: "col-resize", touchAction: "none",
+          borderLeft: 1, borderColor: "divider", "&:hover, &:focus-visible": { bgcolor: "action.selected" } }} />
+      <Stack sx={{ minHeight: 0, minWidth: 0 }}>
+        <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ px: 1.5, py: 0.5, gap: 1, minHeight: 38, flexShrink: 0 }}>
+          <Typography variant="subtitle2" noWrap title={selectedDoc?.fileName}>{selectedDoc?.fileName ?? "文件预览"}</Typography>
+          {selection && <Button size="small" startIcon={<DownloadRoundedIcon />} disabled={downloading || Boolean(pendingPath)} onClick={() => void download()}>下载文件</Button>}
+        </Stack>
+        <Divider />
+        <Box sx={{ flex: 1, minHeight: 0, position: "relative", overflow: "auto" }}>
+          {viewer ?? (
+            <Stack spacing={1.25} sx={{ height: "100%", alignItems: "center", justifyContent: "center", p: 2 }}>
+              <ArticleRoundedIcon sx={{ fontSize: 36, color: "text.secondary" }} />
+              <Typography variant="body2" color="text.secondary">选择文件以预览</Typography>
+            </Stack>
+          )}
+          {pendingPath && showSpinner && <Stack direction="row" spacing={1} alignItems="center" role="status"
+            sx={{ position: "absolute", top: 8, right: 12, px: 1.5, py: 0.75, bgcolor: "background.paper", borderRadius: 1, boxShadow: 2 }}>
+            <CircularProgress size={15} /><Typography variant="caption">正在解压文件…</Typography>
+          </Stack>}
+        </Box>
+      </Stack>
+    </Box>
   );
 }

@@ -16,8 +16,8 @@ use crate::{
     utils::{self, file::get_file_name},
 };
 
-const PREVIEW_FILE_LIMIT_MB: usize = 64;
-const PREVIEW_FILE_LIMIT: usize = PREVIEW_FILE_LIMIT_MB * 1024 * 1024;
+pub(crate) const PREVIEW_FILE_LIMIT_MB: usize = 64;
+pub(crate) const PREVIEW_FILE_LIMIT: usize = PREVIEW_FILE_LIMIT_MB * 1024 * 1024;
 
 // Apis here are for canvas
 impl Client {

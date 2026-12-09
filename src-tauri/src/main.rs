@@ -760,6 +760,17 @@ async fn open_local_path(path: String) -> Result<()> {
 }
 
 #[tauri::command]
+async fn reveal_local_path(path: String) -> Result<()> {
+    APP.reveal_local_path(&path).await
+}
+
+#[tauri::command]
+async fn read_synced_file_preview(course: Option<Course>, file: File, format: OutputFormat, convert: bool) -> Result<tauri::ipc::Response> {
+    let bytes = APP.read_synced_file_preview(course.as_ref(), &file, format, convert).await?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
 async fn open_save_dir() -> Result<()> {
     APP.open_save_dir().await
 }
@@ -1439,6 +1450,8 @@ async fn main() -> Result<()> {
             open_file,
             open_save_dir,
             open_local_path,
+            reveal_local_path,
+            read_synced_file_preview,
             open_config_dir,
             delete_file,
             delete_file_with_name,

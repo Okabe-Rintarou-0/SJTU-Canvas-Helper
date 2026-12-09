@@ -116,6 +116,17 @@ pub(super) fn ordinary_path(path: &Path) -> io::Result<PathBuf> {
     fs::canonicalize(path)
 }
 
+fn ordinary_path_or_missing_file(path: &Path) -> io::Result<PathBuf> {
+    match ordinary_path(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let parent = path.parent().ok_or_else(|| invalid("目录不存在"))?;
+            let name = path.file_name().ok_or_else(|| invalid("文件名不存在"))?;
+            Ok(ordinary_path(parent)?.join(name))
+        }
+        result => result,
+    }
+}
+
 fn describe(path: &Path, root: &Path) -> io::Result<DownloadedFile> {
     let path = ordinary_path(path)?;
     let meta = fs::metadata(&path)?;
@@ -182,7 +193,7 @@ impl Catalog {
                 return Err(invalid("下载索引路径必须是绝对路径"));
             }
             // Missing/unmounted files remain indexed and can reappear later.
-            if let Ok(path) = ordinary_path(Path::new(path)) {
+            if let Ok(path) = ordinary_path_or_missing_file(Path::new(path)) {
                 indexed.insert(path);
             }
         }
@@ -205,12 +216,19 @@ impl Catalog {
     }
     fn checked(&self, path: &Path) -> io::Result<DownloadedFile> {
         let canonical = ordinary_path(path)?;
-        if self.excluded(&canonical)
-            || (!canonical.starts_with(&self.root) && !self.indexed.contains(&canonical))
-        {
+        self.check_scope(&canonical)?;
+        describe(&canonical, &self.root)
+    }
+    fn reveal_path(&self, path: &Path) -> io::Result<String> {
+        let path = ordinary_path_or_missing_file(path)?;
+        self.check_scope(&path)?;
+        Ok(display_path(&path))
+    }
+    fn check_scope(&self, path: &Path) -> io::Result<()> {
+        if self.excluded(path) || (!path.starts_with(&self.root) && !self.indexed.contains(path)) {
             return Err(invalid("该文件不在下载目录或已保存的下载记录中"));
         }
-        describe(&canonical, &self.root)
+        Ok(())
     }
     fn scan(&mut self) -> Vec<DownloadedFile> {
         let mut files = BTreeMap::new();
@@ -416,15 +434,19 @@ impl App {
                     Ok((json!({ "directory": display_path(&catalog.root), "files": files, "totalBytes": total, "warnings": catalog.warnings, "busy": busy }), None))
                 },
                 DownloadRequest::Open { path, folder } => {
-                    let file = catalog.checked(Path::new(&path))?;
-                    let path = if folder { display_path(Path::new(&file.path).parent().ok_or_else(|| invalid("目录不存在"))?) } else { file.path };
-                    Ok((Value::Null, Some(path)))
+                    let path = Path::new(&path);
+                    let path = if folder { catalog.reveal_path(path)? } else { catalog.checked(path)?.path };
+                    Ok((Value::Null, Some((path, folder))))
                 },
                 DownloadRequest::Delete { files } => Ok((catalog.delete(files, &WRITERS)?, None)),
             }
         }).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-        if let Some(path) = open {
-            self.open_local_path(&path).map_err(|e| e.to_string())?;
+        if let Some((path, reveal)) = open {
+            if reveal {
+                self.reveal_local_path(&path).await
+            } else {
+                self.open_local_path(&path)
+            }.map_err(|e| e.to_string())?;
         }
         Ok(value)
     }
@@ -483,6 +505,15 @@ mod tests {
         assert_eq!(files.len(), 5);
         assert!(files.iter().all(|f| !f.path.contains("store.json")));
     }
+    #[test]
+    fn reveal_retains_the_file_path_when_a_managed_file_disappears() {
+        let temp = Temp::new();
+        let c = catalog(&temp);
+        let missing = c.root.join("已移动.txt");
+        assert_eq!(c.reveal_path(&missing).unwrap(), display_path(&missing));
+        assert!(c.reveal_path(&temp.0.join("非下载目录.txt")).is_err());
+    }
+
     #[test]
     fn refuses_outside_files_and_changed_downloads() {
         let temp = Temp::new();

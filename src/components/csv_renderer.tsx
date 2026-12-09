@@ -1,3 +1,4 @@
+import { decodePreviewText } from "./preview_file_loader";
 import { DocRendererProps } from "@cyntler/react-doc-viewer";
 import TableChartRoundedIcon from "@mui/icons-material/TableChartRounded";
 import {
@@ -47,7 +48,8 @@ export default function CsvRenderer({
     setPage(0);
 
     try {
-      const text = decodeBase64Data(currentDocument.fileData as string);
+      const { fileData } = currentDocument;
+      const text = fileData instanceof ArrayBuffer ? decodePreviewText(fileData) : decodeBase64Data(fileData as string);
       const workbook = read(text, { type: "string" });
       const firstSheetName = workbook.SheetNames[0];
       const firstSheet = firstSheetName ? workbook.Sheets[firstSheetName] : undefined;

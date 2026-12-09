@@ -82,19 +82,22 @@ const aliasMap: Record<string, string> = {
   m4v: "video/mp4",
 };
 
-export async function getFileType(filename: string) {
+export function resolveFileType(filename: string, serveAsPlaintext = "") {
   const dockerfile = /^dockerfile(?:\..+)?$/i.test(filename);
   const extension = dockerfile ? "dockerfile" : filename.split(".").pop()?.toLowerCase() ?? "";
-  const serveAsPlaintext = (await getConfig()).serve_as_plaintext.split(",");
   if (extension && aliasMap[extension]) {
     return aliasMap[extension];
   } else if (
-    serveAsPlaintext.find((supportedExt) => supportedExt.trim() === extension)
+    serveAsPlaintext.split(",").find((supportedExt) => supportedExt.trim() === extension)
   ) {
     // serve as txt
     return "txt";
   }
   return extension;
+}
+
+export async function getFileType(filename: string) {
+  return resolveFileType(filename, (await getConfig()).serve_as_plaintext);
 }
 
 export function getBase64Data(raw?: string) {
@@ -112,7 +115,7 @@ export function decodeBase64DataAsBinary(raw: string) {
   let data;
   try {
     data = atob(base64);
-  } catch (_) {
+  } catch {
     data = raw;
   }
   return data;
@@ -126,7 +129,7 @@ export function decodeBase64Data(raw: string) {
     const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le"
       : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : "utf-8";
     data = new TextDecoder(encoding).decode(bytes);
-  } catch (_) {
+  } catch {
     data = raw;
   }
   return data;
@@ -178,7 +181,7 @@ export function assignmentIsEnded(assignment: Assignment) {
   return dued || locked;
 }
 
-export async function savePathValidator(_: any, savePath: string) {
+export async function savePathValidator(_: unknown, savePath: string) {
   const valid = await invoke("check_path", { path: savePath });
   return valid
     ? Promise.resolve()
@@ -222,12 +225,12 @@ const fileIconCategories: (FileIconStyle & { extensions: string[]; mime?: string
   { Icon: FileVolume, color: "#0f766e", mime: "audio", extensions: ["mp3", "wav", "flac", "aac", "ogg", "m4a"] },
 ];
 
-function renderFileIcon(file: FileModel, size: number) {
-  const name = (file.display_name || file.filename || "").toLowerCase();
+export function renderFileNameIcon(fileName: string, size = 20, mimeClass?: string) {
+  const name = fileName.toLowerCase();
   const dot = name.lastIndexOf(".");
   const extension = dot > 0 ? name.slice(dot + 1) : "";
   const category: FileIconStyle = fileIconCategories.find(({ extensions }) => extensions.includes(extension))
-    ?? fileIconCategories.find(({ mime }) => mime && file.mime_class?.startsWith(mime))
+    ?? fileIconCategories.find(({ mime }) => mime && mimeClass?.startsWith(mime))
     ?? { Icon: FileGlyph, color: "#64748b" };
 
   return (
@@ -242,11 +245,11 @@ function renderFileIcon(file: FileModel, size: number) {
 }
 
 export function getFileIcon(file: FileModel) {
-  return renderFileIcon(file, 20);
+  return renderFileNameIcon(file.display_name || file.filename || "", 20, file.mime_class);
 }
 
 export function getBigFileIcon(file: FileModel) {
-  return renderFileIcon(file, 36);
+  return renderFileNameIcon(file.display_name || file.filename || "", 36, file.mime_class);
 }
 
 export function formatSize(bytes: number): string {

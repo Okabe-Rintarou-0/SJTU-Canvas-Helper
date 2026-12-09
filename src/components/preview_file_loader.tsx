@@ -3,6 +3,23 @@ import { CODE_LIKE_EXTENSIONS } from "../lib/constants";
 
 export const PREVIEW_SAMPLE_BYTES = 8192;
 
+export function blobBytes(blob: Blob): Promise<ArrayBuffer> {
+  if (typeof blob.arrayBuffer === "function") return blob.arrayBuffer();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as ArrayBuffer);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+export function decodePreviewText(bytes: ArrayBuffer) {
+  const view = new Uint8Array(bytes);
+  const encoding = view[0] === 0xff && view[1] === 0xfe ? "utf-16le"
+    : view[0] === 0xfe && view[1] === 0xff ? "utf-16be" : "utf-8";
+  return new TextDecoder(encoding).decode(bytes);
+}
+
 export function textPreviewType(fileType: string) {
   return ["md", "markdown", "text/markdown", "csv", "ipynb"].includes(fileType)
     || CODE_LIKE_EXTENSIONS.includes(fileType);
@@ -91,7 +108,8 @@ export function revokePreviewBlobUrl(url: string): void {
 export function createPreviewRenderers(renderers: DocRenderer[], onFailure: () => void): DocRenderer[] {
   return renderers.map((Renderer) => {
     if (Renderer.fileLoader !== undefined) return Renderer;
-    const readAsText = Renderer.fileTypes.includes("md");
+    const readAsBytes = Renderer.fileTypes.some(textPreviewType) ||
+      Renderer.fileTypes.some((type) => type === "docx" || type === "xlsx");
     const WithFileLoader: DocRenderer = (props) => <Renderer {...props} />;
     WithFileLoader.fileTypes = Renderer.fileTypes;
     WithFileLoader.weight = Renderer.weight;
@@ -102,7 +120,7 @@ export function createPreviewRenderers(renderers: DocRenderer[], onFailure: () =
         const reader = new FileReader();
         reader.onload = () => { if (!signal.aborted) fileLoaderComplete(reader); };
         reader.onerror = fail;
-        if (readAsText) reader.readAsText(blob);
+        if (readAsBytes) reader.readAsArrayBuffer(blob);
         else reader.readAsDataURL(blob);
       };
       const localBlob = getPreviewBlob(documentURI);
