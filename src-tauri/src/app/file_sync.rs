@@ -182,6 +182,27 @@ pub struct LocalStatus {
     cloud_outdated: bool,
     cloud_path: Option<String>,
     legacy: bool,
+    local_formats: Vec<LocalFormatStatus>,
+    cloud_formats: Vec<CloudFormatStatus>,
+    primary_local_format: Option<OutputFormat>,
+    primary_cloud_format: Option<OutputFormat>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalFormatStatus {
+    format: OutputFormat,
+    status: &'static str,
+    path: String,
+    legacy: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CloudFormatStatus {
+    format: OutputFormat,
+    outdated: bool,
+    path: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -235,6 +256,10 @@ impl ManifestFile {
             explicit_path: None,
             external: file.folder_id <= 0,
         }
+    }
+
+    fn sync_time(&self) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+        chrono::DateTime::parse_from_rfc3339(&self.synced_at).ok()
     }
 
     fn remote_changed(&self, file: &File) -> bool {
@@ -573,9 +598,6 @@ fn classify(
         }
         return (status, details.join("；"));
     }
-    if format == OutputFormat::Pdf {
-        return (Conflict, "目标 PDF 已存在，缺少同步记录".into());
-    }
     let mut details = Vec::new();
     let times = remote_time.zip(current.mtime_ms);
     let remote_newer = times.is_some_and(|(remote, dest)| remote.saturating_sub(dest) > 2000);
@@ -583,7 +605,11 @@ fn classify(
         let (remote, dest) = times.unwrap();
         details.push(format!("Canvas 修改时间较新：Canvas {} / 目标 {}", time_label(remote), time_label(dest)));
     }
-    let size_matches = current.size == Some(file.size);
+    // A converted PDF has a different byte size from the Canvas Office file.
+    if format == OutputFormat::Pdf && !remote_newer {
+        return (UpToDate, "目标 PDF 已存在（首次匹配）".into());
+    }
+    let size_matches = format == OutputFormat::Pdf || current.size == Some(file.size);
     if !size_matches {
         details.push(format!("大小不同：Canvas {} / 目标 {}", size_label(Some(file.size)), size_label(current.size)));
     }
@@ -594,6 +620,27 @@ fn classify(
     };
     details.push("缺少同步记录".into());
     (status, details.join("，"))
+}
+
+fn local_format_status(
+    file: &File,
+    format: OutputFormat,
+    record: Option<&ManifestFile>,
+    fingerprint: &Fingerprint,
+) -> &'static str {
+    if let Some(record) = record {
+        return match (record.remote_changed(file), target_changed(&record.fingerprint, fingerprint)) {
+            (true, true) => "conflict",
+            (true, false) => "remote_updated",
+            (false, true) => "local_modified",
+            (false, false) => "synced",
+        };
+    }
+    match classify(file, format, None, Some(fingerprint)).0 {
+        PlanStatus::RemoteUpdated => "remote_updated",
+        PlanStatus::Conflict => "conflict",
+        _ => "synced",
+    }
 }
 
 fn local_path(
@@ -929,7 +976,16 @@ impl App {
                         crc64: item.crc64.clone(),
                     }),
             };
-            let (status, reason) = classify(file, format, baseline, fingerprint.as_ref());
+            // Keep an untracked PDF protected from automatic replacement by a sync plan.
+            let (status, reason) = if format == OutputFormat::Pdf
+                && baseline.is_none()
+                && fingerprint.is_some()
+                && !file.url.is_empty()
+            {
+                (PlanStatus::Conflict, "目标 PDF 已存在，缺少同步记录".into())
+            } else {
+                classify(file, format, baseline, fingerprint.as_ref())
+            };
             items.push(SyncPlanItem {
                 entry,
                 output_name: name,
@@ -1176,67 +1232,77 @@ impl App {
             .into_iter()
             .map(|entry| {
                 let file = entry.file;
-                let record = [OutputFormat::Original, OutputFormat::Pdf]
-                    .into_iter()
-                    .filter_map(|format| {
-                        local.get(&file_key(file.id, &file.uuid, format, file.folder_id <= 0))
-                    })
-                    .filter(|record| {
-                        record.relative_folder == entry.relative_folder
-                            && record.display_name == file_name(&file)
-                    })
-                    .max_by(|a, b| a.synced_at.cmp(&b.synced_at));
-                let default_name = safe_name(file_name(&file));
-                let path = local_path(
-                    &root,
-                    legacy,
-                    &entry.relative_folder,
-                    record.map_or(&default_name, |record| &record.output_name),
-                )?;
-                let mut found = local_fingerprint(&path).map(|fingerprint| (path, fingerprint));
-                if found.is_none() {
-                    let alternate =
-                        local_path(&root, legacy, &entry.relative_folder, &default_name)?;
-                    found =
-                        local_fingerprint(&alternate).map(|fingerprint| (alternate, fingerprint));
-                }
-                let status = match (&found, record) {
-                    (None, _) => "not_synced",
-                    (Some((_, fingerprint)), Some(record)) => match (
-                        record.remote_changed(&file),
-                        target_changed(&record.fingerprint, fingerprint),
-                    ) {
-                        (true, true) => "conflict",
-                        (true, false) => "remote_updated",
-                        (false, true) => "local_modified",
-                        (false, false) => "synced",
-                    },
-                    (Some((_, fingerprint)), None) => {
-                        match classify(&file, OutputFormat::Original, None, Some(fingerprint)).0 {
-                            PlanStatus::RemoteUpdated => "remote_updated",
-                            PlanStatus::Conflict => "conflict",
-                            _ => "synced",
+                let mut local_formats = Vec::new();
+                let mut cloud_formats = Vec::new();
+                let mut primary_local = None;
+                let mut primary_cloud = None;
+                for format in [OutputFormat::Original, OutputFormat::Pdf] {
+                    let key = file_key(file.id, &file.uuid, format, file.folder_id <= 0);
+                    if let Some(record) = cloud.get(&key) {
+                        let directory = joined(&targets.cloud_dir, &record.relative_folder);
+                        let path = normalize_jbox_path(&joined(&directory, &record.output_name))?;
+                        let synced_at = record.sync_time();
+                        if primary_cloud.is_none_or(|(time, _)| synced_at >= time) {
+                            primary_cloud = Some((synced_at, cloud_formats.len()));
                         }
+                        cloud_formats.push(CloudFormatStatus {
+                            format,
+                            outdated: record.remote_changed(&file),
+                            path,
+                        });
                     }
-                };
-                let cloud_record = [OutputFormat::Original, OutputFormat::Pdf]
+
+                    let record = local.get(&key);
+                    let (folder, name) = if let Some(record) = record {
+                        (record.relative_folder.as_str(), record.output_name.clone())
+                    } else {
+                        let (name, actual_format) = output_name(&file, format);
+                        if actual_format != format {
+                            continue;
+                        }
+                        (entry.relative_folder.as_str(), name)
+                    };
+                    let path = local_path(&root, legacy, folder, &name)?;
+                    let Some(fingerprint) = local_fingerprint(&path) else {
+                        continue;
+                    };
+                    let synced_at = match record {
+                        Some(record) => record.sync_time(),
+                        None => fingerprint.mtime_ms
+                            .and_then(chrono::DateTime::from_timestamp_millis)
+                            .map(|time| time.fixed_offset()),
+                    };
+                    // Original is inspected first and wins when the timestamps tie.
+                    if primary_local.is_none_or(|(time, _)| synced_at > time) {
+                        primary_local = Some((synced_at, local_formats.len()));
+                    }
+                    local_formats.push(LocalFormatStatus {
+                        format,
+                        status: local_format_status(&file, format, record, &fingerprint),
+                        path: display_path(&path),
+                        legacy: !path.starts_with(&root),
+                    });
+                }
+
+                let local = primary_local.map(|(_, index)| &local_formats[index]);
+                let cloud = primary_cloud.map(|(_, index)| &cloud_formats[index]);
+                let status = ["conflict", "remote_updated", "local_modified", "synced"]
                     .into_iter()
-                    .filter_map(|format| cloud.get(&file_key(file.id, &file.uuid, format, file.folder_id <= 0)))
-                    .max_by(|a, b| a.synced_at.cmp(&b.synced_at));
-                let cloud_path = cloud_record.map(|record| {
-                    joined(&joined(&targets.cloud_dir, &record.relative_folder), &record.output_name)
-                });
+                    .find(|status| local_formats.iter().any(|variant| variant.status == *status))
+                    .unwrap_or("not_synced");
                 Ok(LocalStatus {
                     id: file.id,
-                    uuid: file.uuid.clone(),
+                    uuid: file.uuid,
                     status,
-                    cloud_synced: cloud_record.is_some(),
-                    cloud_outdated: cloud_record.is_some_and(|record| record.remote_changed(&file)),
-                    cloud_path,
-                    legacy: found
-                        .as_ref()
-                        .is_some_and(|(path, _)| !path.starts_with(&root)),
-                    path: found.map(|(path, _)| display_path(&path)),
+                    path: local.map(|variant| variant.path.clone()),
+                    cloud_synced: !cloud_formats.is_empty(),
+                    cloud_outdated: cloud_formats.iter().any(|variant| variant.outdated),
+                    cloud_path: cloud.map(|variant| variant.path.clone()),
+                    legacy: local.is_some_and(|variant| variant.legacy),
+                    primary_local_format: local.map(|variant| variant.format),
+                    primary_cloud_format: cloud.map(|variant| variant.format),
+                    local_formats,
+                    cloud_formats,
                 })
             })
             .collect()
@@ -1483,12 +1549,13 @@ mod tests {
             if status == PlanStatus::RemoteUpdated {
                 assert!(reason.contains("2025-01-01 00:00:00 UTC"));
             }
-            assert_eq!(classify(&remote, OutputFormat::Pdf, None, Some(&current)).0, PlanStatus::Conflict);
+            let pdf_status = if delta < -2000 { PlanStatus::RemoteUpdated } else { PlanStatus::UpToDate };
+            assert_eq!(classify(&remote, OutputFormat::Pdf, None, Some(&current)).0, pdf_status);
         }
     }
 
     #[tokio::test]
-    async fn cloud_status_uses_the_latest_uploaded_format_and_canvas_revision() {
+    async fn office_status_includes_a_pdf_only_sync() {
         let temp = Fixture::new();
         let store = SyncStore {
             config: temp.0.clone(),
@@ -1497,7 +1564,83 @@ mod tests {
             save_dir: temp.0.clone(),
             token: String::new(),
         };
-        let root = store.targets(None, SyncTargetSettings::default()).cloud_dir;
+        let root = store.targets(None, SyncTargetSettings::default()).local_dir;
+        fs::create_dir_all(&root).unwrap();
+        let file = file(1, 3, "讲义.pptx", "https://example.test".into(), 4096);
+        let pdf = Path::new(&root).join("讲义.pdf");
+        fs::write(&pdf, b"%PDF-1.7").unwrap();
+        let record = ManifestFile::new(
+            &file,
+            String::new(),
+            "讲义.pdf".into(),
+            OutputFormat::Pdf,
+            local_fingerprint(&pdf).unwrap(),
+        );
+        store.record(SyncTarget::Local, &root, record).await.unwrap();
+
+        let statuses = App::inspect_status_with_store(
+            &store,
+            None,
+            vec![ScopedFile { file, relative_folder: String::new() }],
+            None,
+        )
+        .await
+        .unwrap();
+        let status = &statuses[0];
+        assert_eq!(status.status, "synced");
+        assert_eq!(status.primary_local_format, Some(OutputFormat::Pdf));
+        assert_eq!(status.path, Some(display_path(&pdf)));
+        assert_eq!(status.local_formats.len(), 1);
+        assert_eq!(status.local_formats[0].format, OutputFormat::Pdf);
+        assert_eq!(status.local_formats[0].status, "synced");
+    }
+
+    #[tokio::test]
+    async fn office_status_finds_an_unrecorded_sibling_pdf_without_comparing_sizes() {
+        let temp = Fixture::new();
+        let store = SyncStore {
+            config: temp.0.clone(),
+            account: "Default".into(),
+            scope: "my".into(),
+            save_dir: temp.0.clone(),
+            token: String::new(),
+        };
+        let root = store.targets(None, SyncTargetSettings::default()).local_dir;
+        fs::create_dir_all(&root).unwrap();
+        let file = file(1, 3, "讲义.pptx", "https://example.test".into(), 4096);
+        let pdf = Path::new(&root).join("讲义.pdf");
+        fs::write(&pdf, b"%PDF-1.7").unwrap();
+
+        let statuses = App::inspect_status_with_store(
+            &store,
+            None,
+            vec![ScopedFile { file, relative_folder: String::new() }],
+            None,
+        )
+        .await
+        .unwrap();
+        let status = &statuses[0];
+        assert_eq!(status.status, "synced");
+        assert_eq!(status.primary_local_format, Some(OutputFormat::Pdf));
+        assert_eq!(status.path, Some(display_path(&pdf)));
+        assert_eq!(status.local_formats.len(), 1);
+        assert_eq!(status.local_formats[0].format, OutputFormat::Pdf);
+        assert_eq!(status.local_formats[0].status, "synced");
+    }
+
+    #[tokio::test]
+    async fn office_status_combines_format_health_and_opens_the_latest_existing_variant() {
+        let temp = Fixture::new();
+        let store = SyncStore {
+            config: temp.0.clone(),
+            account: "Default".into(),
+            scope: "my".into(),
+            save_dir: temp.0.clone(),
+            token: String::new(),
+        };
+        let targets = store.targets(None, SyncTargetSettings::default());
+        let local_dir = Path::new(&targets.local_dir).join("资料");
+        fs::create_dir_all(&local_dir).unwrap();
         let file = file(1, 3, "讲义.pptx", "https://example.test".into(), 4096);
         let mut older_revision = file.clone();
         older_revision.size = 1024;
@@ -1515,40 +1658,71 @@ mod tests {
                 "2025-01-02T00:00:00Z",
             ),
         ] {
+            let path = local_dir.join(name);
+            fs::write(&path, b"synced bytes").unwrap();
             let mut record = ManifestFile::new(
                 file,
                 "资料".into(),
                 name.into(),
                 format,
-                Fingerprint::default(),
+                local_fingerprint(&path).unwrap(),
             );
             record.synced_at = synced_at.into();
             store
-                .record(SyncTarget::Cloud, &root, record)
+                .record(SyncTarget::Local, &targets.local_dir, record.clone())
+                .await
+                .unwrap();
+            store
+                .record(SyncTarget::Cloud, &targets.cloud_dir, record)
                 .await
                 .unwrap();
         }
+        let original = local_dir.join("讲义.pptx");
+        let pdf = local_dir.join("讲义 (1).pdf");
+        fs::write(&original, b"original edited after sync").unwrap();
+        let entry = ScopedFile { file, relative_folder: "资料".into() };
 
-        let mut changed = file.clone();
-        changed.uuid = "new-revision".into();
-        for (file, outdated) in [(file, false), (changed, true)] {
-            let status = App::inspect_status_with_store(
-                &store,
-                None,
-                vec![ScopedFile {
-                    file,
-                    relative_folder: "资料".into(),
-                }],
-                None,
-            )
+        let status = App::inspect_status_with_store(&store, None, vec![entry.clone()], None)
             .await
             .unwrap()
             .pop()
             .unwrap();
-            assert!(status.cloud_synced);
-            assert_eq!(status.cloud_outdated, outdated);
-            assert_eq!(status.cloud_path, Some(format!("{root}/资料/讲义 (1).pdf")));
-        }
+        assert_eq!(status.status, "conflict");
+        assert_eq!(status.primary_local_format, Some(OutputFormat::Pdf));
+        assert_eq!(status.path, Some(display_path(&pdf)));
+        assert_eq!(
+            status.local_formats.iter()
+                .map(|variant| (variant.format, variant.status, variant.path.clone()))
+                .collect::<Vec<_>>(),
+            [
+                (OutputFormat::Original, "conflict", display_path(&original)),
+                (OutputFormat::Pdf, "synced", display_path(&pdf)),
+            ],
+        );
+        assert!(status.cloud_synced);
+        assert!(status.cloud_outdated);
+        assert_eq!(status.primary_cloud_format, Some(OutputFormat::Pdf));
+        let cloud_pdf = format!("{}/资料/讲义 (1).pdf", targets.cloud_dir);
+        assert_eq!(status.cloud_path, Some(cloud_pdf.clone()));
+        assert_eq!(
+            status.cloud_formats.iter()
+                .map(|variant| (variant.format, variant.outdated, variant.path.clone()))
+                .collect::<Vec<_>>(),
+            [
+                (OutputFormat::Original, true, format!("{}/资料/讲义.pptx", targets.cloud_dir)),
+                (OutputFormat::Pdf, false, cloud_pdf),
+            ],
+        );
+
+        fs::remove_file(&pdf).unwrap();
+        let status = App::inspect_status_with_store(&store, None, vec![entry], None)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(status.primary_local_format, Some(OutputFormat::Original));
+        assert_eq!(status.path, Some(display_path(&original)));
+        assert_eq!(status.local_formats.len(), 1);
     }
 
     #[tokio::test]

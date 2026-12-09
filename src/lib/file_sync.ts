@@ -85,15 +85,32 @@ export interface CloudSyncRecord {
   account: string;
 }
 
+export interface LocalFormatStatus {
+  format: FileOutputFormat;
+  status: "synced" | "remote_updated" | "local_modified" | "conflict";
+  path: string;
+  legacy: boolean;
+}
+
+export interface CloudFormatStatus {
+  format: FileOutputFormat;
+  outdated: boolean;
+  path: string;
+}
+
 export interface LocalFileStatus {
   id: number;
   uuid: string;
-  status: "synced" | "remote_updated" | "local_modified" | "conflict" | "not_synced";
+  status: LocalFormatStatus["status"] | "not_synced";
   path?: string | null;
   cloudSynced: boolean;
   cloudOutdated?: boolean;
   cloudPath?: string | null;
   legacy: boolean;
+  localFormats?: LocalFormatStatus[];
+  cloudFormats?: CloudFormatStatus[];
+  primaryLocalFormat?: FileOutputFormat | null;
+  primaryCloudFormat?: FileOutputFormat | null;
 }
 
 /** Keep the course path preview in sync with term_name in src-tauri/src/utils/download.rs. */

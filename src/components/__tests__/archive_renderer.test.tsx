@@ -22,6 +22,17 @@ vi.mock("@cyntler/react-doc-viewer", async () => {
 });
 afterEach(() => { cleanup(); vi.clearAllMocks(); vi.unstubAllGlobals(); });
 
+it("shows a localized download option if an external archive cannot be fetched", async () => {
+  const uri = "https://example.test/materials.zip";
+  vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+  const mainState: IMainState = { currentFileNo: 0, documents: [], language: "en",
+    currentDocument: { uri, fileName: "materials.zip" } };
+  render(<ArchiveRenderer mainState={mainState} />);
+
+  expect(await screen.findByRole("alert")).toHaveTextContent("无法读取压缩包，请下载到本地查看。");
+  expect(screen.getByRole("link", { name: "下载原文件" })).toHaveAttribute("href", uri);
+});
+
 it("does not reload the selected document when expanding another archive folder", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, blob: async () => new Blob(["archive"]) })));
   const file = new File(["notes"], "课件.txt");

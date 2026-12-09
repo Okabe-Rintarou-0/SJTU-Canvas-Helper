@@ -27,6 +27,7 @@ import {
 import { getFileType } from "../lib/utils";
 import { PreviewErrorContext } from "./preview_error";
 import {
+  archivePreviewType,
   createPreviewRenderers,
   fetchPreviewSample,
   isPreviewText,
@@ -41,7 +42,10 @@ type PreviewAttempt = {
   mode: PreviewMode;
   failed: PreviewMode[];
   exhausted?: boolean;
+  error?: string;
 };
+
+class PreviewDownloadError extends Error {}
 
 function needsOfficeConversion(file: File) {
   return /\.(?:doc|ppt)$/i.test(file.display_name);
@@ -74,10 +78,17 @@ async function resolveLocalDocument(file: File, signal: AbortSignal, objectUrls:
     if (sample && isPreviewText(sample)) fileType = "txt";
   }
 
-  if (fileType && textPreviewType(fileType) && canReadThroughCanvas) {
+  if (fileType && (textPreviewType(fileType) || archivePreviewType(fileType)) && canReadThroughCanvas) {
     // Canvas download redirects can be blocked by the WebView's cross-origin policy.
     const content = await invoke<ArrayBuffer>("read_canvas_preview_file", { fileId: file.id })
-      .catch(() => undefined);
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        if (message.startsWith("文件过大（超过 ")) throw new PreviewDownloadError(message);
+        if (archivePreviewType(fileType)) {
+          throw new PreviewDownloadError("无法从 Canvas 读取压缩包，请检查网络或重新登录后重试。");
+        }
+        return undefined;
+      });
     signal.throwIfAborted();
     if (content !== undefined) {
       uri = URL.createObjectURL(new Blob([content]));
@@ -176,15 +187,15 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
   const showCanvas = attempt.mode === "canvas" && !attempt.exhausted;
   const docs = ready ? loaded.docs : undefined;
 
-  const fail = useCallback((mode: PreviewMode) => {
+  const fail = useCallback((mode: PreviewMode, error?: string) => {
     setAttempt((current) => {
       if (current.mode !== mode || current.exhausted) return current;
       const failed = [...current.failed, mode];
       const alternative = mode === "canvas" ? "local" : "canvas";
-      if (!failed.includes(alternative) && (alternative === "local" || onlineFile)) {
+      if (!error && !failed.includes(alternative) && (alternative === "local" || onlineFile)) {
         return { mode: alternative, failed };
       }
-      return { ...current, failed, exhausted: true };
+      return { ...current, failed, exhausted: true, error };
     });
   }, [onlineFile]);
   const failLocal = useCallback(() => fail("local"), [fail]);
@@ -213,12 +224,16 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
     const objectUrls: string[] = [];
     void Promise.all(files.map((file) => resolveLocalDocument(file, controller.signal, objectUrls)))
       .then((docs) => { if (!controller.signal.aborted) setLoaded({ attempt, docs }); })
-      .catch(() => { if (!controller.signal.aborted) failLocal(); });
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) {
+          fail("local", error instanceof PreviewDownloadError ? error.message : undefined);
+        }
+      });
     return () => {
       controller.abort();
       objectUrls.forEach((url) => URL.revokeObjectURL(url));
     };
-  }, [open, files, attempt, failLocal]);
+  }, [open, files, attempt, fail]);
 
   const switchMode = () => {
     setAttempt(({ mode, failed }) => {
@@ -238,6 +253,7 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
       <PreviewUnavailable
         fileName={primaryFile?.display_name ?? ""}
         document={primaryFile?.url ? { uri: primaryFile.url } : undefined}
+        error={attempt.error}
         failed
       />
     ) : !ready ? (

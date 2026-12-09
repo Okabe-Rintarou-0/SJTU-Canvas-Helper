@@ -34,6 +34,8 @@ pub enum AppError {
     DocumentConversion(String),
     #[error("File preview failed: {0}")]
     FilePreview(String),
+    #[error("文件过大（超过 {0} MB），请下载到本地查看")]
+    PreviewFileTooLarge(usize),
     #[error("Canvas 引用：{0}")]
     AgentReference(String),
     #[error("Submission upload error: {0}")]

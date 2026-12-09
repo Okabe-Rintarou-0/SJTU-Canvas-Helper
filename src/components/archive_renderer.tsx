@@ -6,7 +6,7 @@ import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import FolderRoundedIcon from "@mui/icons-material/FolderRounded";
 import InsertDriveFileRoundedIcon from "@mui/icons-material/InsertDriveFileRounded";
-import { Alert, Box, Button, CircularProgress, Divider, List, ListItemButton, Stack, Typography } from "@mui/material";
+import { Box, Button, CircularProgress, Divider, List, ListItemButton, Stack, Typography } from "@mui/material";
 import { Archive } from "libarchive.js";
 import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { DownloadCourseContext } from "../lib/download_context";
@@ -107,14 +107,16 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
     setSelection(undefined);
     setPendingPath(undefined);
     activePath.current = undefined;
-    Archive.init({ workerUrl: archiveWorkerUrl });
     void (async () => {
+      let reading = true;
       try {
         // Keep the compressed bytes as a Blob instead of converting to and from a data URL.
         const response = await fetch(uri, { signal: controller.signal, headers: requestHeaders });
         if (!response.ok) throw new Error("无法载入压缩包");
         const blob = await response.blob();
         if (controller.signal.aborted) return;
+        reading = false;
+        Archive.init({ workerUrl: archiveWorkerUrl });
         archive = await Archive.open(new File([blob], archiveName ?? "archive"));
         if (controller.signal.aborted) {
           await archive.close();
@@ -128,7 +130,9 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
       } catch (failure) {
         if (!controller.signal.aborted) {
           consoleLog(LOG_LEVEL_ERROR, failure);
-          setError(failure instanceof Error ? failure.message : String(failure));
+          setError(reading
+            ? "无法读取压缩包，请下载到本地查看。"
+            : "无法解析压缩包，请确认文件可正常解压。");
         }
       } finally {
         if (!controller.signal.aborted) setLoading(false);
@@ -253,9 +257,7 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
             </Stack>
           </Box>
         ) : error ? (
-          <Alert severity="error" sx={{ m: 2 }}>
-            解析失败：{error}
-          </Alert>
+          <PreviewUnavailable document={currentDocument} fileName={archiveName ?? ""} error={error} failed />
         ) : (
           <Box
             sx={{

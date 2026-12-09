@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import type { DocRenderer, DocRendererProps, IDocument } from "@cyntler/react-doc-viewer";
 import PreviewModal, { FilePreviewContent } from "../preview_modal";
 import type { AppConfig, File } from "../../lib/model";
 import { configSlice, configStore } from "../../lib/store";
@@ -11,13 +12,30 @@ const setPreviewMode = (mode?: AppConfig["file_preview_mode"]) => {
 const mocks = vi.hoisted(() => ({ loads: vi.fn(), invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
 vi.mock("../../lib/utils", () => ({ getFileType: async (name: string) => name.toLowerCase().split(".").pop() }));
-vi.mock("../renderers", () => ({ BasicRenderers: [{ fileTypes: ["pdf", "pptx"] }] }));
+vi.mock("../archive_renderer", () => ({
+  default: ({ mainState }: DocRendererProps) => (
+    <div data-testid="archive-renderer">{mainState.currentDocument?.uri}</div>
+  ),
+}));
 vi.mock("@cyntler/react-doc-viewer", async () => {
   const { useContext, useEffect } = await import("react");
   const { PreviewErrorContext } = await import("../preview_error");
-  return { default: function DocumentViewer({ documents, config }: { documents: { uri: string }[]; config: { header: { disableHeader: boolean } } }) {
+  const { archivePreviewType } = await import("../preview_file_loader");
+  return { VideoRenderer: { fileTypes: ["video/mp4"] }, default: function DocumentViewer({
+    documents, config, pluginRenderers,
+  }: {
+    documents: IDocument[];
+    config: { header: { disableHeader: boolean } };
+    pluginRenderers: DocRenderer[];
+  }) {
     const onFailure = useContext(PreviewErrorContext);
     useEffect(() => { mocks.loads(documents); }, [documents]);
+    const document = documents[0];
+    const fileType = document?.fileType;
+    const Archive = fileType && archivePreviewType(fileType)
+      ? pluginRenderers.find((renderer) => renderer.fileTypes.includes(fileType))
+      : undefined;
+    if (Archive) return <Archive mainState={{ currentDocument: document, documents, currentFileNo: 0, language: "en" }} />;
     return <div data-testid="document-viewer" data-header-hidden={config.header.disableHeader}>
       {documents.map((doc) => doc.uri).join(",")}
       <button onClick={onFailure}>模拟渲染失败</button>
@@ -155,6 +173,46 @@ it.each([["README.md", "md"], ["Dockerfile", "dockerfile"]])(
     expect(revokeObjectURL).toHaveBeenCalledWith("blob:canvas-text");
   },
 );
+
+it.each([
+  { name: "资料.zip", type: "application/octet-stream", fileType: "zip" },
+  { name: "Archive", type: "application/zip", fileType: "application/zip" },
+])("passes a blob URL to ArchiveRenderer for Canvas $name", async ({ name, type, fileType }) => {
+  const file = { id: 58, url: "https://example.test/files/58/download", display_name: name, "content-type": type } as File;
+  const createObjectURL = vi.fn(() => "blob:canvas-archive");
+  const revokeObjectURL = vi.fn();
+  vi.stubGlobal("URL", class extends URL {
+    static createObjectURL = createObjectURL;
+    static revokeObjectURL = revokeObjectURL;
+  });
+  const content = new Uint8Array([0x50, 0x4b, 0x05, 0x06]).buffer;
+  mocks.invoke.mockResolvedValueOnce(content);
+  const view = render(<PreviewModal open files={[file]} />);
+
+  expect(await screen.findByTestId("archive-renderer")).toHaveTextContent("blob:canvas-archive");
+  expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("read_canvas_preview_file", { fileId: 58 });
+  expect(createObjectURL).toHaveBeenCalledWith(expect.any(Blob));
+  expect(mocks.loads).toHaveBeenCalledWith([{ uri: "blob:canvas-archive", fileName: name, fileType }]);
+  view.unmount();
+  expect(revokeObjectURL).toHaveBeenCalledWith("blob:canvas-archive");
+});
+
+it.each([
+  ["文件过大（超过 64 MB），请下载到本地查看", "文件过大（超过 64 MB），请下载到本地查看"],
+  ["Network error", "无法从 Canvas 读取压缩包，请检查网络或重新登录后重试。"],
+])("shows an archive download error when Canvas rejects the request (%s)", async (error, expected) => {
+  const file = { id: 59, url: "https://example.test/files/59/download", display_name: "资料.zip" } as File;
+  const fetch = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  mocks.invoke.mockRejectedValueOnce(error);
+  render(<PreviewModal open files={[file]} />);
+
+  expect(await screen.findByRole("alert")).toHaveTextContent(expected);
+  expect(screen.getByRole("link", { name: "下载原文件" })).toHaveAttribute("href", file.url);
+  expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("read_canvas_preview_file", { fileId: 59 });
+  expect(fetch).not.toHaveBeenCalled();
+  expect(screen.queryByTestId("archive-renderer")).not.toBeInTheDocument();
+});
 
 it.each([
   { name: ".env", type: "application/octet-stream", prefix: [78, 65, 77, 69, 61, 65], expected: "txt", sample: true },

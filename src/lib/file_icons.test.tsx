@@ -16,6 +16,8 @@ it.each([
   ["作业.docx", "DescriptionOutlinedIcon", "rgb(37, 99, 235)"],
   ["Slides.pptx", "SlideshowOutlinedIcon", "rgb(234, 88, 12)"],
   ["成绩.csv", "TableChartOutlinedIcon", "rgb(22, 163, 74)"],
+  ["资料.7z", "FolderZipOutlinedIcon", "rgb(161, 98, 7)"],
+  ["project.zip", "FolderZipOutlinedIcon", "rgb(161, 98, 7)"],
 ])("renders the MUI Outlined icon for %s at both sizes", (display_name, testId, color) => {
   const file = { display_name } as File;
   const { container } = render(<>{getFileIcon(file)}{getBigFileIcon(file)}</>);
@@ -31,7 +33,6 @@ it.each([
 it.each([
   ["实验.ipynb", "", "file-code", "#4f46e5"],
   ["README.md", "", "file-text", "#64748b"],
-  ["资料.7z", "", "file-archive", "#a16207"],
   ["截图.png", "", "file-image", "#0891b2"],
   ["实验截图", "image/png", "file-image", "#0891b2"],
   ["录屏.mp4", "", "file-video-camera", "#7c3aed"],

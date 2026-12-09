@@ -175,11 +175,39 @@ const COURSE_FILES = "course files";
 const MY_FILES = "my files";
 const JBOX_URL = "https://pan.sjtu.edu.cn/web/desktop/personalSpace";
 const localIndicators = {
-  synced: { label: "本地已同步", Icon: CheckCircleRoundedIcon, color: "success" },
-  remote_updated: { label: "本地有更新", Icon: UpdateRoundedIcon, color: "warning" },
-  local_modified: { label: "本地已修改", Icon: EditRoundedIcon, color: "warning" },
-  conflict: { label: "本地冲突", Icon: ErrorRoundedIcon, color: "error" },
+  synced: { health: "已同步", Icon: CheckCircleRoundedIcon, color: "success" },
+  remote_updated: { health: "有更新", Icon: UpdateRoundedIcon, color: "warning" },
+  local_modified: { health: "已修改", Icon: EditRoundedIcon, color: "warning" },
+  conflict: { health: "冲突", Icon: ErrorRoundedIcon, color: "error" },
 } as const;
+
+const syncFormatNames = { original: "原文件", pdf: "PDF 版" } as const;
+
+function SyncStatusTooltip({ file, label, formats, primaryFormat, legacy }: {
+  file: File;
+  label: string;
+  formats?: { format: FileOutputFormat; health: string }[];
+  primaryFormat?: FileOutputFormat | null;
+  legacy?: boolean;
+}) {
+  let summary = label;
+  let open = "单击打开";
+  if (canConvertFileToPdf(file) || primaryFormat === "pdf" || formats?.some(({ format }) => format === "pdf")) {
+    const primary = primaryFormat ?? formats?.[0]?.format ?? "original";
+    const versions = formats?.length ? formats : [{ format: primary }];
+    if (formats?.length === 2 && formats[0].health !== formats[1].health) {
+      summary = formats.map(({ format, health }) => syncFormatNames[format] + health).join(" · ");
+    } else {
+      summary += " · " + versions.map(({ format }) => syncFormatNames[format]).join("、");
+    }
+    open += primary === "pdf" ? " PDF" : "原文件";
+  }
+  return <>
+    <div>{summary}{legacy ? "（旧目录）" : ""}</div>
+    <div>{open} · Ctrl+单击打开目录</div>
+  </>;
+}
+
 const EXPLAINABLE_FILE_EXTS = [".pdf", ".docx"];
 const fileActionSx = {
   minWidth: { xs: 28, xl: 0 }, px: { xs: 0.25, xl: 1 }, whiteSpace: "nowrap",
@@ -970,21 +998,19 @@ export default function FilesPage() {
                                     {file.display_name}
                                   </MuiLink>
                                   {localIndicator && (
-                                    <Tooltip describeChild title={<>
-                                      <div>{localIndicator.label}{status?.legacy ? "（旧目录）" : ""}</div>
-                                      <div>单击打开 · Ctrl+单击打开目录</div>
-                                    </>}>
-                                      <IconButton size="small" aria-label={localIndicator.label} sx={syncStatusButtonSx}
+                                    <Tooltip describeChild title={<SyncStatusTooltip file={file} label={"本地" + localIndicator.health}
+                                      formats={status?.localFormats?.map((variant) => ({ format: variant.format, health: localIndicators[variant.status].health }))}
+                                      primaryFormat={status?.primaryLocalFormat} legacy={status?.legacy} />}>
+                                      <IconButton size="small" aria-label={"本地" + localIndicator.health} sx={syncStatusButtonSx}
                                         onClick={(event) => openLocal(file, event.ctrlKey || event.metaKey)}>
                                         <localIndicator.Icon color={localIndicator.color} />
                                       </IconButton>
                                     </Tooltip>
                                   )}
                                   {status?.cloudSynced && (
-                                    <Tooltip describeChild title={<>
-                                      <div>{cloudLabel}</div>
-                                      <div>单击打开 · Ctrl+单击打开目录</div>
-                                    </>}>
+                                    <Tooltip describeChild title={<SyncStatusTooltip file={file} label={cloudLabel}
+                                      formats={status.cloudFormats?.map(({ format, outdated }) => ({ format, health: outdated ? "有更新" : "已同步" }))}
+                                      primaryFormat={status.primaryCloudFormat} />}>
                                       <Box component="span" sx={{ display: "inline-flex" }}>
                                         <IconButton size="small" aria-label={cloudLabel} sx={syncStatusButtonSx}
                                           loading={openingCloudFiles.has(file.key)} onClick={(event) => {

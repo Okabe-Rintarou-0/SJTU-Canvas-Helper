@@ -414,7 +414,9 @@ it("sorts folder files, separates preview from Canvas, and queues batches", asyn
 it("uses bound directories for transfers and opens files from the status icons and menu", async () => {
   const course = { id: 37, name: "测试课程", term: { id: 2, name: "Fall" } } as Course;
   const file = { ...mocks.files[0], filename: "作业.pdf", folder_id: 2 };
-  const other = { ...file, id: 13, key: "other", uuid: "other", display_name: "未下载.pdf" };
+  const slides = { ...file, id: 13, key: "slides", uuid: "slides", display_name: "讲义.pptx", filename: "讲义.pptx" };
+  const slidesLocal = "D:/Canvas/下载/讲义.pdf";
+  const slidesCloud = syncTargets.cloudDir + "/讲义.pptx";
   const cloudParent = syncTargets.cloudDir + "/归档";
   const cloudPath = cloudParent + "/作业 (1).pdf";
   const cloudUrl = "https://pan.sjtu.edu.cn/web/preview/doc?name=assignment.pdf";
@@ -428,10 +430,18 @@ it("uses bound directories for transfers and opens files from the status icons a
     if (command === "get_file_sync_targets") return syncTargets;
     if (command === "prepare_sync_target_dir") return syncTargets.localDir;
     if (command === "list_course_folders") return [{ id: 2, name: "course files" }];
-    if (command === "list_folder_files") return [file, other];
+    if (command === "list_folder_files") return [file, slides];
     if (command === "inspect_files_local_status") return [
       { id: file.id, uuid: file.uuid, path: "D:/Canvas/下载/作业.pdf", status: "synced", legacy: true, cloudSynced: true, cloudPath },
-      { id: other.id, uuid: other.uuid, status: "not_synced", cloudSynced: true, cloudOutdated: true },
+      {
+        id: slides.id, uuid: slides.uuid, status: "synced", path: slidesLocal, primaryLocalFormat: "pdf",
+        localFormats: [{ format: "pdf", status: "synced", path: slidesLocal, legacy: false }],
+        cloudSynced: true, cloudOutdated: true, cloudPath: slidesCloud, primaryCloudFormat: "original",
+        cloudFormats: [
+          { format: "original", outdated: false, path: slidesCloud },
+          { format: "pdf", outdated: true, path: syncTargets.cloudDir + "/讲义.pdf" },
+        ],
+      },
     ];
     if (command === "get_jbox_file_open_url") return cloudUrl;
     if (command === "get_jbox_folder_open_url") return cloudFolderUrl;
@@ -445,7 +455,10 @@ it("uses bound directories for transfers and opens files from the status icons a
     const cloud = row.getByRole("button", { name: "云盘已同步" });
     expect(local.querySelector("svg")).toHaveClass("MuiSvgIcon-colorSuccess");
     expect(cloud.querySelector("svg")).toHaveClass("MuiSvgIcon-colorSuccess");
-    expect(screen.getByRole("button", { name: "云盘有更新" }).querySelector("svg")).toHaveClass("MuiSvgIcon-colorWarning");
+    const slidesRow = within((await screen.findByRole("button", { name: slides.display_name })).closest("tr")!);
+    const slidesLocalIcon = slidesRow.getByRole("button", { name: "本地已同步" });
+    const slidesCloudIcon = slidesRow.getByRole("button", { name: "云盘有更新" });
+    expect(slidesCloudIcon.querySelector("svg")).toHaveClass("MuiSvgIcon-colorWarning");
     for (const [icon, label] of [[local, "本地已同步（旧目录）"], [cloud, "云盘已同步"]] as const) {
       fireEvent.mouseOver(icon);
       expect(await screen.findByRole("tooltip", { name: label + " 单击打开 · Ctrl+单击打开目录" })).toBeVisible();
@@ -471,6 +484,19 @@ it("uses bound directories for transfers and opens files from the status icons a
     fireEvent.click(cloud, { ctrlKey: true });
     expect(mocks.invoke).toHaveBeenLastCalledWith("get_jbox_folder_open_url", { path: cloudParent, fallbackToAncestor: false });
     await waitFor(() => expect(mocks.openExternal).toHaveBeenLastCalledWith(cloudFolderUrl));
+
+    for (const [icon, label] of [
+      [slidesLocalIcon, "本地已同步 · PDF 版 单击打开 PDF"],
+      [slidesCloudIcon, "原文件已同步 · PDF 版有更新 单击打开原文件"],
+    ] as const) {
+      fireEvent.mouseOver(icon);
+      expect(await screen.findByRole("tooltip", { name: label + " · Ctrl+单击打开目录" })).toBeVisible();
+      fireEvent.mouseLeave(icon);
+    }
+    fireEvent.click(slidesLocalIcon);
+    expect(mocks.invoke).toHaveBeenLastCalledWith("open_local_path", { path: slidesLocal });
+    fireEvent.click(slidesCloudIcon);
+    expect(mocks.invoke).toHaveBeenCalledWith("get_jbox_file_open_url", { path: slidesCloud });
 
     expect(fireEvent.contextMenu(name, { clientX: 120, clientY: 100 })).toBe(true);
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();

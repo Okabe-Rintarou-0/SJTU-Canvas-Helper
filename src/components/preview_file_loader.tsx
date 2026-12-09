@@ -8,6 +8,16 @@ export function textPreviewType(fileType: string) {
     || CODE_LIKE_EXTENSIONS.includes(fileType);
 }
 
+export const ARCHIVE_PREVIEW_TYPES = [
+  "zip", "rar", "tar", "7z", "gz",
+  "application/zip", "application/x-zip-compressed", "application/x-rar-compressed",
+  "application/x-tar", "application/x-7z-compressed", "application/gzip",
+];
+
+export function archivePreviewType(fileType: string) {
+  return ARCHIVE_PREVIEW_TYPES.includes(fileType);
+}
+
 export function knownPreviewType(fileType: string, contentType: string, renderers: readonly DocRenderer[]) {
   const mime = contentType.split(";")[0].trim().toLowerCase();
   const supported = (type: string) =>

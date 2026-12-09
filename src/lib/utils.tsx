@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import DescriptionOutlinedIcon from "@mui/icons-material/DescriptionOutlined";
+import FolderZipOutlinedIcon from "@mui/icons-material/FolderZipOutlined";
 import PictureAsPdfOutlinedIcon from "@mui/icons-material/PictureAsPdfOutlined";
 import SlideshowOutlinedIcon from "@mui/icons-material/SlideshowOutlined";
 import TableChartOutlinedIcon from "@mui/icons-material/TableChartOutlined";
@@ -10,7 +11,7 @@ import { check } from "@tauri-apps/plugin-updater";
 import dayjs, { Dayjs } from "dayjs";
 import { toUint8Array } from "js-base64";
 import {
-  File as FileGlyph, FileArchive, FileCode, FileImage, FileText, FileVideoCamera, FileVolume,
+  File as FileGlyph, FileCode, FileImage, FileText, FileVideoCamera, FileVolume,
   type LucideIcon,
 } from "lucide-react";
 import { getConfig } from "./config";
@@ -215,7 +216,7 @@ const fileIconCategories: (FileIconStyle & { extensions: string[]; mime?: string
       "ipynb", "tex", "m", "r", "vue", "php", "rb", "json"],
   },
   { Icon: FileText, color: "#64748b", extensions: ["md", "txt", "log"] },
-  { Icon: FileArchive, color: "#a16207", extensions: ["zip", "7z", "rar", "tar", "gz", "bz2", "xz"] },
+  { MuiIcon: FolderZipOutlinedIcon, color: "#a16207", extensions: ["zip", "7z", "rar", "tar", "gz", "bz2", "xz"] },
   { Icon: FileImage, color: "#0891b2", mime: "image", extensions: ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "heic"] },
   { Icon: FileVideoCamera, color: "#7c3aed", mime: "video", extensions: ["mp4", "mov", "mkv", "avi", "flv", "webm", "m4v"] },
   { Icon: FileVolume, color: "#0f766e", mime: "audio", extensions: ["mp3", "wav", "flac", "aac", "ogg", "m4a"] },

@@ -4,10 +4,11 @@ import InsertDriveFileOutlinedIcon from "@mui/icons-material/InsertDriveFileOutl
 import { Button, Stack, Typography } from "@mui/material";
 import type { IDocument } from "@cyntler/react-doc-viewer";
 
-export default function PreviewUnavailable({ document, fileName, failed }: {
+export default function PreviewUnavailable({ document, fileName, failed, error }: {
   document: IDocument | undefined;
   fileName: string;
   failed?: boolean;
+  error?: string;
 }) {
   const url = document?.uri;
   return (
@@ -17,6 +18,7 @@ export default function PreviewUnavailable({ document, fileName, failed }: {
         {failed ? "文件预览失败" : "此格式暂不支持预览"}
       </Typography>
       <Typography variant="body2" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>{fileName}</Typography>
+      {error && <Typography variant="body2" color="error" role="alert">{error}</Typography>}
       {url && /^(?:https?:|blob:)/i.test(url) && (
         <Stack direction="row" gap={1} flexWrap="wrap" justifyContent="center">
           <Button component="a" href={url} download={fileName} variant="outlined" startIcon={<DownloadRoundedIcon />}>
