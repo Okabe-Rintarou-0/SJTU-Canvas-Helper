@@ -414,6 +414,7 @@ impl Client {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn upload_content<F: Fn(ProgressPayload) + Send>(
         &self,
         data: &[u8],

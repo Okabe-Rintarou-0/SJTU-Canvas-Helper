@@ -123,7 +123,8 @@ enum PlanStatus {
     New,
     RemoteUpdated,
     Conflict,
-    UpToDate,
+    #[serde(rename = "up_to_date")]
+    Synced,
     Unavailable,
 }
 
@@ -623,8 +624,8 @@ fn classify(
         let (status, reason) = match (remote_changed, local_changed) {
             (true, true) => (Conflict, "Canvas 和目标文件均已更改"),
             (true, false) => (RemoteUpdated, "Canvas 文件较上次同步有更新"),
-            (false, true) => (UpToDate, "目标文件已修改，Canvas 文件无更新"),
-            (false, false) => (UpToDate, "Canvas 和目标文件均无更新"),
+            (false, true) => (Synced, "目标文件已修改，Canvas 文件无更新"),
+            (false, false) => (Synced, "Canvas 和目标文件均无更新"),
         };
         let mut details = vec![reason.to_owned()];
         if remote_changed {
@@ -652,7 +653,7 @@ fn classify(
     }
     // A converted PDF has a different byte size from the Canvas Office file.
     if format == OutputFormat::Pdf && !remote_newer {
-        return (UpToDate, "目标 PDF 已存在（首次匹配）".into());
+        return (Synced, "目标 PDF 已存在（首次匹配）".into());
     }
     let size_matches = format == OutputFormat::Pdf || current.size == Some(file.size);
     if !size_matches {
@@ -661,7 +662,7 @@ fn classify(
     let status = match (remote_newer, size_matches) {
         (true, _) => RemoteUpdated,
         (false, false) => Conflict,
-        (false, true) => return (UpToDate, "目标文件大小一致（首次匹配）".into()),
+        (false, true) => return (Synced, "目标文件大小一致（首次匹配）".into()),
     };
     details.push("缺少同步记录".into());
     (status, details.join("，"))
@@ -1129,6 +1130,7 @@ impl App {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn download_with_store<F: Fn(ProgressPayload) + Send>(
         &self,
         store: &SyncStore,
@@ -1500,6 +1502,7 @@ impl App {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn upload_scoped_file<F: Fn(ProgressPayload) + Send + Sync>(
         &self,
         file: &File,
@@ -1653,8 +1656,8 @@ mod tests {
         let remote = file(1, 3, "讲义.pptx", "https://example.test".into(), 4_096);
         let mtime = remote_modified(&remote).unwrap().timestamp_millis();
         for (size, delta, status) in [
-            (4_096, 3_000, PlanStatus::UpToDate),
-            (4_096, 0, PlanStatus::UpToDate),
+            (4_096, 3_000, PlanStatus::Synced),
+            (4_096, 0, PlanStatus::Synced),
             (4_096, -3_000, PlanStatus::RemoteUpdated),
             (2_048, 3_000, PlanStatus::Conflict),
             (2_048, -3_000, PlanStatus::RemoteUpdated),
@@ -1668,7 +1671,7 @@ mod tests {
             if status == PlanStatus::RemoteUpdated {
                 assert!(reason.contains("2025-01-01 00:00:00 UTC"));
             }
-            let pdf_status = if delta < -2000 { PlanStatus::RemoteUpdated } else { PlanStatus::UpToDate };
+            let pdf_status = if delta < -2000 { PlanStatus::RemoteUpdated } else { PlanStatus::Synced };
             assert_eq!(classify(&remote, OutputFormat::Pdf, None, Some(&current)).0, pdf_status);
         }
     }
@@ -2054,7 +2057,7 @@ mod tests {
             HashMap::from([
                 (1, PlanStatus::RemoteUpdated),
                 (2, PlanStatus::Conflict),
-                (3, PlanStatus::UpToDate),
+                (3, PlanStatus::Synced),
                 (6, PlanStatus::New),
                 (7, PlanStatus::Unavailable)
             ])

@@ -842,6 +842,7 @@ async fn download_file<R: Runtime>(window: Window<R>, file: File, course: Option
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn download_course_file<R: Runtime>(
     window: Window<R>,
     file: File, course: Course, folder_path: String,
@@ -853,6 +854,7 @@ async fn download_course_file<R: Runtime>(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn download_course_file_as_pdf(
     file: File, course: Course, folder_path: String,
     target_dir: Option<String>, override_name: Option<String>, save_path: Option<String>,
@@ -863,6 +865,7 @@ async fn download_course_file_as_pdf(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn download_my_file<R: Runtime>(
     window: Window<R>,
     file: File, folder_path: String,
