@@ -27,7 +27,7 @@ impl From<&Course> for DownloadCourse {
 
 // Canvas and video space label the same term differently. Normalize only a
 // recognized academic year/semester; preserve other institution-defined names.
-fn term_name(value: &str) -> String {
+pub(crate) fn term_name(value: &str) -> String {
     static YEARS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(20\d{2})\s*[-_/]\s*(20\d{2})").unwrap());
     static SEMESTER: LazyLock<Regex> =

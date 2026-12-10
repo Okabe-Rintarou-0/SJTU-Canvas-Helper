@@ -9,12 +9,15 @@ use crate::{
     error::{AppError, Result},
     model::{
         Assignment, CalendarEvent, Colors, Course, DiscussionTopic, File, Folder,
-        FoldersAndFiles, FullDiscussion, Module, ModuleItem, ProgressPayload, RelationshipEdge,
+        FullDiscussion, Module, ModuleItem, ProgressPayload, RelationshipEdge,
         RelationshipNode, RelationshipNodeType, RelationshipTopo, Submission, SubmissionUploadResult,
         SubmissionUploadSuccessResponse, User, UserSubmissions,
     },
     utils::{self, file::get_file_name},
 };
+
+pub(crate) const PREVIEW_FILE_LIMIT_MB: usize = 64;
+pub(crate) const PREVIEW_FILE_LIMIT: usize = PREVIEW_FILE_LIMIT_MB * 1024 * 1024;
 
 // Apis here are for canvas
 impl Client {
@@ -334,6 +337,93 @@ impl Client {
         Ok(())
     }
 
+    async fn fetch_file_response(&self, file_url: &str, token: &str) -> Result<reqwest::Response> {
+        let base_url = self.base_url.read().await.trim_end_matches('/').to_owned();
+        let base = reqwest::Url::parse(&base_url).ok();
+        let resolved = match &base {
+            Some(base) => base.join(file_url).ok(),
+            None => reqwest::Url::parse(file_url).ok(),
+        };
+        let same_origin = match (&base, &resolved) {
+            (Some(base), Some(url)) => url.origin() == base.origin(),
+            _ => false,
+        };
+        let target_url = resolved
+            .as_ref()
+            .map(reqwest::Url::as_str)
+            .unwrap_or(file_url);
+        let response = if same_origin && !token.is_empty() {
+            self.get_request_with_token(target_url, None::<&str>, token).await?
+        } else {
+            self.get_request(target_url, None::<&str>).await?
+        };
+        Ok(response.error_for_status()?)
+    }
+
+    pub async fn download_file_bytes(&self, file: &File, token: &str) -> Result<Vec<u8>> {
+        let response = self.fetch_file_response(&file.url, token).await?;
+        Ok(response.bytes().await?.to_vec())
+    }
+
+    pub async fn download_file_to_path<F: Fn(ProgressPayload) + Send>(
+        &self,
+        file: &File,
+        token: &str,
+        target_path: &Path,
+        progress_handler: F,
+    ) -> Result<()> {
+        if let Some(parent) = target_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut response = self.fetch_file_response(&file.url, token).await?;
+        let total = response.content_length().unwrap_or(file.size).max(file.size);
+        let mut payload = ProgressPayload {
+            uuid: file.uuid.clone(),
+            processed: 0,
+            total,
+        };
+
+        let file_name = target_path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("download");
+
+        let id = uuid::Uuid::new_v4();
+        let temp_name = if file_name.len() <= 200 {
+            format!(".{file_name}.{id}.part")
+        } else {
+            format!(".{id}.part")
+        };
+        let temp_path = target_path.with_file_name(temp_name);
+
+        let write_result: Result<()> = async {
+            let mut output = fs::OpenOptions::new().create_new(true).write(true).open(&temp_path)?;
+            let mut last_chunk_no = 0;
+            while let Some(chunk) = response.chunk().await? {
+                payload.processed += chunk.len() as u64;
+                let chunk_no = payload.processed / CHUNK_SIZE;
+                if chunk_no != last_chunk_no || (total > 0 && payload.processed >= total) {
+                    last_chunk_no = chunk_no;
+                    progress_handler(payload.clone());
+                }
+                output.write_all(&chunk)?;
+            }
+            output.flush()?;
+            drop(output);
+            fs::rename(&temp_path, target_path)?;
+            Ok(())
+        }
+        .await;
+
+        if write_result.is_err() {
+            let _ = fs::remove_file(&temp_path);
+        }
+        write_result?;
+
+        tracing::info!("File download completed");
+        Ok(())
+    }
+
     pub async fn download_file<F: Fn(ProgressPayload) + Send>(
         &self,
         file: &File,
@@ -341,32 +431,9 @@ impl Client {
         save_path: &str,
         progress_handler: F,
     ) -> Result<()> {
-        let mut response = self
-            .get_request_with_token(&file.url, None::<&str>, token)
-            .await?
-            .error_for_status()?;
-
-        let mut payload = ProgressPayload {
-            uuid: file.uuid.clone(),
-            processed: 0,
-            total: file.size,
-        };
         let path = Path::new(save_path).join(crate::utils::download::safe_name(&file.display_name));
-        let total = file.size;
-        let mut file = fs::File::create(path.to_str().unwrap())?;
-        let mut last_chunk_no = 0;
-        while let Some(chunk) = response.chunk().await? {
-            payload.processed += chunk.len() as u64;
-            let chunk_no = payload.processed / CHUNK_SIZE;
-            if chunk_no != last_chunk_no || payload.processed == total {
-                last_chunk_no = chunk_no;
-                progress_handler(payload.clone());
-            }
-            file.write_all(&chunk)?;
-        }
-
-        tracing::info!("File download completed");
-        Ok(())
+        self.download_file_to_path(file, token, &path, progress_handler)
+            .await
     }
 
     pub async fn list_items<T: DeserializeOwned>(&self, url: &str, token: &str) -> Result<Vec<T>> {
@@ -440,6 +507,9 @@ impl Client {
         let base_url = self.base_url.read().await.trim_end_matches('/').to_owned();
         let api_url = format!("{base_url}/api/v1/files/{file_id}");
         let file: File = self.get_json_with_token(&api_url, None::<&str>, token).await?;
+        if !sample_only && file.size > PREVIEW_FILE_LIMIT as u64 {
+            return Err(AppError::PreviewFileTooLarge(PREVIEW_FILE_LIMIT_MB));
+        }
         let base = reqwest::Url::parse(&base_url)
             .map_err(|error| AppError::FilePreview(error.to_string()))?;
         let url = base
@@ -451,19 +521,30 @@ impl Client {
             request = request.bearer_auth(token);
         }
         let mut response = self.execute_request(request.build()?).await?.error_for_status()?;
-        if !sample_only {
-            return Ok(response.bytes().await?.to_vec());
+        if sample_only {
+            // Stop reading after the prefix, even when the server cannot serve ranges.
+            const SAMPLE_BYTES: usize = 8192;
+            let mut sample = Vec::with_capacity(SAMPLE_BYTES);
+            while sample.len() < SAMPLE_BYTES {
+                let Some(chunk) = response.chunk().await? else { break };
+                let count = min(SAMPLE_BYTES - sample.len(), chunk.len());
+                sample.extend_from_slice(&chunk[..count]);
+            }
+            return Ok(sample);
         }
 
-        // Stop reading after the prefix, even when the storage server cannot serve ranges.
-        const SAMPLE_BYTES: usize = 8192;
-        let mut sample = Vec::with_capacity(SAMPLE_BYTES);
-        while sample.len() < SAMPLE_BYTES {
-            let Some(chunk) = response.chunk().await? else { break };
-            let count = min(SAMPLE_BYTES - sample.len(), chunk.len());
-            sample.extend_from_slice(&chunk[..count]);
+        let content_length = response.content_length().unwrap_or_default();
+        if content_length > PREVIEW_FILE_LIMIT as u64 {
+            return Err(AppError::PreviewFileTooLarge(PREVIEW_FILE_LIMIT_MB));
         }
-        Ok(sample)
+        let mut bytes = Vec::with_capacity(content_length as usize);
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > PREVIEW_FILE_LIMIT - bytes.len() {
+                return Err(AppError::PreviewFileTooLarge(PREVIEW_FILE_LIMIT_MB));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
     }
 
     pub async fn get_reference_file(&self, file_id: i64, course_id: Option<i64>, token: &str) -> Result<File> {
@@ -569,49 +650,6 @@ impl Client {
         );
         let folder = self.get_json_with_token(&url, None::<&str>, token).await?;
         Ok(folder)
-    }
-
-    async fn get_folders_and_files(&self, course_id: i64, token: &str) -> Result<FoldersAndFiles> {
-        let folders = self.list_course_folders(course_id, token).await?;
-        let files = self.list_course_files(course_id, token).await?;
-        Ok(FoldersAndFiles::new(folders, files))
-    }
-
-    pub async fn sync_course_files(
-        &self,
-        course: &Course,
-        save_dir: &str,
-        token: &str,
-    ) -> Result<Vec<File>> {
-        let folders_and_files = self.get_folders_and_files(course.id, token).await?;
-        let folders_map = &folders_and_files.folders_map;
-        tracing::info!(folder_count = folders_map.len(), "Synchronizing course files");
-        let files = folders_and_files
-            .files
-            .into_iter()
-            .filter(|file| {
-                let folder = folders_map.get(&file.folder_id);
-                match folder {
-                    Some(folder) => {
-                        let folder_name = &folder.full_name;
-                        if folder_name.len() < 12 {
-                            return false;
-                        }
-
-                        let mut relative = std::path::PathBuf::new();
-                        if folder_name != "course files" {
-                            let Some(remote) = folder_name.strip_prefix("course files/") else { return true; };
-                            let Ok(folder) = crate::utils::download::relative_path(remote) else { return true; };
-                            relative = folder;
-                        }
-                        crate::utils::download::course_file_path(Path::new(save_dir), course, &relative.to_string_lossy(), &file.display_name)
-                            .map(|path| !path.is_file()).unwrap_or(true)
-                    }
-                    None => true,
-                }
-            })
-            .collect();
-        Ok(files)
     }
 
     pub async fn get_colors(&self, token: &str) -> Result<Colors> {
@@ -1102,13 +1140,54 @@ impl Client {
 
 #[cfg(test)]
 mod mock_tests {
-    use super::super::Client;
+    use super::{Client, PREVIEW_FILE_LIMIT};
+    use crate::model::File;
     use httpmock::prelude::*;
     use serde_json::json;
 
     fn create_test_client(mock_server_url: &str) -> Client {
         Client::new_without_proxy(mock_server_url, "", "", "", None)
     }
+
+
+    #[tokio::test]
+    async fn downloads_absent_and_existing_targets_atomically_without_leaking_canvas_credentials() {
+        use std::fs;
+        let canvas = MockServer::start_async().await;
+        let other = MockServer::start_async().await;
+        let same_origin = canvas.mock_async(|when, then| {
+            when.method(GET).path("/course").header("Authorization", "Bearer canvas-token");
+            then.status(200).body("updated");
+        }).await;
+        let leaked_token = other.mock_async(|when, then| {
+            when.method(GET).path("/external").header("Authorization", "Bearer canvas-token");
+            then.status(403);
+        }).await;
+        let external = other.mock_async(|when, then| {
+            when.method(GET).path("/external");
+            then.status(200).body("external");
+        }).await;
+        let client = create_test_client(&canvas.base_url());
+        let folder = std::env::temp_dir().join(format!("canvas-download-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("讲义.pdf");
+        fs::write(&path, "original").unwrap();
+        let same = File { url: "/course".into(), ..Default::default() };
+        client.download_file_to_path(&same, "canvas-token", &path, |_| {}).await.unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"updated");
+        let other_file = File { url: other.url("/external"), ..Default::default() };
+        assert_eq!(client.download_file_bytes(&other_file, "canvas-token").await.unwrap(), b"external");
+        let directory = folder.join("directory");
+        fs::create_dir(&directory).unwrap();
+        assert!(client.download_file_to_path(&other_file, "canvas-token", &directory, |_| {}).await.is_err());
+        assert!(!fs::read_dir(&folder).unwrap().any(|entry| entry.unwrap().path().extension().is_some_and(|ext| ext == "part")));
+        same_origin.assert_async().await;
+        leaked_token.assert_hits_async(0).await;
+        external.assert_hits_async(2).await;
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+
 
     #[tokio::test]
     async fn canvas_pagination_stops_when_link_has_no_next_relation() {
@@ -1370,6 +1449,71 @@ mod mock_tests {
         assert_eq!(text, body.as_bytes());
         metadata.assert_hits(2);
         download.assert_hits(2);
+    }
+
+    #[tokio::test]
+    async fn test_read_canvas_preview_file_follows_archive_download_redirect() {
+        let server = MockServer::start();
+        let storage = MockServer::start();
+        let zip = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+        let redirect_url = format!("{}/archive.zip", storage.base_url());
+        let metadata = server.mock(|when, then| {
+            when.method(GET).path("/api/v1/files/43");
+            then.status(200).json_body_obj(&File {
+                id: 43,
+                display_name: "archive.zip".into(),
+                url: "/files/43/download".into(),
+                size: zip.len() as u64,
+                ..Default::default()
+            });
+        });
+        let redirect = server.mock(|when, then| {
+            when.method(GET)
+                .path("/files/43/download")
+                .header("Authorization", "Bearer test-token");
+            then.status(302).header("Location", &redirect_url);
+        });
+        let unauthorized = storage.mock(|when, then| {
+            when.method(GET).path("/archive.zip").header_exists("Authorization");
+            then.status(403);
+        });
+        let archive = storage.mock(|when, then| {
+            when.method(GET).path("/archive.zip");
+            then.status(200).header("Content-Type", "application/zip").body(zip);
+        });
+
+        let client = create_test_client(&server.base_url());
+        let content = client.read_canvas_preview_file(43, "test-token", false).await.unwrap();
+        assert_eq!(content, zip);
+        metadata.assert();
+        redirect.assert();
+        archive.assert();
+        unauthorized.assert_hits(0);
+    }
+
+    #[tokio::test]
+    async fn test_read_canvas_preview_file_rejects_oversized_archive_before_downloading() {
+        let server = MockServer::start();
+        let metadata = server.mock(|when, then| {
+            when.method(GET).path("/api/v1/files/44");
+            then.status(200).json_body_obj(&File {
+                id: 44,
+                display_name: "large.zip".into(),
+                url: "/files/44/download".into(),
+                size: PREVIEW_FILE_LIMIT as u64 + 1,
+                ..Default::default()
+            });
+        });
+        let download = server.mock(|when, then| {
+            when.method(GET).path("/files/44/download");
+            then.status(200);
+        });
+
+        let client = create_test_client(&server.base_url());
+        let error = client.read_canvas_preview_file(44, "test-token", false).await.unwrap_err();
+        assert_eq!(error.to_string(), "文件过大（超过 64 MB），请下载到本地查看");
+        metadata.assert();
+        download.assert_hits(0);
     }
 
     #[tokio::test]

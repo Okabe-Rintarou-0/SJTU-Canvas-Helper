@@ -1,18 +1,19 @@
 import { invoke } from "@tauri-apps/api/core";
-import AudioFileRoundedIcon from "@mui/icons-material/AudioFileRounded";
+import DescriptionOutlinedIcon from "@mui/icons-material/DescriptionOutlined";
+import FolderZipOutlinedIcon from "@mui/icons-material/FolderZipOutlined";
+import PictureAsPdfOutlinedIcon from "@mui/icons-material/PictureAsPdfOutlined";
+import SlideshowOutlinedIcon from "@mui/icons-material/SlideshowOutlined";
+import TableChartOutlinedIcon from "@mui/icons-material/TableChartOutlined";
 import { Box, LinearProgress, Stack, Typography } from "@mui/material";
-import DescriptionRoundedIcon from "@mui/icons-material/DescriptionRounded";
-import FolderZipRoundedIcon from "@mui/icons-material/FolderZipRounded";
-import ImageRoundedIcon from "@mui/icons-material/ImageRounded";
-import InsertDriveFileRoundedIcon from "@mui/icons-material/InsertDriveFileRounded";
-import MovieRoundedIcon from "@mui/icons-material/MovieRounded";
-import PictureAsPdfRoundedIcon from "@mui/icons-material/PictureAsPdfRounded";
-import SlideshowRoundedIcon from "@mui/icons-material/SlideshowRounded";
-import TableChartRoundedIcon from "@mui/icons-material/TableChartRounded";
+import type { SvgIconComponent } from "@mui/icons-material";
 import { relaunch } from '@tauri-apps/plugin-process';
 import { check } from "@tauri-apps/plugin-updater";
 import dayjs, { Dayjs } from "dayjs";
 import { toUint8Array } from "js-base64";
+import {
+  File as FileGlyph, FileCode, FileImage, FileText, FileVideoCamera, FileVolume,
+  type LucideIcon,
+} from "lucide-react";
 import { getConfig } from "./config";
 import {
   Assignment,
@@ -81,19 +82,22 @@ const aliasMap: Record<string, string> = {
   m4v: "video/mp4",
 };
 
-export async function getFileType(filename: string) {
+export function resolveFileType(filename: string, serveAsPlaintext = "") {
   const dockerfile = /^dockerfile(?:\..+)?$/i.test(filename);
   const extension = dockerfile ? "dockerfile" : filename.split(".").pop()?.toLowerCase() ?? "";
-  const serveAsPlaintext = (await getConfig()).serve_as_plaintext.split(",");
   if (extension && aliasMap[extension]) {
     return aliasMap[extension];
   } else if (
-    serveAsPlaintext.find((supportedExt) => supportedExt.trim() === extension)
+    serveAsPlaintext.split(",").find((supportedExt) => supportedExt.trim() === extension)
   ) {
     // serve as txt
     return "txt";
   }
   return extension;
+}
+
+export async function getFileType(filename: string) {
+  return resolveFileType(filename, (await getConfig()).serve_as_plaintext);
 }
 
 export function getBase64Data(raw?: string) {
@@ -111,7 +115,7 @@ export function decodeBase64DataAsBinary(raw: string) {
   let data;
   try {
     data = atob(base64);
-  } catch (_) {
+  } catch {
     data = raw;
   }
   return data;
@@ -125,7 +129,7 @@ export function decodeBase64Data(raw: string) {
     const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le"
       : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : "utf-8";
     data = new TextDecoder(encoding).decode(bytes);
-  } catch (_) {
+  } catch {
     data = raw;
   }
   return data;
@@ -177,7 +181,7 @@ export function assignmentIsEnded(assignment: Assignment) {
   return dued || locked;
 }
 
-export async function savePathValidator(_: any, savePath: string) {
+export async function savePathValidator(_: unknown, savePath: string) {
   const valid = await invoke("check_path", { path: savePath });
   return valid
     ? Promise.resolve()
@@ -201,98 +205,51 @@ export function assignmentNotNeedSubmit(assignment: Assignment) {
   );
 }
 
+type FileIconStyle = { color: string } & ({ MuiIcon: SvgIconComponent } | { Icon: LucideIcon });
+
+const fileIconCategories: (FileIconStyle & { extensions: string[]; mime?: string })[] = [
+  { MuiIcon: PictureAsPdfOutlinedIcon, color: "#dc2626", extensions: ["pdf"] },
+  { MuiIcon: DescriptionOutlinedIcon, color: "#2563eb", extensions: ["doc", "docx", "rtf", "odt", "wps"] },
+  { MuiIcon: SlideshowOutlinedIcon, color: "#ea580c", extensions: ["ppt", "pptx", "key", "odp", "dps"] },
+  { MuiIcon: TableChartOutlinedIcon, color: "#16a34a", extensions: ["xls", "xlsx", "csv", "ods", "et"] },
+  {
+    Icon: FileCode, color: "#4f46e5",
+    extensions: ["py", "js", "jsx", "ts", "tsx", "c", "cc", "cpp", "h", "hpp", "rs", "go", "java",
+      "kt", "swift", "sh", "bash", "sql", "html", "css", "scss", "xml", "yaml", "yml", "toml", "ini",
+      "ipynb", "tex", "m", "r", "vue", "php", "rb", "json"],
+  },
+  { Icon: FileText, color: "#64748b", extensions: ["md", "txt", "log"] },
+  { MuiIcon: FolderZipOutlinedIcon, color: "#a16207", extensions: ["zip", "7z", "rar", "tar", "gz", "bz2", "xz"] },
+  { Icon: FileImage, color: "#0891b2", mime: "image", extensions: ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "heic"] },
+  { Icon: FileVideoCamera, color: "#7c3aed", mime: "video", extensions: ["mp4", "mov", "mkv", "avi", "flv", "webm", "m4v"] },
+  { Icon: FileVolume, color: "#0f766e", mime: "audio", extensions: ["mp3", "wav", "flac", "aac", "ogg", "m4a"] },
+];
+
+export function renderFileNameIcon(fileName: string, size = 20, mimeClass?: string) {
+  const name = fileName.toLowerCase();
+  const dot = name.lastIndexOf(".");
+  const extension = dot > 0 ? name.slice(dot + 1) : "";
+  const category: FileIconStyle = fileIconCategories.find(({ extensions }) => extensions.includes(extension))
+    ?? fileIconCategories.find(({ mime }) => mime && mimeClass?.startsWith(mime))
+    ?? { Icon: FileGlyph, color: "#64748b" };
+
+  return (
+    <Box component="span" sx={{ width: size, height: size, flexShrink: 0, display: "inline-flex", alignItems: "center", justifyContent: "center", verticalAlign: "middle" }}>
+      {"MuiIcon" in category ? (
+        <category.MuiIcon aria-hidden="true" sx={{ fontSize: size + 2, color: category.color }} />
+      ) : (
+        <category.Icon size={size} color={category.color} strokeWidth={1.75} aria-hidden="true" />
+      )}
+    </Box>
+  );
+}
+
 export function getFileIcon(file: FileModel) {
-  const name = file.filename;
-  const mime_class = file.mime_class;
-  if (name.endsWith(".pdf")) {
-    return <PictureAsPdfRoundedIcon sx={{ fontSize: 22, color: "#dc2626" }} />;
-  }
-  if (name.endsWith(".doc") || name.endsWith(".docx")) {
-    return <DescriptionRoundedIcon sx={{ fontSize: 22, color: "#2563eb" }} />;
-  }
-  if (name.endsWith(".ppt") || name.endsWith(".pptx")) {
-    return <SlideshowRoundedIcon sx={{ fontSize: 22, color: "#ea580c" }} />;
-  }
-  if (name.endsWith(".csv")) {
-    return <TableChartRoundedIcon sx={{ fontSize: 22, color: "#16a34a" }} />;
-  }
-  if (name.endsWith(".xls") || name.endsWith(".xlsx")) {
-    return <TableChartRoundedIcon sx={{ fontSize: 22, color: "#15803d" }} />;
-  }
-  if (name.endsWith(".ppt") || name.endsWith(".pptx")) {
-    return <SlideshowRoundedIcon sx={{ fontSize: 22, color: "#ea580c" }} />;
-  }
-  if (
-    name.endsWith(".flv") ||
-    name.endsWith(".mp4") ||
-    name.endsWith(".mov") ||
-    name.endsWith(".m4v") ||
-    name.endsWith(".avi")
-  ) {
-    return <MovieRoundedIcon sx={{ fontSize: 22, color: "#7c3aed" }} />;
-  }
-  if (name.endsWith(".mp3") || name.endsWith(".wav")) {
-    return <AudioFileRoundedIcon sx={{ fontSize: 22, color: "#0f766e" }} />;
-  }
-  if (
-    name.endsWith(".7z") ||
-    name.endsWith(".rar") ||
-    name.endsWith(".tar") ||
-    name.endsWith(".zip")
-  ) {
-    return <FolderZipRoundedIcon sx={{ fontSize: 22, color: "#a16207" }} />;
-  }
-  if (mime_class.startsWith("image")) {
-    return <ImageRoundedIcon sx={{ fontSize: 22, color: "#0891b2" }} />;
-  }
-  return <InsertDriveFileRoundedIcon sx={{ fontSize: 21 }} />;
+  return renderFileNameIcon(file.display_name || file.filename || "", 20, file.mime_class);
 }
 
 export function getBigFileIcon(file: FileModel) {
-  const name = file.display_name;
-  const mime_class = file.mime_class;
-  if (name.endsWith(".pdf")) {
-    return <PictureAsPdfRoundedIcon sx={{ fontSize: 40, color: "#dc2626" }} />;
-  }
-  if (name.endsWith(".doc") || name.endsWith(".docx")) {
-    return <DescriptionRoundedIcon sx={{ fontSize: 42, color: "#2563eb" }} />;
-  }
-  if (name.endsWith(".ppt") || name.endsWith(".pptx")) {
-    return <SlideshowRoundedIcon sx={{ fontSize: 42, color: "#ea580c" }} />;
-  }
-  if (name.endsWith(".csv")) {
-    return <TableChartRoundedIcon sx={{ fontSize: 40, color: "#16a34a" }} />;
-  }
-  if (name.endsWith(".xls") || name.endsWith(".xlsx")) {
-    return <TableChartRoundedIcon sx={{ fontSize: 42, color: "#15803d" }} />;
-  }
-  if (name.endsWith(".ppt") || name.endsWith(".pptx")) {
-    return <SlideshowRoundedIcon sx={{ fontSize: 42, color: "#ea580c" }} />;
-  }
-  if (
-    name.endsWith(".flv") ||
-    name.endsWith(".mp4") ||
-    name.endsWith(".mov") ||
-    name.endsWith(".m4v") ||
-    name.endsWith(".avi")
-  ) {
-    return <MovieRoundedIcon sx={{ fontSize: 40, color: "#7c3aed" }} />;
-  }
-  if (name.endsWith(".mp3") || name.endsWith(".wav")) {
-    return <AudioFileRoundedIcon sx={{ fontSize: 40, color: "#0f766e" }} />;
-  }
-  if (
-    name.endsWith(".7z") ||
-    name.endsWith(".rar") ||
-    name.endsWith(".tar") ||
-    name.endsWith(".zip")
-  ) {
-    return <FolderZipRoundedIcon sx={{ fontSize: 40, color: "#a16207" }} />;
-  }
-  if (mime_class.startsWith("image")) {
-    return <ImageRoundedIcon sx={{ fontSize: 40, color: "#0891b2" }} />;
-  }
-  return <InsertDriveFileRoundedIcon sx={{ fontSize: 39 }} />;
+  return renderFileNameIcon(file.display_name || file.filename || "", 36, file.mime_class);
 }
 
 export function formatSize(bytes: number): string {
@@ -392,16 +349,17 @@ export async function checkForUpdates(
 
 export { srtToVtt } from "./subtitle_format";
 
-function detectExternalType(item: ModuleItem) {
-  const supportedExt = [".pdf", ".doc", ".docx", ".pptx", ".txt", ".zip", ".7z", ".tar"];
+export function detectExternalType(item: ModuleItem) {
+  const supportedExt = [".pdf", ".doc", ".docx", ".ppt", ".pptx", ".txt", ".zip", ".7z", ".tar"];
   if (!item.external_url) return ["", undefined];
-  let idx = item.external_url.lastIndexOf('/');
-  const fileName = item.external_url.slice(idx + 1);
+  const path = item.external_url.split(/[?#]/, 1)[0];
+  let idx = path.lastIndexOf('/');
+  const fileName = path.slice(idx + 1);
   idx = fileName.lastIndexOf('.');
   if (idx == -1) {
     return [fileName, "Link"];
   }
-  const ext = fileName.slice(idx);
+  const ext = fileName.slice(idx).toLowerCase();
   if (supportedExt.indexOf(ext) !== -1) {
     return [fileName, "File"];
   }

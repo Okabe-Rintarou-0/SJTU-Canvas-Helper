@@ -1,3 +1,4 @@
+/* eslint react-refresh/only-export-components: "off" -- These hooks also provide dialog content. */
 import { invoke } from "@tauri-apps/api/core";
 import dayjs from "dayjs";
 import {
@@ -35,16 +36,19 @@ import {
 import { ConfigDispatch, ConfigState, courseSlice } from "./store";
 import { consoleLog, moduleItem2File } from "./utils";
 
+import type { SyncedPreviewSource } from "../components/preview_modal";
+
 const PreviewModal = lazy(() => import("../components/preview_modal"));
 const LoginAlertModal = lazy(() => import("../components/login_alert_modal").then(({ LoginAlertModal }) => ({ default: LoginAlertModal })));
 
-const EMPTY_ARRAY: any[] = [];
+const EMPTY_ARRAY: never[] = [];
 const EMPTY_FILES: File[] = [];
 
 export function usePreview(
   footer?: ReactNode,
   bodyStyle?: CSSProperties,
-  monitorBlankKey = true
+  monitorBlankKey = true,
+  getSyncedSource?: (file: File) => SyncedPreviewSource | undefined,
 ) {
   const entries = useRef<Entry[]>([]);
   const setEntries = useCallback<Dispatch<SetStateAction<Entry[]>>>((next) => {
@@ -77,9 +81,10 @@ export function usePreview(
         footer={footer}
         bodyStyle={bodyStyle}
         monitorBlankKey={monitorBlankKey}
+        getSyncedSource={getSyncedSource}
       />
     ),
-    [bodyStyle, footer, monitorBlankKey, previewEntry]
+    [bodyStyle, footer, monitorBlankKey, previewEntry, getSyncedSource]
   );
 
   return {
@@ -102,6 +107,7 @@ function Previewer({
   footer,
   bodyStyle,
   monitorBlankKey,
+  getSyncedSource,
 }: {
   previewEntry: EntryType;
   setPreviewEntry: Dispatch<SetStateAction<EntryType>>;
@@ -110,6 +116,7 @@ function Previewer({
   footer?: ReactNode;
   bodyStyle?: CSSProperties;
   monitorBlankKey: boolean;
+  getSyncedSource?: (file: File) => SyncedPreviewSource | undefined;
 }) {
   const previewEntryRef = useRef<EntryType>(previewEntry);
   const monitorBlankKeyRef = useRef(monitorBlankKey);
@@ -131,10 +138,11 @@ function Previewer({
         return;
       }
       const target = ev.target as HTMLElement;
-      if (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable) {
+      if (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable || target.closest('[role="tree"], [role="separator"], [aria-label="预览方式"]')) {
         return;
       }
       if (ev.key === " " && !ev.repeat) {
+      if (currentPreviewEntry && target.closest("button, a")?.closest('[role="dialog"]')) return;
         ev.stopPropagation();
         ev.preventDefault();
         if (currentHoveredEntry && !currentPreviewEntry) {
@@ -179,6 +187,7 @@ function Previewer({
     setPreviewEntry(undefined);
   }, [setPreviewEntry]);
 
+  const syncedSource = useMemo(() => currentFile && getSyncedSource?.(currentFile), [currentFile, getSyncedSource]);
   const shouldOpen = previewEntry !== undefined && currentFile !== undefined;
   return (
     <Suspense fallback={null}>
@@ -186,6 +195,7 @@ function Previewer({
         <PreviewModal
           open={shouldOpen}
           files={previewFiles}
+          syncedSource={syncedSource}
           footer={footer}
           bodyStyle={bodyStyle}
           title={currentFile.display_name}
@@ -214,35 +224,36 @@ export function useLoginModal({ onLogin }: { onLogin?: () => void }) {
 export function useData<T>(
   command: string,
   shouldFetch: boolean,
-  args?: any,
+  args?: Parameters<typeof invoke>[1],
   notifyOnError = true
 ) {
   const [data, setData] = useState<T | undefined>();
   const [error, setError] = useState<unknown>();
   const [isLoading, setIsLoading] = useState(shouldFetch);
 
-  const latestRequest = useRef(0);
+  const latestRequest = useRef({ id: 0 });
   const mutate = useCallback(async () => {
-    const request = ++latestRequest.current;
+    const request = ++latestRequest.current.id;
     setIsLoading(true);
     setError(undefined);
     try {
       const data = (await invoke(command, args)) as T;
-      if (request === latestRequest.current) setData(data);
+      if (request === latestRequest.current.id) setData(data);
     } catch (e) {
-      if (request !== latestRequest.current) return;
+      if (request !== latestRequest.current.id) return;
       consoleLog(LOG_LEVEL_ERROR, e);
       if (notifyOnError) appMessage().error(e as string);
       setError(e);
     } finally {
-      if (request === latestRequest.current) setIsLoading(false);
+      if (request === latestRequest.current.id) setIsLoading(false);
     }
   }, [command, args, notifyOnError]);
 
   useEffect(() => {
     if (shouldFetch) void mutate();
     else setIsLoading(false);
-    return () => { latestRequest.current++; };
+    const sequence = latestRequest.current;
+    return () => { sequence.id++; };
   }, [mutate, shouldFetch]);
   return {
     data,

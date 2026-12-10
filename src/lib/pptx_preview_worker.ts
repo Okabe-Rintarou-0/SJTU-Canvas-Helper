@@ -1,14 +1,16 @@
 import { getSlides, loadPresentation } from "@office-kit/pptx";
 import { renderSlideToSvg } from "@office-kit/pptx-preview";
 
-export type SlideRequest = { uri: string } | { index: number };
+export type SlideRequest = { uri: string } | { data: ArrayBuffer } | { index: number };
 export type SlideResponse = { index: number; svg: string; total: number } | { failed: true };
 
 let presentation: Awaited<ReturnType<typeof loadPresentation>> | undefined;
 const context = typeof OffscreenCanvas === "undefined" ? null : new OffscreenCanvas(1, 1).getContext("2d");
 
 async function render(request: SlideRequest): Promise<SlideResponse> {
-  if ("uri" in request) {
+  if ("data" in request) {
+    presentation = await loadPresentation(request.data);
+  } else if ("uri" in request) {
     const response = await fetch(request.uri);
     if (!response.ok) return { failed: true };
     presentation = await loadPresentation(await response.arrayBuffer());

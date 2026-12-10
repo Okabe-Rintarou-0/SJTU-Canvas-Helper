@@ -20,12 +20,12 @@ pub struct Course {
     pub teachers: Vec<Teacher>,
     #[serde(default)]
     pub term: Term,
-    #[serde(default, deserialize_with = "deserialize_syllabus_body")]
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
     pub syllabus_body: String,
 }
 
 // Canvas uses null as well as an omitted/empty string for an unpublished syllabus.
-fn deserialize_syllabus_body<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+fn deserialize_nullable_string<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -68,6 +68,7 @@ pub struct File {
     pub folder_id: i64,
     pub display_name: String,
     pub filename: String,
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
     pub url: String,
     pub size: u64,
     pub locked: bool,
@@ -814,6 +815,79 @@ pub struct JBoxErrorMessage {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum JBoxConflictStrategy {
+    #[default]
+    Overwrite,
+    Rename,
+    Ask,
+}
+
+impl JBoxConflictStrategy {
+    pub fn as_query_value(self) -> &'static str {
+        match self {
+            Self::Overwrite => "overwrite",
+            Self::Rename => "rename",
+            Self::Ask => "ask",
+        }
+    }
+}
+
+fn deserialize_optional_u64<'de, D>(deserializer: D) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrU64 {
+        U64(u64),
+        String(String),
+    }
+
+    match Option::<StringOrU64>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(StringOrU64::U64(value)) => Ok(Some(value)),
+        Some(StringOrU64::String(value)) => Ok(value.trim().parse::<u64>().ok()),
+    }
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JBoxEntry {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, rename = "type")]
+    pub entry_type: String,
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub modification_time: Option<String>,
+    #[serde(default)]
+    pub creation_time: Option<String>,
+    #[serde(default)]
+    pub crc64: Option<String>,
+    #[serde(default)]
+    pub e_tag: Option<String>,
+    #[serde(default)]
+    pub file_type: Option<String>,
+    #[serde(skip_deserializing)]
+    pub path: String,
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JBoxDirectoryListing {
+    #[serde(default)]
+    pub contents: Vec<JBoxEntry>,
+    #[serde(default)]
+    pub next_marker: Option<String>,
+    #[serde(default)]
+    pub has_more: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
+    pub total_num: Option<u64>,
+}
+
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfirmChunkUploadResult {
@@ -822,6 +896,7 @@ pub struct ConfirmChunkUploadResult {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
+    #[serde(rename = "type")]
     pub type_: String,
     #[serde(default)]
     pub creation_time: String,
@@ -836,6 +911,7 @@ pub struct ConfirmChunkUploadResult {
     #[serde(default)]
     pub crc64: String,
     #[serde(default)]
+    #[serde(rename = "isOverwritten", alias = "isOverwrittened")]
     pub is_overwrittened: bool,
     #[serde(default)]
     pub virus_audit_status: i64,
@@ -1104,23 +1180,6 @@ pub struct ScoreStatistics {
     pub min: f64,
     pub max: f64,
     pub mean: f64,
-}
-
-#[derive(Default, Debug)]
-pub struct FoldersAndFiles {
-    pub files: Vec<File>,
-    // folder_id -> folder
-    pub folders_map: HashMap<i64, Folder>,
-}
-
-impl FoldersAndFiles {
-    pub fn new(folders: Vec<Folder>, files: Vec<File>) -> Self {
-        let mut folders_map = HashMap::new();
-        for folder in folders {
-            folders_map.insert(folder.id, folder);
-        }
-        Self { files, folders_map }
-    }
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1,5 +1,11 @@
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::process;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+static OFFICE_CONVERSION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 use axum::{
     body::Body,
@@ -15,7 +21,7 @@ use rust_xlsxwriter::Workbook;
 use std::{
     fs,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, LazyLock},
     time::Duration,
@@ -42,6 +48,92 @@ use super::{
 };
 
 const MY_CANVAS_FILES_FOLDER_NAME: &str = "我的Canvas文件";
+
+fn normalized_open_path(path: &Path) -> String {
+    let normalized =
+        fs::canonicalize(path).unwrap_or_else(|_| path.components().collect::<PathBuf>());
+    let display = outputs::display_path(&normalized);
+    #[cfg(target_os = "windows")]
+    let display = display.replace('/', "\\");
+    display
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn normalizes_windows_paths_for_the_shell() {
+    for (path, expected) in [
+        ("D:/Canvas/课程, 作业 (1)/", r"D:\Canvas\课程, 作业 (1)"),
+        (r"D:\Canvas\课件\", r"D:\Canvas\课件"),
+        (r"D:\", r"D:\"),
+        (r"\\?\D:\Canvas\课件\", r"D:\Canvas\课件"),
+    ] {
+        assert_eq!(normalized_open_path(Path::new(path)), expected);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn shell_reveal_path(path: &Path) -> String {
+    outputs::display_path(path).replace('/', "\\")
+}
+
+#[cfg(target_os = "windows")]
+fn select_in_file_manager(path: &Path) -> bool {
+    use std::ptr::null;
+    use windows_sys::Win32::{
+        System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED},
+        UI::Shell::{ILCreateFromPathW, SHOpenFolderAndSelectItems},
+    };
+    let path: Vec<_> = shell_reveal_path(path).encode_utf16().chain([0]).collect();
+    // This runs on a blocking thread. Balance COM initialization and release
+    // the shell item ID list after Explorer has received the request.
+    unsafe {
+        if CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) < 0 {
+            return false;
+        }
+        let item = ILCreateFromPathW(path.as_ptr());
+        let selected = !item.is_null() && SHOpenFolderAndSelectItems(item, 0, null(), 0) >= 0;
+        if !item.is_null() {
+            CoTaskMemFree(item.cast());
+        }
+        CoUninitialize();
+        selected
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn select_in_file_manager(path: &Path) -> bool {
+    Command::new("open").arg("-R").arg(path).status().is_ok_and(|status| status.success())
+}
+
+#[cfg(target_os = "linux")]
+fn select_in_file_manager(path: &Path) -> bool {
+    let Ok(url) = tauri::Url::from_file_path(path) else { return false };
+    Command::new("gdbus")
+        .args(["call", "--session", "--timeout", "3", "--dest", "org.freedesktop.FileManager1",
+            "--object-path", "/org/freedesktop/FileManager1", "--method", "org.freedesktop.FileManager1.ShowItems"])
+        .arg(format!("['{}']", url.as_str().replace('\\', "\\\\").replace('\'', "\\'")))
+        .arg("''")
+        .output().is_ok_and(|output| output.status.success())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+fn select_in_file_manager(_path: &Path) -> bool {
+    false
+}
+
+fn reveal_parent(path: &Path) -> &Path {
+    path.parent().unwrap_or(path)
+}
+
+#[cfg(test)]
+#[test]
+fn reveal_falls_back_to_the_containing_directory() {
+    #[cfg(target_os = "windows")]
+    assert_eq!(shell_reveal_path(Path::new(r"\\?\UNC\server\课程\讲义.pdf")), r"\\server\课程\讲义.pdf");
+    let parent = std::env::temp_dir();
+    let missing = parent.join("不存在的讲义.pdf");
+    assert_eq!(reveal_parent(&missing), parent);
+}
 
 fn canvas_stream_host(host: &str) -> bool {
     host == "live.sjtu.edu.cn" || host.strip_prefix("mss")
@@ -533,7 +625,7 @@ impl App {
         Ok(config)
     }
 
-    fn get_config_path(account: &Account) -> String {
+    pub(super) fn get_config_path(account: &Account) -> String {
         let config_dir = App::config_dir().unwrap();
         let mut config_file_name = "sjtu_canvas_helper_config".to_owned();
         if let Account::Custom(name) = account {
@@ -933,112 +1025,9 @@ impl App {
         Ok(())
     }
 
-    pub async fn download_course_file<F: Fn(ProgressPayload) + Send>(
-        &self,
-        file: &File,
-        course: &Course,
-        folder_path: &str,
-        progress_handler: F,
-    ) -> Result<()> {
-        let output = self.download_output().await?;
-        let guard = self.config.read().await;
-        let token = &guard.token.clone();
-        let save_path = outputs::directory(Path::new(&guard.save_path), "file", Some(&course.into()))?
-            .join(outputs::relative_path(folder_path)?);
-        let save_path = save_path.to_str().unwrap_or_default();
-        App::ensure_directory(save_path);
-        tracing::info!("Starting course file download");
-        self.client
-            .download_file(file, token, save_path, progress_handler)
-            .await?;
-        output.register(&Path::new(save_path).join(outputs::safe_name(&file.display_name))).await?;
-        Ok(())
-    }
-
-    pub async fn download_my_file<F: Fn(ProgressPayload) + Send>(
-        &self,
-        file: &File,
-        folder_path: &str,
-        progress_handler: F,
-    ) -> Result<()> {
-        let output = self.download_output().await?;
-        let guard = self.config.read().await;
-        let token = &guard.token.clone();
-        let save_path = Path::new(&guard.save_path)
-            .join(MY_CANVAS_FILES_FOLDER_NAME)
-            .join(outputs::relative_path(folder_path)?);
-        let save_path = save_path.to_str().unwrap_or_default();
-        App::ensure_directory(save_path);
-        tracing::info!("Starting personal file download");
-        self.client
-            .download_file(file, token, save_path, progress_handler)
-            .await?;
-        output.register(&Path::new(save_path).join(outputs::safe_name(&file.display_name))).await?;
-        Ok(())
-    }
-
-    pub async fn download_course_file_as_pdf(
-        &self,
-        file: &File,
-        course: &Course,
-        folder_path: &str,
-    ) -> Result<()> {
-        let output = self.download_output().await?;
-        let (pdf_name, pdf_content) = self.convert_office_file_to_pdf(file).await?;
-        let save_path = outputs::directory(Path::new(&self.config.read().await.save_path), "file", Some(&course.into()))?
-            .join(outputs::relative_path(folder_path)?);
-        fs::create_dir_all(&save_path)?;
-        let path = save_path.join(outputs::safe_name(&pdf_name));
-        fs::write(&path, pdf_content)?;
-        output.register(&path).await?;
-        Ok(())
-    }
-
-    pub async fn download_my_file_as_pdf(&self, file: &File, folder_path: &str) -> Result<()> {
-        let output = self.download_output().await?;
-        let (pdf_name, pdf_content) = self.convert_office_file_to_pdf(file).await?;
-        let save_path = Path::new(&self.config.read().await.save_path)
-            .join(MY_CANVAS_FILES_FOLDER_NAME)
-            .join(outputs::relative_path(folder_path)?);
-        fs::create_dir_all(&save_path)?;
-        let path = save_path.join(outputs::safe_name(&pdf_name));
-        fs::write(&path, pdf_content)?;
-        output.register(&path).await?;
-        Ok(())
-    }
-
-    pub async fn sync_course_files(&self, course: &Course) -> Result<Vec<File>> {
-        let guard = self.config.read().await;
-        let save_dir = guard.save_path.clone();
-        let token = guard.token.clone();
-        self.client
-            .sync_course_files(course, &save_dir, &token)
-            .await
-    }
-
     pub async fn open_file(&self, name: &str, kind: &str, course: Option<&outputs::DownloadCourse>) -> Result<()> {
         let save_path = &self.config.read().await.save_path;
         let path = outputs::existing_file(Path::new(save_path), name, kind, course);
-        self.open_path(path.to_str().unwrap_or_default())
-    }
-
-    pub async fn open_course_file(
-        &self,
-        name: &str,
-        course: &Course,
-        folder_path: &str,
-    ) -> Result<()> {
-        let save_path = &self.config.read().await.save_path;
-        let path = outputs::course_file_path(Path::new(save_path), course, folder_path, name)?;
-        self.open_path(path.to_str().unwrap_or_default())
-    }
-
-    pub async fn open_my_file(&self, name: &str, folder_path: &str) -> Result<()> {
-        let save_path = &self.config.read().await.save_path;
-        let path = Path::new(save_path)
-            .join(MY_CANVAS_FILES_FOLDER_NAME)
-            .join(outputs::relative_path(folder_path)?)
-            .join(outputs::safe_name(name));
         self.open_path(path.to_str().unwrap_or_default())
     }
 
@@ -1052,8 +1041,22 @@ impl App {
         self.open_path(path)
     }
 
+    pub async fn reveal_local_path(&self, path: &str) -> Result<()> {
+        let local = PathBuf::from(path);
+        if !local.is_absolute() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "请选择本地文件或目录的绝对路径").into());
+        }
+        let (selected, local) = tokio::task::spawn_blocking(move || {
+            (local.exists() && select_in_file_manager(&local), local)
+        }).await?;
+        if selected {
+            return Ok(());
+        }
+        self.open_local_path(&outputs::display_path(reveal_parent(&local)))
+    }
+
     fn open_path(&self, path: &str) -> Result<()> {
-        let path = outputs::display_path(Path::new(path));
+        let path = normalized_open_path(Path::new(path));
         #[cfg(target_os = "macos")]
         let mut child = TokioCommand::new("open").arg(&path).spawn()?;
 
@@ -1061,8 +1064,32 @@ impl App {
         let mut child = TokioCommand::new("xdg-open").arg(&path).spawn()?;
 
         #[cfg(target_os = "windows")]
-        let mut child = TokioCommand::new("explorer").arg(&path).spawn()?;
+        {
+            use std::ptr::{null, null_mut};
+            use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 
+            let operation: Vec<_> = "open".encode_utf16().chain([0]).collect();
+            let path: Vec<_> = path.encode_utf16().chain([0]).collect();
+            // The operation and path are NUL-terminated UTF-16 buffers valid for the call.
+            let result = unsafe {
+                ShellExecuteW(
+                    null_mut(),
+                    operation.as_ptr(),
+                    path.as_ptr(),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                )
+            } as isize;
+            if result <= 32 {
+                return Err(std::io::Error::other(format!(
+                    "无法打开本地文件或目录（ShellExecuteW 返回 {result}）"
+                ))
+                .into());
+            }
+        }
+
+        #[cfg(not(target_os = "windows"))]
         tokio::spawn(async move { let _ = child.wait().await; });
         Ok(())
     }
@@ -1347,7 +1374,6 @@ impl App {
     }
 
     fn try_convert_with_libreoffice(
-        &self,
         input_path: &Path,
         pdf_path: &Path,
     ) -> std::result::Result<(), String> {
@@ -1378,7 +1404,10 @@ impl App {
         let mut errors = Vec::new();
 
         for candidate in candidates {
-            match Command::new(candidate)
+            let mut command = Command::new(candidate);
+            #[cfg(target_os = "windows")]
+            command.creation_flags(CREATE_NO_WINDOW);
+            match command
                 .args(["--headless", "--convert-to", "pdf", "--outdir"])
                 .arg(output_dir)
                 .arg(input_path)
@@ -1403,9 +1432,8 @@ impl App {
     }
 
     #[cfg(target_os = "macos")]
-    fn convert_pptx_to_pdf_inner(&self, pptx_path: &Path, pdf_path: &Path) -> Result<()> {
-        if self
-            .try_convert_with_libreoffice(pptx_path, pdf_path)
+    fn convert_pptx_to_pdf_inner(pptx_path: &Path, pdf_path: &Path) -> Result<()> {
+        if Self::try_convert_with_libreoffice(pptx_path, pdf_path)
             .is_ok()
         {
             return Ok(());
@@ -1438,9 +1466,8 @@ impl App {
     }
 
     #[cfg(target_os = "macos")]
-    fn convert_docx_to_pdf_inner(&self, docx_path: &Path, pdf_path: &Path) -> Result<()> {
-        if self
-            .try_convert_with_libreoffice(docx_path, pdf_path)
+    fn convert_docx_to_pdf_inner(docx_path: &Path, pdf_path: &Path) -> Result<()> {
+        if Self::try_convert_with_libreoffice(docx_path, pdf_path)
             .is_ok()
         {
             return Ok(());
@@ -1488,15 +1515,15 @@ try {{
 }}"#
         );
         process::Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
             .args(["-NoProfile", "-NonInteractive", "-Command"])
             .arg(command)
             .output()
     }
 
     #[cfg(target_os = "windows")]
-    fn convert_docx_to_pdf_inner(&self, docx_path: &Path, pdf_path: &Path) -> Result<()> {
-        if self
-            .try_convert_with_libreoffice(docx_path, pdf_path)
+    fn convert_docx_to_pdf_inner(docx_path: &Path, pdf_path: &Path) -> Result<()> {
+        if Self::try_convert_with_libreoffice(docx_path, pdf_path)
             .is_ok()
         {
             return Ok(());
@@ -1528,8 +1555,8 @@ try {{
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    fn convert_docx_to_pdf_inner(&self, docx_path: &Path, pdf_path: &Path) -> Result<()> {
-        self.try_convert_with_libreoffice(docx_path, pdf_path)
+    fn convert_docx_to_pdf_inner(docx_path: &Path, pdf_path: &Path) -> Result<()> {
+        Self::try_convert_with_libreoffice(docx_path, pdf_path)
             .map_err(|error| {
                 AppError::DocumentConversion(format!(
                     "需要安装 LibreOffice 才能转换 Word 文件：{error}"
@@ -1538,9 +1565,8 @@ try {{
     }
 
     #[cfg(target_os = "windows")]
-    fn convert_pptx_to_pdf_inner(&self, pptx_path: &Path, pdf_path: &Path) -> Result<()> {
-        if self
-            .try_convert_with_libreoffice(pptx_path, pdf_path)
+    fn convert_pptx_to_pdf_inner(pptx_path: &Path, pdf_path: &Path) -> Result<()> {
+        if Self::try_convert_with_libreoffice(pptx_path, pdf_path)
             .is_ok()
         {
             return Ok(());
@@ -1551,23 +1577,45 @@ try {{
         let script = format!(
             r#"$powerPointWasRunning = [bool](Get-Process -Name POWERPNT -ErrorAction SilentlyContinue)
 $powerPointApp = $null
-$presentation = $null
 try {{
     $powerPointApp = New-Object -ComObject PowerPoint.Application
-    $presentation = $powerPointApp.Presentations.Open('{input}', $true, $false, $false)
-    try {{
-        # Export all slides using PowerPoint's fixed-format PDF exporter.
-        $presentation.ExportAsFixedFormat('{output_path}', 2, 1, 0, 1, 1, 0, $null, 1)
-    }} catch {{
-        $exportError = $_.Exception.Message
+    $failures = @()
+    foreach ($withWindow in @($false, $true)) {{
+        $presentation = $null
         try {{
-            $presentation.SaveAs('{output_path}', 32)
+            Remove-Item -LiteralPath '{output_path}' -ErrorAction SilentlyContinue
+            $presentation = $powerPointApp.Presentations.Open('{input}', $true, $false, $withWindow)
+            if ($withWindow) {{
+                # ppWindowMinimized
+                try {{ $presentation.Windows.Item(1).WindowState = 2 }} catch {{}}
+            }}
+            try {{
+                $presentation.ExportAsFixedFormat('{output_path}', 2, 1, 0, 1, 1, 0,
+                    [System.Type]::Missing, 1, '', $true, $true, $true, $true)
+                if (-not (Test-Path -LiteralPath '{output_path}' -PathType Leaf)) {{
+                    throw 'ExportAsFixedFormat did not produce a PDF'
+                }}
+            }} catch {{
+                $exportError = $_.Exception.Message
+                try {{
+                    Remove-Item -LiteralPath '{output_path}' -ErrorAction SilentlyContinue
+                    $presentation.SaveAs('{output_path}', 32)
+                    if (-not (Test-Path -LiteralPath '{output_path}' -PathType Leaf)) {{
+                        throw 'SaveAs did not produce a PDF'
+                    }}
+                }} catch {{
+                    throw ('ExportAsFixedFormat: ' + $exportError + ' / SaveAs: ' + $_.Exception.Message)
+                }}
+            }}
+            return
         }} catch {{
-            throw ('ExportAsFixedFormat: ' + $exportError + ' / SaveAs: ' + $_.Exception.Message)
+            $failures += ('WithWindow=' + $withWindow + ': ' + $_.Exception.Message)
+        }} finally {{
+            if ($null -ne $presentation) {{ $presentation.Close() }}
         }}
     }}
+    throw ($failures -join ' / ')
 }} finally {{
-    if ($null -ne $presentation) {{ $presentation.Close() }}
     if ($null -ne $powerPointApp -and -not $powerPointWasRunning -and $powerPointApp.Presentations.Count -eq 0) {{
         $powerPointApp.Quit()
     }}
@@ -1584,8 +1632,8 @@ try {{
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    fn convert_pptx_to_pdf_inner(&self, pptx_path: &Path, pdf_path: &Path) -> Result<()> {
-        self.try_convert_with_libreoffice(pptx_path, pdf_path)
+    fn convert_pptx_to_pdf_inner(pptx_path: &Path, pdf_path: &Path) -> Result<()> {
+        Self::try_convert_with_libreoffice(pptx_path, pdf_path)
             .map_err(|error| {
                 AppError::DocumentConversion(format!(
                     "需要安装 LibreOffice 才能转换 PowerPoint 文件：{error}"
@@ -1603,6 +1651,11 @@ try {{
     }
 
     pub async fn convert_office_file_to_pdf(&self, file: &File) -> Result<(String, Vec<u8>)> {
+        let token = self.config.read().await.token.clone();
+        self.convert_office_file_to_pdf_with_token(file, &token).await
+    }
+
+    pub(super) async fn convert_office_file_to_pdf_with_token(&self, file: &File, token: &str) -> Result<(String, Vec<u8>)> {
         let extension = Path::new(&file.display_name)
             .extension()
             .and_then(|value| value.to_str())
@@ -1619,27 +1672,56 @@ try {{
         let input_path = temp_dir.join(format!("source.{extension}"));
         let pdf_path = temp_dir.join("source.pdf");
         let pdf_name = Self::pdf_file_name(&file.display_name)?;
-        let token = self.config.read().await.token.clone();
         let mut temp_file = file.clone();
         temp_file.display_name = format!("source.{extension}");
 
         let result = async {
             let temp_dir_string = temp_dir.to_string_lossy().into_owned();
             self.client
-                .download_file(&temp_file, &token, &temp_dir_string, |_| {})
+                .download_file(&temp_file, token, &temp_dir_string, |_| {})
                 .await?;
-            if matches!(extension.as_str(), "doc" | "docx") {
-                self.convert_docx_to_pdf_inner(&input_path, &pdf_path)?;
-            } else {
-                self.convert_pptx_to_pdf_inner(&input_path, &pdf_path)?;
-            }
-            Ok((pdf_name, fs::read(&pdf_path)?))
+            let contents = Self::convert_office_paths(input_path, pdf_path, extension, false).await?;
+            Ok((pdf_name, contents))
         }
         .await;
 
         if let Err(error) = fs::remove_dir_all(&temp_dir) {
             tracing::warn!("Failed to remove conversion temp directory: {error}");
         }
+        result
+    }
+
+    async fn convert_office_paths(input: PathBuf, output: PathBuf, extension: String, preview: bool) -> Result<Vec<u8>> {
+        let conversion = OFFICE_CONVERSION_LOCK.lock().await;
+        tokio::task::spawn_blocking(move || {
+            let _conversion = conversion;
+            if matches!(extension.as_str(), "doc" | "docx") {
+                Self::convert_docx_to_pdf_inner(&input, &output)?;
+            } else {
+                Self::convert_pptx_to_pdf_inner(&input, &output)?;
+            }
+            use crate::client::basic::{PREVIEW_FILE_LIMIT, PREVIEW_FILE_LIMIT_MB};
+            if preview && fs::metadata(&output)?.len() > PREVIEW_FILE_LIMIT as u64 {
+                return Err(AppError::PreviewFileTooLarge(PREVIEW_FILE_LIMIT_MB));
+            }
+            Ok(fs::read(output)?)
+        }).await?
+    }
+
+    pub(super) async fn convert_preview_bytes(name: &str, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        let extension = Path::new(name).extension().and_then(|value| value.to_str())
+            .unwrap_or_default().to_ascii_lowercase();
+        if !matches!(extension.as_str(), "doc" | "ppt") {
+            return Err(AppError::UnsupportedFileExtensionError(extension));
+        }
+        let temp_dir = std::env::temp_dir().join("sjtu-canvas-helper").join(Uuid::new_v4().to_string());
+        tokio::fs::create_dir_all(&temp_dir).await?;
+        let input = temp_dir.join(format!("source.{extension}"));
+        let result = async {
+            tokio::fs::write(&input, bytes).await?;
+            Self::convert_office_paths(input, temp_dir.join("source.pdf"), extension, true).await
+        }.await;
+        let _ = tokio::fs::remove_dir_all(temp_dir).await;
         result
     }
 

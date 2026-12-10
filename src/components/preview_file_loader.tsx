@@ -3,9 +3,36 @@ import { CODE_LIKE_EXTENSIONS } from "../lib/constants";
 
 export const PREVIEW_SAMPLE_BYTES = 8192;
 
+export function blobBytes(blob: Blob): Promise<ArrayBuffer> {
+  if (typeof blob.arrayBuffer === "function") return blob.arrayBuffer();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as ArrayBuffer);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+export function decodePreviewText(bytes: ArrayBuffer) {
+  const view = new Uint8Array(bytes);
+  const encoding = view[0] === 0xff && view[1] === 0xfe ? "utf-16le"
+    : view[0] === 0xfe && view[1] === 0xff ? "utf-16be" : "utf-8";
+  return new TextDecoder(encoding).decode(bytes);
+}
+
 export function textPreviewType(fileType: string) {
   return ["md", "markdown", "text/markdown", "csv", "ipynb"].includes(fileType)
     || CODE_LIKE_EXTENSIONS.includes(fileType);
+}
+
+export const ARCHIVE_PREVIEW_TYPES = [
+  "zip", "rar", "tar", "7z", "gz",
+  "application/zip", "application/x-zip-compressed", "application/x-rar-compressed",
+  "application/x-tar", "application/x-7z-compressed", "application/gzip",
+];
+
+export function archivePreviewType(fileType: string) {
+  return ARCHIVE_PREVIEW_TYPES.includes(fileType);
 }
 
 export function knownPreviewType(fileType: string, contentType: string, renderers: readonly DocRenderer[]) {
@@ -61,24 +88,49 @@ export async function fetchPreviewSample(url: string, signal: AbortSignal) {
   }
 }
 
+const previewBlobs = new Map<string, Blob>();
+
+export function createPreviewBlobUrl(blob: Blob): string {
+  const url = URL.createObjectURL(blob);
+  previewBlobs.set(url, blob);
+  return url;
+}
+
+export function getPreviewBlob(uri: string | undefined): Blob | undefined {
+  return uri ? previewBlobs.get(uri) : undefined;
+}
+
+export function revokePreviewBlobUrl(url: string): void {
+  previewBlobs.delete(url);
+  URL.revokeObjectURL(url);
+}
+
 export function createPreviewRenderers(renderers: DocRenderer[], onFailure: () => void): DocRenderer[] {
   return renderers.map((Renderer) => {
     if (Renderer.fileLoader !== undefined) return Renderer;
-    const readAsText = Renderer.fileTypes.includes("md");
+    const readAsBytes = Renderer.fileTypes.some(textPreviewType) ||
+      Renderer.fileTypes.some((type) => type === "docx" || type === "xlsx");
     const WithFileLoader: DocRenderer = (props) => <Renderer {...props} />;
     WithFileLoader.fileTypes = Renderer.fileTypes;
     WithFileLoader.weight = Renderer.weight;
     WithFileLoader.fileLoader = ({ documentURI, signal, fileLoaderComplete, headers }) => {
       const fail = () => { if (!signal.aborted) onFailure(); };
-      void fetch(documentURI, { signal, headers }).then(async (response) => {
-        if (!response.ok) throw new Error("File unavailable");
-        const blob = await response.blob();
+      const readBlob = (blob: Blob) => {
         if (signal.aborted) return;
         const reader = new FileReader();
         reader.onload = () => { if (!signal.aborted) fileLoaderComplete(reader); };
         reader.onerror = fail;
-        if (readAsText) reader.readAsText(blob);
+        if (readAsBytes) reader.readAsArrayBuffer(blob);
         else reader.readAsDataURL(blob);
+      };
+      const localBlob = getPreviewBlob(documentURI);
+      if (localBlob) {
+        readBlob(localBlob);
+        return;
+      }
+      void fetch(documentURI, { signal, headers }).then(async (response) => {
+        if (!response.ok) throw new Error("File unavailable");
+        readBlob(await response.blob());
       }).catch(fail);
     };
     return WithFileLoader;

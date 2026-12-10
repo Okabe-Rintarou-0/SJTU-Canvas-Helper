@@ -1,21 +1,25 @@
 import { invoke } from "@tauri-apps/api/core";
 import DocViewer, { type IDocument } from "@cyntler/react-doc-viewer";
 import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
-import InsertDriveFileRoundedIcon from "@mui/icons-material/InsertDriveFileRounded";
+import OpenInNewRoundedIcon from "@mui/icons-material/OpenInNewRounded";
+import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
 import {
-  Alert,
   Box,
   Button,
+  Chip,
   CircularProgress,
   Dialog,
   DialogContent,
   DialogTitle,
   IconButton,
   Stack,
+  ToggleButton,
+  ToggleButtonGroup,
+  Tooltip,
   Typography,
 } from "@mui/material";
 import { alpha, useTheme } from "@mui/material/styles";
-import { CSSProperties, ReactNode, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { CSSProperties, ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { File } from "../lib/model";
 import { configStore } from "../lib/store";
@@ -24,13 +28,19 @@ import {
   getPdfFileName,
   isPdfFile,
 } from "../lib/file_conversion";
-import { getFileType } from "../lib/utils";
+import type { FileOutputFormat } from "../lib/file_conversion";
+import type { Course } from "../lib/model";
+import { getFileType, renderFileNameIcon } from "../lib/utils";
 import { PreviewErrorContext } from "./preview_error";
 import {
+  archivePreviewType,
+  createPreviewBlobUrl,
   createPreviewRenderers,
   fetchPreviewSample,
   isPreviewText,
   knownPreviewType,
+  PREVIEW_SAMPLE_BYTES,
+  revokePreviewBlobUrl,
   textPreviewType,
 } from "./preview_file_loader";
 import PreviewUnavailable from "./preview_unavailable";
@@ -41,10 +51,42 @@ type PreviewAttempt = {
   mode: PreviewMode;
   failed: PreviewMode[];
   exhausted?: boolean;
+  reconnecting?: boolean;
+  error?: string;
 };
+
+export interface SyncedPreviewSource {
+  course?: Course;
+  format: FileOutputFormat;
+}
+
+const CANVAS_IDLE_MS = 5 * 60_000;
+
+class PreviewDownloadError extends Error {}
 
 function needsOfficeConversion(file: File) {
   return /\.(?:doc|ppt)$/i.test(file.display_name);
+}
+
+async function readSyncedDocument(file: File, source: SyncedPreviewSource, signal: AbortSignal, objectUrls: string[]) {
+  const convert = source.format === "original" && needsOfficeConversion(file);
+  const bytes = await invoke<ArrayBuffer>("read_synced_file_preview", {
+    file, course: source.course, format: source.format, convert,
+  }).catch(() => undefined);
+  signal.throwIfAborted();
+  if (!(bytes instanceof ArrayBuffer)) return undefined;
+
+  const pdf = convert || source.format === "pdf" || isPdfFile(file);
+  const fileName = pdf && !isPdfFile(file) ? getPdfFileName(file.display_name) : file.display_name;
+  const extension = pdf ? "pdf" : await getFileType(fileName);
+  signal.throwIfAborted();
+  const mime = pdf ? "application/pdf" : file["content-type"];
+  const type = knownPreviewType(extension, mime ?? "", BasicRenderers);
+  const fileType = type ?? (isPreviewText(new Uint8Array(bytes, 0, Math.min(bytes.byteLength, PREVIEW_SAMPLE_BYTES))) ? "txt" : extension);
+  const archive = archivePreviewType(fileType);
+  const uri = archive && file.url ? file.url : createPreviewBlobUrl(new Blob([bytes], { type: mime }));
+  if (uri !== file.url) objectUrls.push(uri);
+  return { uri, fileName, fileType, ...(archive || pdf ? { fileData: bytes } : {}) };
 }
 
 async function resolveLocalDocument(file: File, signal: AbortSignal, objectUrls: string[]): Promise<IDocument> {
@@ -52,14 +94,16 @@ async function resolveLocalDocument(file: File, signal: AbortSignal, objectUrls:
   if (needsOfficeConversion(file)) {
     const content = await invoke<number[]>("convert_pptx_to_pdf", { file });
     signal.throwIfAborted();
-    const uri = URL.createObjectURL(new Blob([Uint8Array.from(content)], { type: "application/pdf" }));
+    const bytes = Uint8Array.from(content);
+    const uri = createPreviewBlobUrl(new Blob([bytes], { type: "application/pdf" }));
     objectUrls.push(uri);
-    return { uri, fileName: getPdfFileName(file.display_name), fileType: "pdf" };
+    return { uri, fileName: getPdfFileName(file.display_name), fileType: "pdf", fileData: bytes.buffer };
   }
 
   const extension = isPdfFile(file) ? "pdf" : await getFileType(file.display_name);
   let fileType = knownPreviewType(extension, file["content-type"] ?? "", BasicRenderers);
   let uri = file.url;
+  let fileData: ArrayBuffer | undefined;
   const canReadThroughCanvas = file.id > 0 && !file.external_type && /^https?:\/\//i.test(uri);
 
   if (!fileType && file.external_type !== "Link") {
@@ -74,17 +118,29 @@ async function resolveLocalDocument(file: File, signal: AbortSignal, objectUrls:
     if (sample && isPreviewText(sample)) fileType = "txt";
   }
 
-  if (fileType && textPreviewType(fileType) && canReadThroughCanvas) {
+  if (fileType && (textPreviewType(fileType) || archivePreviewType(fileType)) && canReadThroughCanvas) {
     // Canvas download redirects can be blocked by the WebView's cross-origin policy.
     const content = await invoke<ArrayBuffer>("read_canvas_preview_file", { fileId: file.id })
-      .catch(() => undefined);
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        if (message.startsWith("文件过大（超过 ")) throw new PreviewDownloadError(message);
+        if (archivePreviewType(fileType)) {
+          throw new PreviewDownloadError("无法从 Canvas 读取压缩包，请检查网络或重新登录后重试。");
+        }
+        return undefined;
+      });
     signal.throwIfAborted();
     if (content !== undefined) {
-      uri = URL.createObjectURL(new Blob([content]));
-      objectUrls.push(uri);
+      if (archivePreviewType(fileType)) {
+        // Pass archive bytes directly so ArchiveRenderer does not need to fetch a blob URL.
+        fileData = content;
+      } else {
+        uri = createPreviewBlobUrl(new Blob([content]));
+        objectUrls.push(uri);
+      }
     }
   }
-  return { uri, fileName: file.display_name, fileType: fileType ?? extension };
+  return { uri, fileName: file.display_name, fileType: fileType ?? extension, ...(fileData !== undefined ? { fileData } : {}) };
 }
 
 function isCanvasPreview(file: File) {
@@ -93,50 +149,58 @@ function isCanvasPreview(file: File) {
 }
 
 function previewBounds(element: HTMLElement) {
-  const { left, top, width, height } = element.getBoundingClientRect();
+  const { left, top, right, bottom } = element.getBoundingClientRect();
   const scale = window.devicePixelRatio || 1;
+  const x = Math.ceil(left * scale);
+  const y = Math.ceil(top * scale);
   return {
-    x: Math.round(left * scale),
-    y: Math.round(top * scale),
-    width: Math.max(1, Math.round(width * scale)),
-    height: Math.max(1, Math.round(height * scale)),
+    x, y,
+    width: Math.max(1, Math.floor(right * scale) - x),
+    height: Math.max(1, Math.floor(bottom * scale) - y),
   };
 }
 
-function mountCanvasPreview(file: File, slot: HTMLElement) {
+function mountCanvasPreview(file: File, slot: HTMLElement, previousClose?: Promise<void>) {
   const previewId = crypto.randomUUID();
-  let bounds = previewBounds(slot);
-  const opening = invoke<void>("open_embedded_file_preview", { fileId: file.id, previewId, bounds });
   let closed = false;
-  let frame = 0;
-  const scheduleResize = () => {
-    if (closed || frame) return;
-    frame = requestAnimationFrame(() => {
-      frame = 0;
-      const next = previewBounds(slot);
-      if (next.x === bounds.x && next.y === bounds.y && next.width === bounds.width && next.height === bounds.height) return;
-      bounds = next;
-      void invoke("resize_embedded_file_preview", { previewId, bounds }).catch(() => undefined);
-    });
-  };
-  const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(scheduleResize);
-  const ready = opening.then(async () => {
+  let opened = false;
+  let requested = false;
+  let bounds: ReturnType<typeof previewBounds> | undefined;
+  const open = async () => {
     if (closed) return;
-    bounds = previewBounds(slot);
+    requested = true;
+    await invoke<void>("open_embedded_file_preview", { fileId: file.id, previewId, bounds: previewBounds(slot) });
+    opened = true;
+  };
+  const opening = previousClose ? previousClose.then(open) : open();
+  const syncBounds = async () => {
+    if (!opened || closed) return;
+    const next = previewBounds(slot);
+    if (bounds && next.x === bounds.x && next.y === bounds.y && next.width === bounds.width && next.height === bounds.height) return;
+    bounds = next;
     await invoke("resize_embedded_file_preview", { previewId, bounds });
+  };
+  const resize = () => void syncBounds().catch(() => undefined);
+  const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(resize);
+  const ready = opening.then(async () => {
+    await syncBounds();
     if (closed) return;
     observer?.observe(slot);
-    window.addEventListener("resize", scheduleResize);
-    scheduleResize();
+    window.addEventListener("resize", resize);
   });
   return {
     ready,
-    close: () => {
+    resize,
+    close: async () => {
       closed = true;
       observer?.disconnect();
-      window.removeEventListener("resize", scheduleResize);
-      if (frame) cancelAnimationFrame(frame);
-      void opening.then(() => invoke("close_embedded_file_preview", { previewId })).catch(() => undefined);
+      window.removeEventListener("resize", resize);
+      if (!requested) return previousClose;
+      const readyToClose = opened;
+      const dismiss = () => invoke<void>("close_embedded_file_preview", { previewId }).catch(() => undefined);
+      await dismiss();
+      // The backend can finish mounting a child after an earlier close found no window.
+      if (!readyToClose) await opening.then(dismiss, () => undefined);
     },
   };
 }
@@ -148,6 +212,7 @@ interface PreviewModalProps {
   title?: string;
   footer?: ReactNode;
   bodyStyle?: CSSProperties;
+  syncedSource?: SyncedPreviewSource;
 }
 
 export default function PreviewModal(props: PreviewModalProps) {
@@ -160,33 +225,40 @@ export function FilePreviewContent({ files, bodyStyle, active = true }: { files:
   return <PreviewDialog key={key} compact open={active} files={files} bodyStyle={bodyStyle} />;
 }
 
-function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodyStyle, compact = false }: PreviewModalProps & { compact?: boolean }) {
+function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodyStyle, syncedSource, compact = false }: PreviewModalProps & { compact?: boolean }) {
   const theme = useTheme();
   const primaryFile = files[0];
   const preferredMode = useSyncExternalStore(configStore.subscribe, () => configStore.getState().config.data?.file_preview_mode);
-  const onlineFile = preferredMode !== "inline" && files.length === 1 && isCanvasPreview(primaryFile) ? primaryFile : undefined;
+  const onlineFile = files.length === 1 && isCanvasPreview(primaryFile) ? primaryFile : undefined;
   const [windowError, setWindowError] = useState("");
   const [canvasSlot, setCanvasSlot] = useState<HTMLDivElement | null>(null);
+  const [recovery, setRecovery] = useState<{ attempt: PreviewAttempt; message: string }>();
+  const canvasMount = useRef<ReturnType<typeof mountCanvasPreview>>();
+  const closing = useRef<Promise<void>>();
   const [attempt, setAttempt] = useState<PreviewAttempt>(() => ({
     mode: onlineFile && (preferredMode === "canvas" || preferredMode === undefined && /\.doc$/i.test(onlineFile.display_name)) ? "canvas" : "local",
     failed: [],
   }));
-  const [loaded, setLoaded] = useState<{ attempt: PreviewAttempt; docs: IDocument[]; canvasUrl?: string }>();
+  const [loaded, setLoaded] = useState<{ attempt: PreviewAttempt; docs: IDocument[]; canvasUrl?: string; fromDisk?: boolean }>();
   const ready = loaded?.attempt === attempt;
   const showCanvas = attempt.mode === "canvas" && !attempt.exhausted;
   const docs = ready ? loaded.docs : undefined;
+  const recoveryMessage = recovery?.attempt === attempt ? recovery.message : undefined;
 
-  const fail = useCallback((mode: PreviewMode) => {
+  const fail = useCallback((mode: PreviewMode, error?: string) => {
     setAttempt((current) => {
       if (current.mode !== mode || current.exhausted) return current;
       const failed = [...current.failed, mode];
       const alternative = mode === "canvas" ? "local" : "canvas";
-      if (!failed.includes(alternative) && (alternative === "local" || onlineFile)) {
+      if (mode === "canvas" && current.reconnecting) {
+        return { ...current, failed, exhausted: true, error: "Canvas 预览连接失败，请重新连接或切换到内置预览。" };
+      }
+      if (!error && !failed.includes(alternative) && (alternative === "local" || onlineFile && preferredMode !== "inline")) {
         return { mode: alternative, failed };
       }
-      return { ...current, failed, exhausted: true };
+      return { ...current, failed, exhausted: true, error };
     });
-  }, [onlineFile]);
+  }, [onlineFile, preferredMode]);
   const failLocal = useCallback(() => fail("local"), [fail]);
   const renderers = useMemo(() => createPreviewRenderers(BasicRenderers, failLocal), [failLocal]);
 
@@ -200,31 +272,77 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
       return () => { active = false; };
     }
     if (!canvasSlot) return;
-    const canvas = mountCanvasPreview(onlineFile, canvasSlot);
+    const canvas = mountCanvasPreview(onlineFile, canvasSlot, closing.current);
+    canvasMount.current = canvas;
     void canvas.ready.then(() => {
       if (active) setLoaded({ attempt, docs: [] });
     }).catch(() => { if (active) fail("canvas"); });
-    return () => { active = false; canvas.close(); };
+    return () => {
+      active = false;
+      canvasMount.current = undefined;
+      closing.current = canvas.close();
+    };
   }, [open, showCanvas, onlineFile, canvasSlot, attempt, fail, compact]);
+
+  useLayoutEffect(() => {
+    canvasMount.current?.resize();
+  }, [recoveryMessage, windowError]);
+
+  useEffect(() => {
+    if (!open || !showCanvas || !ready || compact) return;
+    let inactiveAt: number | undefined;
+    const inactive = () => { inactiveAt ??= Date.now(); };
+    const resume = () => {
+      if (document.hidden) return;
+      if (inactiveAt !== undefined && Date.now() - inactiveAt >= CANVAS_IDLE_MS) {
+        setRecovery({ attempt, message: "长时间未操作，Canvas 预览会话可能已断开。" });
+      }
+      inactiveAt = undefined;
+    };
+    const visibility = () => { if (document.hidden) inactive(); else resume(); };
+    const online = () => setRecovery({ attempt, message: "网络已恢复，可以重新连接 Canvas 预览。" });
+    if (document.hidden) inactive();
+    document.addEventListener("visibilitychange", visibility);
+    window.addEventListener("blur", inactive);
+    window.addEventListener("focus", resume);
+    window.addEventListener("online", online);
+    return () => {
+      document.removeEventListener("visibilitychange", visibility);
+      window.removeEventListener("blur", inactive);
+      window.removeEventListener("focus", resume);
+      window.removeEventListener("online", online);
+    };
+  }, [open, showCanvas, ready, attempt, compact]);
 
   useEffect(() => {
     if (!open || !files.length || attempt.mode !== "local" || attempt.exhausted) return;
     const controller = new AbortController();
     const objectUrls: string[] = [];
-    void Promise.all(files.map((file) => resolveLocalDocument(file, controller.signal, objectUrls)))
-      .then((docs) => { if (!controller.signal.aborted) setLoaded({ attempt, docs }); })
-      .catch(() => { if (!controller.signal.aborted) failLocal(); });
+    void (async () => {
+      const cached = files.length === 1 && syncedSource
+        ? await readSyncedDocument(files[0], syncedSource, controller.signal, objectUrls)
+        : undefined;
+      const docs = cached ? [cached] : await Promise.all(files.map((file) => resolveLocalDocument(file, controller.signal, objectUrls)));
+      if (!controller.signal.aborted) setLoaded({ attempt, docs, fromDisk: Boolean(cached) });
+    })()
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) {
+          fail("local", error instanceof PreviewDownloadError ? error.message : undefined);
+        }
+      });
     return () => {
       controller.abort();
-      objectUrls.forEach((url) => URL.revokeObjectURL(url));
+      objectUrls.forEach((url) => revokePreviewBlobUrl(url));
     };
-  }, [open, files, attempt, failLocal]);
+  }, [open, files, attempt, fail, syncedSource]);
 
-  const switchMode = () => {
-    setAttempt(({ mode, failed }) => {
-      const next = mode === "canvas" ? "local" : "canvas";
-      return { mode: next, failed: failed.filter((value) => value !== next) };
-    });
+  const switchMode = (mode: PreviewMode) => {
+    setWindowError("");
+    setAttempt((current) => current.mode === mode ? current : { mode, failed: [] });
+  };
+  const reconnect = () => {
+    setWindowError("");
+    setAttempt({ mode: "canvas", failed: [], reconnecting: true });
   };
 
   const viewerConfig = useMemo(() => ({
@@ -233,11 +351,12 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
   }), [files.length]);
 
   const content = <>
-    {showCanvas && !compact && <Box ref={setCanvasSlot} aria-label="Canvas 在线预览" sx={{ position: "absolute", inset: 0, pointerEvents: "none" }} />}
+    {showCanvas && !compact && <Box ref={setCanvasSlot} aria-label="Canvas 在线预览" sx={{ position: "absolute", inset: "12px", pointerEvents: "none" }} />}
     {attempt.exhausted ? (
       <PreviewUnavailable
         fileName={primaryFile?.display_name ?? ""}
         document={primaryFile?.url ? { uri: primaryFile.url } : undefined}
+        error={attempt.error}
         failed
       />
     ) : !ready ? (
@@ -280,75 +399,64 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
           maxWidth: "1400px",
           height: "88vh",
           maxHeight: "88vh",
-          borderRadius: "30px",
+          borderRadius: "12px",
+          border: "1px solid",
+          borderColor: "divider",
           overflow: "hidden",
-          bgcolor:
-            theme.palette.mode === "dark"
-              ? alpha(theme.palette.background.paper, 0.96)
-              : alpha("#ffffff", 0.96),
-          boxShadow:
-            theme.palette.mode === "dark"
-              ? "0 30px 90px rgba(2,8,23,0.55)"
-              : "0 30px 90px rgba(15,23,42,0.18)",
-          backdropFilter: "blur(18px)",
+          bgcolor: "background.paper",
+          backgroundImage: "none",
           "& [data-preview-surface]": { border: 0, borderRadius: 0 },
         },
       }}
     >
-      <DialogTitle
-        sx={{
-          px: 3,
-          py: 1.25,
-          borderBottom: "1px solid",
-          borderColor: "divider",
-        }}
-      >
-        <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={2}>
-          <Stack direction="row" spacing={1.5} alignItems="center" sx={{ minWidth: 0 }}>
-            <Box
-              sx={{
-                width: 44,
-                height: 44,
-                borderRadius: "16px",
-                display: "grid",
-                placeItems: "center",
-                bgcolor: alpha(theme.palette.primary.main, 0.12),
-                color: "primary.main",
-                flexShrink: 0,
-              }}
-            >
-              <InsertDriveFileRoundedIcon />
-            </Box>
-            <Box sx={{ minWidth: 0 }}>
-              <Typography variant="h6" sx={{ fontWeight: 700 }} noWrap>
-                {title || "文件预览"}
-              </Typography>
-              {files.length > 1 && <Typography variant="body2" color="text.secondary" noWrap>
-                共 {files.length} 个文件
-              </Typography>}
-            </Box>
-          </Stack>
-
-          <Stack direction="row" spacing={1} alignItems="center">
-            {onlineFile && showCanvas && (
-              <Button size="small" onClick={() => {
-                setWindowError("");
-                void invoke("open_file_preview_window", { fileId: onlineFile.id, title: onlineFile.display_name })
-                  .catch((error) => setWindowError(String(error)));
-              }}>在独立窗口打开</Button>
-            )}
-            {onlineFile && (
-              <Button size="small" onClick={switchMode} sx={{ flexShrink: 0 }}>
-                {attempt.mode === "canvas" ? "使用内置预览" : "使用 Canvas 预览"}
-              </Button>
-            )}
-            <IconButton aria-label="关闭文件预览" onClick={handleCancelPreview}>
-              <CloseRoundedIcon />
-            </IconButton>
-          </Stack>
+      <DialogTitle sx={{ px: 1.75, py: 0.75, borderBottom: 1, borderColor: "divider" }}>
+        <Stack direction="row" alignItems="center" spacing={1} sx={{ minHeight: 34 }}>
+          {primaryFile && renderFileNameIcon(primaryFile.display_name, 18, primaryFile.mime_class)}
+          <Typography variant="subtitle2" component="span" noWrap
+            title={title || primaryFile?.display_name} sx={{ flex: 1, minWidth: 0, fontWeight: 650 }}>
+            {title || (files.length === 1 ? primaryFile.display_name : "文件预览")}
+          </Typography>
+          {files.length > 1 && <Chip size="small" variant="outlined" label={`${files.length} 个文件`} />}
+          {ready && loaded.fromDisk && <Chip size="small" variant="outlined" label="本地缓存" />}
+          {onlineFile && (
+            <ToggleButtonGroup exclusive size="small" value={attempt.mode} aria-label="预览方式"
+              onChange={(_, mode: PreviewMode | null) => { if (mode) switchMode(mode); }}
+              sx={{ flexShrink: 0, "& .MuiToggleButton-root": { px: 1, py: 0.35, whiteSpace: "nowrap" } }}>
+              <ToggleButton value="local">内置预览</ToggleButton>
+              <ToggleButton value="canvas">Canvas 预览</ToggleButton>
+            </ToggleButtonGroup>
+          )}
+          {onlineFile && attempt.mode === "canvas" && (
+            <>
+              <Button size="small" startIcon={<RefreshRoundedIcon />} disabled={!ready && !attempt.exhausted}
+                onClick={reconnect} sx={{ flexShrink: 0 }}>重新连接</Button>
+              <Tooltip title="在独立窗口打开">
+                <IconButton size="small" aria-label="在独立窗口打开" onClick={() => {
+                  setWindowError("");
+                  void invoke("open_file_preview_window", { fileId: onlineFile.id, title: onlineFile.display_name })
+                    .catch((error) => setWindowError(String(error)));
+                }}><OpenInNewRoundedIcon fontSize="small" /></IconButton>
+              </Tooltip>
+            </>
+          )}
+          <IconButton size="small" aria-label="关闭文件预览" onClick={handleCancelPreview}>
+            <CloseRoundedIcon fontSize="small" />
+          </IconButton>
         </Stack>
       </DialogTitle>
-      {windowError && <Alert severity="error" onClose={() => setWindowError("")}>无法打开独立窗口。{windowError}</Alert>}
+      {showCanvas && (
+        <Stack direction="row" alignItems="center" spacing={1} role={windowError ? "alert" : "status"}
+          sx={{ px: 1.75, height: 34, flexShrink: 0, borderBottom: 1, borderColor: "divider" }}>
+          <Typography variant="caption" color={windowError ? "error" : "text.secondary"} noWrap
+            title={windowError || recoveryMessage} sx={{ flex: 1 }}>
+            {windowError ? "无法打开独立窗口。" + windowError : recoveryMessage ?? (ready ? "已连接 Canvas" : "正在连接 Canvas…")}
+          </Typography>
+          {recoveryMessage && <Button size="small" onClick={() => switchMode("local")}>切换到内置预览</Button>}
+          {windowError && <IconButton size="small" aria-label="关闭提示" onClick={() => setWindowError("")}>
+            <CloseRoundedIcon fontSize="small" />
+          </IconButton>}
+        </Stack>
+      )}
 
       <DialogContent
         dividers={false}
@@ -360,10 +468,7 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
           flexDirection: "column",
           minHeight: 0,
           overflow: "hidden",
-          bgcolor:
-            theme.palette.mode === "dark"
-              ? alpha("#020617", 0.28)
-              : alpha("#eff6ff", 0.42),
+          bgcolor: "background.default",
         }}
       >
         {content}
