@@ -145,3 +145,20 @@ it("shows a localized download option if an external archive cannot be fetched",
   expect(await screen.findByRole("alert")).toHaveTextContent("无法读取压缩包，请下载到本地查看。");
   expect(screen.getByRole("link", { name: "下载原文件" })).toHaveAttribute("href", mainState.currentDocument?.uri);
 });
+
+it("uses native save action for unsupported entries inside a ZIP", async () => {
+  vi.stubGlobal("DecompressionStream", undefined);
+  const payload = Uint8Array.from([0x00, 0x01, 0x02, 0x03]);
+  const bytes = new Uint8Array(zipSync({ "assets/model.bin": payload })).buffer;
+  render(<ArchiveRenderer mainState={state("bundle.zip", bytes)} />);
+
+  fireEvent.click(await screen.findByRole("treeitem", { name: /model\.bin/ }));
+  expect(await screen.findByText("此格式暂不支持预览")).toBeVisible();
+  expect(screen.queryByRole("link", { name: "下载原文件" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "下载原文件" }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("save_file_content", {
+    content: [0x00, 0x01, 0x02, 0x03],
+    fileName: "model.bin",
+  }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "下载原文件" })).toBeEnabled());
+});

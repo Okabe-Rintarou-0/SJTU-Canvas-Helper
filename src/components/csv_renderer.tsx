@@ -14,7 +14,6 @@ import {
   TablePagination,
   TableRow
 } from "@mui/material";
-import { alpha, useTheme } from "@mui/material/styles";
 import { useEffect, useMemo, useState } from "react";
 import { read, utils } from "xlsx";
 
@@ -28,7 +27,6 @@ interface CsvRow {
 export default function CsvRenderer({
   mainState: { currentDocument },
 }: DocRendererProps) {
-  const theme = useTheme();
   const [headers, setHeaders] = useState<string[]>([]);
   const [rows, setRows] = useState<CsvRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -108,11 +106,11 @@ export default function CsvRenderer({
           <CircularProgress />
         </Box>
       ) : error ? (
-        <Alert severity="error" sx={{ m: 2, borderRadius: "18px" }}>
+        <Alert severity="error" sx={{ m: 2, borderRadius: "10px" }}>
           CSV 解析失败：{error}
         </Alert>
       ) : headers.length === 0 ? (
-        <Alert severity="info" sx={{ m: 2, borderRadius: "18px" }}>
+        <Alert severity="info" sx={{ m: 2, borderRadius: "10px" }}>
           未读取到可展示的 CSV 数据。
         </Alert>
       ) : (
@@ -121,18 +119,12 @@ export default function CsvRenderer({
             <Box
               sx={{
                 height: "100%",
-                borderRadius: "20px",
+                borderRadius: "10px",
                 border: "1px solid",
                 borderColor: "divider",
                 overflow: "auto",
-                bgcolor:
-                  theme.palette.mode === "dark"
-                    ? alpha("#020617", 0.42)
-                    : alpha("#ffffff", 0.96),
-                boxShadow:
-                  theme.palette.mode === "dark"
-                    ? "inset 0 1px 0 rgba(255,255,255,0.04)"
-                    : "0 16px 36px rgba(15,23,42,0.06)",
+                bgcolor: "background.paper",
+                boxShadow: "none",
               }}
             >
               <Table stickyHeader sx={{ minWidth: Math.max(720, headers.length * 160) }}>
@@ -142,12 +134,9 @@ export default function CsvRenderer({
                       <TableCell
                         key={header}
                         sx={{
-                          fontWeight: 800,
+                          fontWeight: 700,
                           whiteSpace: "nowrap",
-                          bgcolor:
-                            theme.palette.mode === "dark"
-                              ? alpha("#0f172a", 0.94)
-                              : alpha("#f8fafc", 0.98),
+                          bgcolor: "background.default",
                         }}
                       >
                         {header}

@@ -49,21 +49,19 @@ export default function RendererShell({
         {hasHeader ? (
           <Box
             sx={{
-              px: headerMode === "compact" ? 2 : 2.25,
-              py: headerMode === "compact" ? 1 : 1.75,
+              px: headerMode === "compact" ? 1.5 : 2.25,
+              py: headerMode === "compact" ? 0.625 : 1.75,
               borderBottom: "1px solid",
               flexShrink: 0,
               borderColor: "divider",
-              background:
-                theme.palette.mode === "dark"
-                  ? `linear-gradient(135deg, ${alpha(
+              ...(headerMode === "compact"
+                ? { bgcolor: "background.default" }
+                : {
+                    background: `linear-gradient(135deg, ${alpha(
                       theme.palette.primary.main,
-                      headerMode === "compact" ? 0.07 : 0.12
-                    )}, ${alpha("#0f172a", 0.92)})`
-                  : `linear-gradient(135deg, ${alpha(
-                      theme.palette.primary.main,
-                      headerMode === "compact" ? 0.05 : 0.08
-                    )}, rgba(255,255,255,0.94))`,
+                      theme.palette.mode === "dark" ? 0.1 : 0.06
+                    )}, ${theme.palette.background.paper})`,
+                  }),
             }}
           >
             {headerMode === "full" ? (

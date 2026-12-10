@@ -36,7 +36,7 @@ const languageAliases: Record<string, string> = {
 };
 
 const syntaxStyle = {
-  margin: 0, minHeight: "100%", borderRadius: 16, padding: "20px", background: "transparent",
+  margin: 0, minHeight: "100%", borderRadius: 0, padding: "20px", background: "transparent",
 };
 
 function renderSearchMatches(matches: number[], length: number): SyntaxRenderer {
@@ -228,8 +228,7 @@ export default function CodeRenderer({
         py: 0.5,
         borderBottom: "1px solid",
         borderColor: "divider",
-        bgcolor: alpha(theme.palette.background.paper, 0.8),
-        backdropFilter: "blur(6px)",
+        bgcolor: "background.default",
         flexShrink: 0,
       }}
     >
@@ -255,7 +254,7 @@ export default function CodeRenderer({
                 <SearchRoundedIcon sx={{ fontSize: 18, color: "text.secondary" }} />
               </InputAdornment>
             ),
-            sx: { fontSize: 13, borderRadius: "10px" },
+            sx: { fontSize: 13, borderRadius: "8px" },
           },
         }}
         sx={{ width: 220 }}

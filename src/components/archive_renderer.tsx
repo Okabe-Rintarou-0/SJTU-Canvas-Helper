@@ -95,17 +95,23 @@ const ArchiveRow = memo(function ArchiveRow({ node, depth, expanded, selected, f
   const FolderIcon = expanded ? FolderOpenRoundedIcon : FolderRoundedIcon;
   const Disclosure = expanded ? ExpandMoreRoundedIcon : ChevronRightRoundedIcon;
   return (
-    <ListItemButton dense disableRipple selected={selected}
+    <ListItemButton dense selected={selected}
       role="treeitem" aria-level={depth + 1} aria-selected={selected}
       tabIndex={focused ? 0 : -1}
       aria-expanded={directory ? expanded : undefined}
       onFocus={() => onFocus(node.path)}
       onClick={() => directory ? onToggle(node.path) : onSelect(node.path)}
-      sx={{
-        height: 29, minHeight: 29, py: 0, pr: 0.75, pl: 0.5 + Math.min(depth, 8) * 1.35,
-        gap: 0.5, borderRadius: 1, contentVisibility: "auto", containIntrinsicSize: "auto 29px",
+      sx={(theme) => ({
+        height: 30, minHeight: 30, py: 0, pr: 1, pl: 0.5 + Math.min(depth, 8) * 1.35,
+        gap: 0.5, borderRadius: "8px", contentVisibility: "auto", containIntrinsicSize: "auto 30px",
+        transition: theme.transitions.create(["background-color", "color"], { duration: theme.transitions.duration.shortest }),
+        "&.Mui-selected": {
+          bgcolor: "action.selected",
+          color: "primary.main",
+          "&:hover": { bgcolor: "action.selected" },
+        },
         "& svg": { flexShrink: 0 },
-      }}>
+      })}>
       {directory ? <Disclosure color="action" sx={{ fontSize: 16 }} /> : <Box sx={{ width: 16, flexShrink: 0 }} />}
       {directory ? <FolderIcon color="primary" sx={{ fontSize: 16 }} /> : renderFileNameIcon(node.name, 16)}
       <Typography variant="caption" noWrap title={node.name} sx={{ flex: 1, minWidth: 0 }}
@@ -265,7 +271,7 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
     return () => window.clearTimeout(timer);
   }, [pendingPath]);
 
-  const download = async () => {
+  const download = useCallback(async () => {
     if (!selection || downloading) return;
     setDownloading(true);
     try {
@@ -279,7 +285,7 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
     } finally {
       setDownloading(false);
     }
-  };
+  }, [course, downloading, messageApi, selection]);
 
   const toggleExpanded = useCallback((path: string) => {
     setExpanded((previous) => {
@@ -340,14 +346,22 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
   const viewer = useMemo(() => {
     if (!selectedDoc) return undefined;
     if (!Renderer || failedUri === selectedDoc.uri) {
-      return <PreviewUnavailable document={selectedDoc} fileName={selectedDoc.fileName ?? ""} failed={failedUri === selectedDoc.uri} />;
+      return (
+        <PreviewUnavailable
+          document={selectedDoc}
+          fileName={selectedDoc.fileName ?? ""}
+          failed={failedUri === selectedDoc.uri}
+          onDownload={() => void download()}
+          downloading={downloading}
+        />
+      );
     }
     return (
       <PreviewErrorContext.Provider value={previewFailed}>
         <Renderer mainState={{ ...mainState, documents: [selectedDoc], currentFileNo: 0, currentDocument: selectedDoc }} />
       </PreviewErrorContext.Provider>
     );
-  }, [Renderer, failedUri, mainState, previewFailed, selectedDoc]);
+  }, [Renderer, download, downloading, failedUri, mainState, previewFailed, selectedDoc]);
   const tabPath = visibleRows.some(({ node }) => node.path === focusedPath) ? focusedPath : visibleRows[0]?.node.path;
 
   if (!currentDocument) return null;
@@ -362,11 +376,13 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
       "& [data-preview-surface]": { border: 0, borderRadius: 0 },
     }}>
       {contextHolder}
-      <Stack sx={{ minHeight: 0, minWidth: 0, bgcolor: "action.hover" }}>
-        <Typography variant="subtitle2" fontWeight={700} sx={{ px: 1.25, py: 0.75 }}>压缩包目录</Typography>
+      <Stack sx={{ minHeight: 0, minWidth: 0, bgcolor: "background.default" }}>
+        <Stack direction="row" alignItems="center" sx={{ px: 1.5, py: 0.5, minHeight: 40, flexShrink: 0 }}>
+          <Typography variant="caption" color="text.secondary" fontWeight={700}>压缩包目录</Typography>
+        </Stack>
         <Divider />
         {tree.length ? (
-          <Box sx={{ flex: 1, minHeight: 0, overflow: "auto", p: 0.5 }}>
+          <Box sx={{ flex: 1, minHeight: 0, overflow: "auto", p: 0.75 }}>
             <List disablePadding role="tree" aria-label="压缩包目录" onKeyDown={handleTreeKeys}>
               {visibleRows.map(({ node, depth }) => (
                 <ArchiveRow key={node.path + (node.children ? "/" : "")} node={node} depth={depth}
@@ -390,24 +406,48 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
           const width = event.currentTarget.previousElementSibling?.getBoundingClientRect().width ?? 166;
           setPaneWidth(Math.max(144, width + (event.key === "ArrowLeft" ? -16 : 16)));
         }}
-        sx={{ display: { xs: "none", sm: "block" }, cursor: "col-resize", touchAction: "none",
-          borderLeft: 1, borderColor: "divider", "&:hover, &:focus-visible": { bgcolor: "action.selected" } }} />
-      <Stack sx={{ minHeight: 0, minWidth: 0 }}>
-        <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ px: 1.5, py: 0.5, gap: 1, minHeight: 38, flexShrink: 0 }}>
-          <Typography variant="subtitle2" noWrap title={selectedDoc?.fileName}>{selectedDoc?.fileName ?? "文件预览"}</Typography>
+        sx={{
+          display: { xs: "none", sm: "block" }, cursor: "col-resize", touchAction: "none",
+          bgcolor: "background.paper", borderLeft: 1, borderColor: "divider",
+          transition: "background-color 120ms ease",
+          "&:hover": { bgcolor: "action.hover" },
+          "&:focus-visible": { bgcolor: "action.selected", outline: "none" },
+        }} />
+      <Stack sx={{ minHeight: 0, minWidth: 0, bgcolor: "background.paper" }}>
+        <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ px: 1.5, py: 0.5, gap: 1, minHeight: 40, flexShrink: 0 }}>
+          <Stack direction="row" alignItems="center" spacing={0.75} sx={{ minWidth: 0, flex: 1 }}>
+            {selectedDoc?.fileName && renderFileNameIcon(selectedDoc.fileName, 16)}
+            <Typography variant="subtitle2" noWrap title={selectedDoc?.fileName} sx={{ minWidth: 0 }}>
+              {selectedDoc?.fileName ?? "文件预览"}
+            </Typography>
+            {selection && (
+              <Typography variant="caption" color="text.secondary" sx={{ flexShrink: 0 }}>
+                {formatSize(selection.bytes.byteLength)}
+              </Typography>
+            )}
+          </Stack>
           {selection && <Button size="small" startIcon={<DownloadRoundedIcon />} disabled={downloading || Boolean(pendingPath)} onClick={() => void download()}>下载文件</Button>}
         </Stack>
         <Divider />
-        <Box sx={{ flex: 1, minHeight: 0, position: "relative", overflow: "auto" }}>
-          {viewer ?? (
-            <Stack spacing={1.25} sx={{ height: "100%", alignItems: "center", justifyContent: "center", p: 2 }}>
-              <ArticleRoundedIcon sx={{ fontSize: 36, color: "text.secondary" }} />
-              <Typography variant="body2" color="text.secondary">选择文件以预览</Typography>
-            </Stack>
-          )}
-          {pendingPath && showSpinner && <Stack direction="row" spacing={1} alignItems="center" role="status"
-            sx={{ position: "absolute", top: 8, right: 12, px: 1.5, py: 0.75, bgcolor: "background.paper", borderRadius: 1, boxShadow: 2 }}>
-            <CircularProgress size={15} /><Typography variant="caption">正在解压文件…</Typography>
+        <Box sx={{ flex: 1, minHeight: 0, position: "relative", display: "flex", flexDirection: "column", overflow: "hidden" }}>
+          <Box sx={{
+            flex: 1, minHeight: 0, display: "flex", flexDirection: "column", overflow: "auto",
+            opacity: pendingPath && showSpinner ? 0.55 : 1,
+            transition: "opacity 150ms ease",
+          }}>
+            {viewer ?? (
+              <Stack spacing={1.25} sx={{ flex: 1, alignItems: "center", justifyContent: "center", p: 2 }}>
+                <ArticleRoundedIcon sx={{ fontSize: 36, color: "text.secondary" }} />
+                <Typography variant="body2" color="text.secondary">选择文件以预览</Typography>
+              </Stack>
+            )}
+          </Box>
+          {pendingPath && showSpinner && <Stack direction="row" spacing={0.75} alignItems="center" role="status"
+            sx={{
+              position: "absolute", top: 10, right: 12, px: 1.25, py: 0.5,
+              bgcolor: "background.paper", border: 1, borderColor: "divider", borderRadius: "8px",
+            }}>
+            <CircularProgress size={14} /><Typography variant="caption" color="text.secondary">正在解压文件…</Typography>
           </Stack>}
         </Box>
       </Stack>

@@ -400,8 +400,11 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
           height: "88vh",
           maxHeight: "88vh",
           borderRadius: "12px",
+          border: "1px solid",
+          borderColor: "divider",
           overflow: "hidden",
           bgcolor: "background.paper",
+          backgroundImage: "none",
           "& [data-preview-surface]": { border: 0, borderRadius: 0 },
         },
       }}
@@ -465,10 +468,7 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
           flexDirection: "column",
           minHeight: 0,
           overflow: "hidden",
-          bgcolor:
-            theme.palette.mode === "dark"
-              ? alpha("#020617", 0.28)
-              : alpha("#eff6ff", 0.42),
+          bgcolor: "background.default",
         }}
       >
         {content}

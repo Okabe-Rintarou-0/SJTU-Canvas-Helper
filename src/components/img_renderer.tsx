@@ -44,8 +44,10 @@ export default function ImageRenderer({
                     maxWidth: "100%",
                     maxHeight: "100%",
                     objectFit: "contain",
-                    borderRadius: "18px",
-                    boxShadow: "0 16px 40px rgba(15, 23, 42, 0.12)",
+                    borderRadius: "10px",
+                    border: "1px solid",
+                    borderColor: "divider",
+                    boxShadow: "none",
                 }}
             />
         </RendererShell>

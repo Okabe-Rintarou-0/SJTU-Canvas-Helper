@@ -171,7 +171,7 @@ export default function XlsxRenderer({
             <Box sx={{ px: 2, pb: 2 }}>
               <Box
                 sx={{
-                  borderRadius: "18px",
+                  borderRadius: "10px",
                   border: "1px solid",
                   borderColor: "divider",
                   overflow: "auto",
@@ -218,7 +218,7 @@ export default function XlsxRenderer({
           ) : null}
         </Box>
       ) : (
-        <Alert severity="info" sx={{ m: 2, borderRadius: "18px" }}>
+        <Alert severity="info" sx={{ m: 2, borderRadius: "10px" }}>
           No sheets found in the Excel file
         </Alert>
       )}
