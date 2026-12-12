@@ -13,6 +13,7 @@ export interface WebviewEventMap {
   "ppt_download://progress": ProgressPayload;
   "video_download://progress": ProgressPayload;
   "ffmpeg://output": string;
+  "canvas-preview-expand": string;
 }
 
 type EventSubscribe<T> = (

@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { open as openExternal } from "@tauri-apps/plugin-shell";
 import DocViewer, { type IDocument } from "@cyntler/react-doc-viewer";
 import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
+import FullscreenExitRoundedIcon from "@mui/icons-material/FullscreenExitRounded";
+import FullscreenRoundedIcon from "@mui/icons-material/FullscreenRounded";
 import OpenInNewRoundedIcon from "@mui/icons-material/OpenInNewRounded";
 import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
 import {
@@ -23,6 +25,7 @@ import { alpha, useTheme } from "@mui/material/styles";
 import { CSSProperties, ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { File } from "../lib/model";
+import { useWebviewEvent } from "../lib/events";
 import { configStore } from "../lib/store";
 import {
   canConvertFileToPdf,
@@ -190,6 +193,7 @@ function mountCanvasPreview(file: File, slot: HTMLElement, previousClose?: Promi
     window.addEventListener("resize", resize);
   });
   return {
+    previewId,
     ready,
     resize,
     close: async () => {
@@ -251,8 +255,10 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
     failed: [],
   }));
   const [loaded, setLoaded] = useState<{ attempt: PreviewAttempt; docs: IDocument[]; canvasUrl?: string; fromDisk?: boolean }>();
+  const [expandedAttempt, setExpandedAttempt] = useState<PreviewAttempt>();
   const ready = loaded?.attempt === attempt;
   const showCanvas = attempt.mode === "canvas" && !attempt.exhausted;
+  const expanded = open && showCanvas && expandedAttempt === attempt;
   const docs = ready ? loaded.docs : undefined;
   const recoveryMessage = recovery?.attempt === attempt ? recovery.message : undefined;
 
@@ -272,6 +278,10 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
   }, [onlineFile, preferredMode]);
   const failLocal = useCallback(() => fail("local"), [fail]);
   const renderers = useMemo(() => createPreviewRenderers(BasicRenderers, failLocal), [failLocal]);
+
+  useWebviewEvent("canvas-preview-expand", (previewId) => {
+    if (canvasMount.current?.previewId === previewId) setExpandedAttempt(attempt);
+  }, open && showCanvas && !compact);
 
   useEffect(() => {
     if (!open || !showCanvas || !onlineFile) return;
@@ -322,7 +332,7 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
 
   useLayoutEffect(() => {
     canvasMount.current?.resize();
-  }, [recoveryMessage, windowError]);
+  }, [expanded, recoveryMessage, windowError]);
 
   useEffect(() => {
     if (!open || !showCanvas || !ready || compact) return;
@@ -380,6 +390,11 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
     setWindowError("");
     setAttempt({ mode: "canvas", failed: [], reconnecting: true });
   };
+  const closePreview = () => {
+    setExpandedAttempt(undefined);
+    handleCancelPreview?.();
+  };
+  const expandLabel = expanded ? "还原预览大小" : "在窗口内展开预览";
 
   const viewerConfig = useMemo(() => ({
     header: { disableHeader: files.length === 1, disableFileName: true, retainURLParams: true },
@@ -408,7 +423,8 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
       </Stack>
     ) : open && showCanvas && compact && loaded?.canvasUrl ? (
       <Box component="iframe" title={`Canvas 在线预览：${onlineFile?.display_name ?? ""}`}
-        ref={canvasFrame} src={loaded.canvasUrl} referrerPolicy="no-referrer" sx={{ flex: 1, minHeight: 0, width: "100%", border: 0 }} />
+        ref={canvasFrame} src={loaded.canvasUrl} allow="fullscreen 'none'" referrerPolicy="no-referrer"
+        sx={{ flex: 1, minHeight: 0, width: "100%", border: 0 }} />
     ) : docs?.length ? (
       <PreviewErrorContext.Provider value={failLocal}>
         <DocViewer
@@ -426,18 +442,24 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
   return (
     <Dialog
       open={open}
-      onClose={handleCancelPreview}
+      onClose={(_, reason) => {
+        if (expanded && reason === "escapeKeyDown") setExpandedAttempt(undefined);
+        else closePreview();
+      }}
+      fullScreen={expanded}
       fullWidth
       maxWidth={false}
       PaperProps={{
         sx: {
-          width: "92vw",
-          maxWidth: "1400px",
-          height: "88vh",
-          maxHeight: "88vh",
-          borderRadius: "12px",
-          border: "1px solid",
-          borderColor: "divider",
+          ...(!expanded && {
+            width: "92vw",
+            maxWidth: "1400px",
+            height: "88vh",
+            maxHeight: "88vh",
+            borderRadius: "12px",
+            border: "1px solid",
+            borderColor: "divider",
+          }),
           overflow: "hidden",
           bgcolor: "background.paper",
           backgroundImage: "none",
@@ -464,6 +486,13 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
           )}
           {onlineFile && attempt.mode === "canvas" && (
             <>
+              {ready && showCanvas && (
+                <Tooltip title={expandLabel}>
+                  <IconButton size="small" aria-label={expandLabel} onClick={() => setExpandedAttempt(expanded ? undefined : attempt)}>
+                    {expanded ? <FullscreenExitRoundedIcon fontSize="small" /> : <FullscreenRoundedIcon fontSize="small" />}
+                  </IconButton>
+                </Tooltip>
+              )}
               <Button size="small" startIcon={<RefreshRoundedIcon />} disabled={!ready && !attempt.exhausted}
                 onClick={reconnect} sx={{ flexShrink: 0 }}>重新连接</Button>
               <Tooltip title="在独立窗口打开">
@@ -475,7 +504,7 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
               </Tooltip>
             </>
           )}
-          <IconButton size="small" aria-label="关闭文件预览" onClick={handleCancelPreview}>
+          <IconButton size="small" aria-label="关闭文件预览" onClick={closePreview}>
             <CloseRoundedIcon fontSize="small" />
           </IconButton>
         </Stack>

@@ -336,6 +336,8 @@ fn file_preview_label(preview_id: uuid::Uuid) -> String {
 const PREVIEW_SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 const PREVIEW_PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 const PREVIEW_LINK_SCRIPT: &str = include_str!("canvas_preview_links.js");
+const PREVIEW_FULLSCREEN_SCRIPT: &str = include_str!("canvas_preview_fullscreen.js");
+const PREVIEW_EXPAND_URL: &str = "about:blank#canvas-preview-expand";
 
 fn allow_preview_navigation(url: &tauri::Url, app_url: &tauri::Url) -> bool {
     matches!(url.scheme(), "https" | "http") && url.origin() != app_url.origin()
@@ -429,6 +431,7 @@ async fn mount_embedded_file_preview<R: Runtime>(
         .map_err(|error| AppError::FilePreview(error.to_string()))?;
     let navigation_app_url = app_url.clone();
     let browser = webview.app_handle().clone();
+    let owner = tauri::EventTarget::labeled(webview.label());
     let (page_loaded, finished) = tokio::sync::oneshot::channel();
     let page_loaded = std::sync::Mutex::new(Some(page_loaded));
     let builder = tauri::webview::WebviewBuilder::new(
@@ -437,8 +440,19 @@ async fn mount_embedded_file_preview<R: Runtime>(
     )
     .focused(false)
     .initialization_script_for_all_frames(format!("({PREVIEW_LINK_SCRIPT})(true);"))
+    .initialization_script_for_all_frames(format!(
+        "({PREVIEW_FULLSCREEN_SCRIPT})({PREVIEW_EXPAND_URL:?});"
+    ))
     .on_navigation(move |url| allow_preview_navigation(url, &navigation_app_url))
-    .on_new_window(move |url, _| open_preview_link(&browser, &url, &app_url))
+    .on_new_window(move |url, _| {
+        if url.as_str() == PREVIEW_EXPAND_URL {
+            if let Err(error) = browser.emit_to(owner.clone(), "canvas-preview-expand", preview_id) {
+                tracing::warn!("Could not expand Canvas preview: {error}");
+            }
+            return tauri::webview::NewWindowResponse::Deny;
+        }
+        open_preview_link(&browser, &url, &app_url)
+    })
     .on_page_load(move |_, payload| {
         if is_loaded_preview_page(payload.event(), payload.url()) {
             if let Some(sender) = page_loaded.lock().ok().and_then(|mut sender| sender.take()) {

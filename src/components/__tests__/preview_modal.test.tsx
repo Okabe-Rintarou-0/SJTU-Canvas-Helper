@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { EventCallback } from "@tauri-apps/api/event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { DocRenderer, DocRendererProps, IDocument } from "@cyntler/react-doc-viewer";
 import PreviewModal, { FilePreviewContent } from "../preview_modal";
@@ -9,8 +10,13 @@ const setPreviewMode = (mode?: AppConfig["file_preview_mode"]) => {
   configStore.dispatch(configSlice.actions.updateConfig({ file_preview_mode: mode } as AppConfig));
 };
 
-const mocks = vi.hoisted(() => ({ loads: vi.fn(), invoke: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  loads: vi.fn(),
+  invoke: vi.fn(),
+  listen: vi.fn<(event: string, callback: EventCallback<string>) => Promise<() => void>>(),
+}));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
+vi.mock("@tauri-apps/api/webviewWindow", () => ({ getCurrentWebviewWindow: () => ({ listen: mocks.listen }) }));
 vi.mock("../../lib/utils", () => ({
   getFileType: async (name: string) => name.toLowerCase().split(".").pop(),
   renderFileNameIcon: () => null,
@@ -47,7 +53,10 @@ vi.mock("@cyntler/react-doc-viewer", async () => {
     </div>;
   } };
 });
-beforeEach(() => { mocks.invoke.mockResolvedValue(undefined); });
+beforeEach(() => {
+  mocks.invoke.mockResolvedValue(undefined);
+  mocks.listen.mockResolvedValue(vi.fn());
+});
 afterEach(() => { cleanup(); setPreviewMode(); vi.resetAllMocks(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 it("removes the empty document header for a single inline PDF and keeps navigation for multiple PDFs", async () => {
@@ -97,6 +106,25 @@ it("keeps a Canvas preview in the dialog and closes its child webview on unmount
   const previewId = mocks.invoke.mock.calls[0][1].previewId;
   view.unmount();
   await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("close_embedded_file_preview", { previewId }));
+});
+
+it("expands and restores the same Canvas preview within the app window", async () => {
+  setPreviewMode("canvas");
+  const files = [{ id: 54, url: "https://example.test/slides.pptx", display_name: "课程.pptx" } as File];
+  render(<PreviewModal open files={files} />);
+  expect(await screen.findByText("已连接 Canvas")).toBeVisible();
+
+  const dialog = screen.getByRole("dialog");
+  const [, { previewId }] = mocks.invoke.mock.calls.find(([command]) => command === "open_embedded_file_preview")!;
+  const [event, requestExpansion] = mocks.listen.mock.calls.find(([name]) => name === "canvas-preview-expand")!;
+  act(() => requestExpansion({ event, id: 1, payload: "another-preview" }));
+  expect(dialog).not.toHaveClass("MuiDialog-paperFullScreen");
+
+  act(() => requestExpansion({ event, id: 1, payload: previewId }));
+  expect(dialog).toHaveClass("MuiDialog-paperFullScreen");
+  fireEvent.click(screen.getByRole("button", { name: "还原预览大小" }));
+  expect(dialog).not.toHaveClass("MuiDialog-paperFullScreen");
+  expect(mocks.invoke.mock.calls.filter(([command]) => command === "open_embedded_file_preview")).toHaveLength(1);
 });
 
 it("cleans up a Canvas preview when its webview opens after the dialog unmounts", async () => {
