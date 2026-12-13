@@ -31,7 +31,7 @@ impl Cache {
     pub fn set<K, V>(&self, key: K, value: V) -> Result<()>
     where
         K: Into<String>,
-        V: DeserializeOwned + Serialize,
+        V: Serialize,
     {
         let mut cache = self.inner.lock().map_err(|_| AppError::MutexError)?;
         let value = serde_json::to_string(&value)?;

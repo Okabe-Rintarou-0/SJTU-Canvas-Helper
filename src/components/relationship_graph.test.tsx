@@ -24,7 +24,7 @@ beforeEach(() => {
   mocks.instances.length = 0;
   mocks.relationship = { isLoading: false, data: { nodes: [{ id: "me", label: "Me", nodeType: "Me" }], edges: [] } };
 });
-afterEach(() => { cleanup(); window.onresize = null; vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); window.onresize = null; vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe("relationship graph lifetime", () => {
   it("does not restart force layout for unrelated rerenders", () => {
@@ -44,6 +44,7 @@ describe("relationship graph lifetime", () => {
   });
 
   it("destroys each departed graph and removes only its own resize listener", () => {
+    vi.stubGlobal("ResizeObserver", undefined);
     const otherResize = vi.fn(); window.onresize = otherResize;
     window.addEventListener("resize", otherResize);
     for (let index = 0; index < 5; index++) {
@@ -63,15 +64,30 @@ describe("relationship graph lifetime", () => {
     for (const graph of mocks.instances) expect(graph.destroy).toHaveBeenCalledOnce();
   });
 
-  it("owns separate instances across StrictMode effect replay", () => {
+  it("ignores queued container resizes after StrictMode replaces a graph or unmounts it", () => {
+    const callbacks: Array<() => void> = [];
+    const observe = vi.fn();
+    const disconnect = vi.fn();
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: () => void) { callbacks.push(callback); }
+      observe = observe;
+      disconnect = disconnect;
+    });
     const view = render(<StrictMode><RelationshipGraph /></StrictMode>);
     expect(mocks.instances).toHaveLength(2);
+    expect(observe).toHaveBeenCalledTimes(2);
+    expect(disconnect).toHaveBeenCalledOnce();
     expect(mocks.instances[0].destroy).toHaveBeenCalledOnce();
     expect(mocks.instances[1].destroy).not.toHaveBeenCalled();
     window.dispatchEvent(new Event("resize"));
+    expect(mocks.instances[1].changeSize).not.toHaveBeenCalled();
+    callbacks.forEach(resize => resize());
     expect(mocks.instances[0].changeSize).not.toHaveBeenCalled();
     expect(mocks.instances[1].changeSize).toHaveBeenCalledOnce();
     view.unmount();
+    expect(disconnect).toHaveBeenCalledTimes(2);
     expect(mocks.instances[1].destroy).toHaveBeenCalledOnce();
+    callbacks[1]();
+    expect(mocks.instances[1].changeSize).toHaveBeenCalledOnce();
   });
 });

@@ -1,5 +1,7 @@
 import type { Root } from "hast";
 import type { PhrasingContent, Root as MarkdownRoot } from "mdast";
+import { Box } from "@mui/material";
+import { createElement, useMemo } from "react";
 import Markdown from "react-markdown";
 import type { Components, Options } from "react-markdown";
 import rehypeKatex from "rehype-katex";
@@ -8,6 +10,7 @@ import remarkMath from "remark-math";
 import { SKIP, visit } from "unist-util-visit";
 import "katex/dist/katex.min.css";
 
+import MermaidDiagram from "./mermaid_diagram";
 import styles from "../css/markdown.module.css";
 
 const remarkPlugins = [remarkGfm, remarkMath];
@@ -59,17 +62,44 @@ const remarkFilePlugins = [...remarkPlugins, remarkRecoverCjkStrong];
 
 const rehypeAssistantPlugins = [rehypeRecoverWrappedMath, ...rehypePlugins];
 
-export default function MarkdownContent({ children, components, recoverWrappedMath = false, recoverCjkStrong = false }: {
+export default function MarkdownContent({ children, components, recoverWrappedMath = false, recoverCjkStrong = false, renderMermaid = false }: {
   children: string;
   components?: Components;
   recoverWrappedMath?: boolean;
   recoverCjkStrong?: boolean;
+  renderMermaid?: boolean;
 }) {
+  const markdownComponents = useMemo<Components | undefined>(() => {
+    if (!renderMermaid) return components;
+    const DefaultPre = components?.pre ?? "pre";
+    return {
+      ...components,
+      pre: ({ node, ...props }) => {
+        const code = node?.children[0];
+        if (code?.type === "element" && code.tagName === "code"
+          && Array.isArray(code.properties.className) && code.properties.className.includes("language-mermaid")) {
+          const source = code.children.map((child) => child.type === "text" ? child.value : "").join("");
+          return <MermaidDiagram source={source} />;
+        }
+        return typeof DefaultPre === "string" ? createElement(DefaultPre, props) : <DefaultPre node={node} {...props} />;
+      },
+    };
+  }, [components, renderMermaid]);
   return (
-    <div className={styles.content}>
-      <Markdown remarkPlugins={recoverCjkStrong ? remarkFilePlugins : remarkPlugins} rehypePlugins={recoverWrappedMath ? rehypeAssistantPlugins : rehypePlugins} components={components}>
+    <Box className={styles.content} sx={{
+      "& :where(:not(pre, button) > code)": {
+        fontSize: "0.9em", px: 0.5, py: 0.15, borderRadius: "4px", overflowWrap: "anywhere",
+        bgcolor: "color-mix(in srgb, currentColor 9%, transparent)",
+      },
+      "& blockquote": {
+        mx: 0, my: 1.25, paddingInlineStart: 1.25,
+        borderInlineStart: "3px solid color-mix(in srgb, currentColor 24%, transparent)",
+        "& > :first-child": { mt: 0 }, "& > :last-child": { mb: 0 },
+      },
+    }}>
+      <Markdown remarkPlugins={recoverCjkStrong ? remarkFilePlugins : remarkPlugins} rehypePlugins={recoverWrappedMath ? rehypeAssistantPlugins : rehypePlugins} components={markdownComponents}>
         {children}
       </Markdown>
-    </div>
+    </Box>
   );
 }

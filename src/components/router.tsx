@@ -1,23 +1,25 @@
+import { lazy, Suspense } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 
-import AnnualPage from "../page/annual";
-import CanvasAgentPage from "../page/agent";
-import AssignmentsPage from "../page/assignments";
-import CalendarPage from "../page/calendar";
-import DebugPage from "../page/debug";
-import DiscussionsPage from "../page/discussions";
-import FilesPage from "../page/files";
-import GradePage from "../page/grades";
-import QRCodePage from "../page/qrcode";
-import RelationshipPage from "../page/relationship";
-import SettingsPage from "../page/settings";
-import SubmissionsPage from "../page/submissions";
-import SyllabusPage from "../page/syllabus";
-import UsersPage from "../page/users";
-import VideoPage from "../page/video";
 import RetainedVideoWorkspace from "./retained_video_workspace";
 import { AppShell } from "./layout";
-import FirstRunSetupGate from "./first_run_setup";
+import FirstRunSetupGate from "./first_run_setup_gate";
+import { WorkspaceLoading } from "./workspace_loading";
+
+const AnnualPage = lazy(() => import("../page/annual"));
+const CanvasAgentPage = lazy(() => import("../page/agent"));
+const AssignmentsPage = lazy(() => import("../page/assignments"));
+const CalendarPage = lazy(() => import("../page/calendar"));
+const DebugPage = lazy(() => import("../page/debug"));
+const DiscussionsPage = lazy(() => import("../page/discussions"));
+const FilesPage = lazy(() => import("../page/files"));
+const GradePage = lazy(() => import("../page/grades"));
+const QRCodePage = lazy(() => import("../page/qrcode"));
+const RelationshipPage = lazy(() => import("../page/relationship"));
+const SettingsPage = lazy(() => import("../page/settings"));
+const SubmissionsPage = lazy(() => import("../page/submissions"));
+const SyllabusPage = lazy(() => import("../page/syllabus"));
+const UsersPage = lazy(() => import("../page/users"));
 
 // 路由配置对象
 const routesConfig = [
@@ -44,14 +46,16 @@ export default function AppRouter() {
         <BrowserRouter>
             <FirstRunSetupGate>
                 <AppShell>
-                    <RetainedVideoWorkspace>{(active) => <VideoPage active={active} />}</RetainedVideoWorkspace>
-                    <Routes>
-                        <Route index element={<Navigate to="/files" replace />} />
-                        {routesConfig.map((route, index) => (
-                            <Route key={index} path={route.path} element={route.element} />
-                        ))}
-                        <Route path="*" element={<Navigate to="/" />} />
-                    </Routes>
+                    <RetainedVideoWorkspace />
+                    <Suspense fallback={<WorkspaceLoading />}>
+                        <Routes>
+                            <Route index element={<Navigate to="/files" replace />} />
+                            {routesConfig.map((route, index) => (
+                                <Route key={index} path={route.path} element={route.element} />
+                            ))}
+                            <Route path="*" element={<Navigate to="/" />} />
+                        </Routes>
+                    </Suspense>
                 </AppShell>
             </FirstRunSetupGate>
         </BrowserRouter>

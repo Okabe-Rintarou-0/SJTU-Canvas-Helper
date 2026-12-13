@@ -1,7 +1,5 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashMap;
-mod video_summary;
-pub use video_summary::*;
 mod subtitle_proofread;
 pub use subtitle_proofread::*;
 
@@ -22,12 +20,12 @@ pub struct Course {
     pub teachers: Vec<Teacher>,
     #[serde(default)]
     pub term: Term,
-    #[serde(default, deserialize_with = "deserialize_syllabus_body")]
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
     pub syllabus_body: String,
 }
 
 // Canvas uses null as well as an omitted/empty string for an unpublished syllabus.
-fn deserialize_syllabus_body<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+fn deserialize_nullable_string<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -70,6 +68,7 @@ pub struct File {
     pub folder_id: i64,
     pub display_name: String,
     pub filename: String,
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
     pub url: String,
     pub size: u64,
     pub locked: bool,
@@ -162,6 +161,14 @@ pub struct LlmApiKeyEntry {
     pub model: String,
 }
 
+#[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilePreviewMode {
+    #[default]
+    Canvas,
+    Inline,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     // Accounts configured before the setup wizard lack this flag.
@@ -187,12 +194,8 @@ pub struct AppConfig {
     pub llm_api_keys: Vec<LlmApiKeyEntry>,
     #[serde(default)]
     pub llm_active_api_key: String,
-    #[serde(default = "default_video_summary_prompt")]
-    pub video_summary_prompt: String,
-    #[serde(default = "default_video_context_tokens")]
-    pub video_summary_context_tokens: u32,
-    #[serde(default = "default_video_output_tokens")]
-    pub video_summary_output_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_summary_prompt: Option<String>,
     #[serde(default)]
     pub ja_auth_cookie: String,
     #[serde(default)]
@@ -212,6 +215,18 @@ pub struct AppConfig {
     #[serde(default)]
     pub compact_mode: bool,
     #[serde(default)]
+    pub file_preview_mode: FilePreviewMode,
+    #[serde(default)]
+    pub video_workspace_v2: bool,
+    #[serde(default)]
+    pub agent_send_with_modifier: bool,
+    #[serde(default = "default_agent_auto_title")]
+    pub agent_auto_title: bool,
+    #[serde(default, deserialize_with = "crate::external_agent::Provider::deserialize_config_list")]
+    pub(crate) disabled_external_agents: Vec<crate::external_agent::Provider>,
+    #[serde(default, deserialize_with = "crate::external_agent::Provider::deserialize_config_list")]
+    pub(crate) enabled_additional_external_agents: Vec<crate::external_agent::Provider>,
+    #[serde(default)]
     pub experimental_task_center_only: bool,
     #[serde(default)]
     pub experimental_ppt_cleanup: bool,
@@ -229,6 +244,10 @@ pub struct AppConfig {
 
 fn default_mcp_port() -> u16 {
     3100
+}
+
+fn default_agent_auto_title() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -252,6 +271,15 @@ impl Default for AppConfig {
             llm_temperature: Default::default(),
             theme: Default::default(),
             compact_mode: Default::default(),
+            file_preview_mode: Default::default(),
+            video_workspace_v2: false,
+            agent_send_with_modifier: false,
+            agent_auto_title: default_agent_auto_title(),
+            disabled_external_agents: vec![
+                crate::external_agent::Provider::OpenCode,
+                crate::external_agent::Provider::Codex,
+            ],
+            enabled_additional_external_agents: Vec::new(),
             experimental_task_center_only: false,
             experimental_ppt_cleanup: false,
             experimental_video_topics: false,
@@ -261,15 +289,89 @@ impl Default for AppConfig {
             debug_mode: Default::default(),
             llm_api_keys: Default::default(),
             llm_active_api_key: Default::default(),
-            video_summary_prompt: default_video_summary_prompt(),
-            video_summary_context_tokens: default_video_context_tokens(),
-            video_summary_output_tokens: default_video_output_tokens(),
+            video_summary_prompt: None,
         }
     }
 }
 
 fn default_proxy_port() -> u16 {
     3030
+}
+
+#[cfg(test)]
+mod onboarding_tests {
+    use super::AppConfig;
+
+    #[test]
+    fn automatic_agent_titles_default_on_and_can_be_disabled() {
+        assert!(AppConfig::default().agent_auto_title);
+        let legacy: AppConfig = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(legacy.agent_auto_title);
+        let disabled: AppConfig = serde_json::from_str(r#"{"agent_auto_title":false}"#).unwrap();
+        assert!(!disabled.agent_auto_title);
+    }
+
+    #[test]
+    fn external_agent_preferences_survive_retired_providers() {
+        use crate::external_agent::Provider;
+
+        let config: AppConfig = serde_json::from_str(
+            r#"{"token":"existing-token","disabled_external_agents":["opencode","codex-acp"],"enabled_additional_external_agents":["antigravity","pi","grok-build","future-agent"]}"#,
+        )
+        .unwrap();
+        assert_eq!(config.token, "existing-token");
+        assert_eq!(config.disabled_external_agents, [Provider::OpenCode]);
+        assert_eq!(
+            config.enabled_additional_external_agents,
+            [Provider::GrokBuild]
+        );
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy.disabled_external_agents.is_empty());
+        assert_eq!(
+            AppConfig::default().disabled_external_agents,
+            [Provider::OpenCode, Provider::Codex]
+        );
+    }
+
+    #[test]
+    fn file_preview_mode_preserves_existing_behavior_and_round_trips() {
+        use super::FilePreviewMode;
+        let mut config: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.file_preview_mode, FilePreviewMode::Canvas);
+        assert_eq!(AppConfig::default().file_preview_mode, FilePreviewMode::Canvas);
+        for (mode, value) in [(FilePreviewMode::Inline, "inline"), (FilePreviewMode::Canvas, "canvas")] {
+            config.file_preview_mode = mode;
+            let saved = serde_json::to_value(&config).unwrap();
+            assert_eq!(saved["file_preview_mode"], value);
+            let loaded: AppConfig = serde_json::from_value(saved).unwrap();
+            assert_eq!(loaded.file_preview_mode, config.file_preview_mode);
+        }
+    }
+
+    #[test]
+    fn video_workspace_defaults_to_legacy_and_round_trips() {
+        let mut config: AppConfig = serde_json::from_str(r#"{"token":"existing-token"}"#).unwrap();
+        assert!(!config.video_workspace_v2);
+        assert!(!AppConfig::default().video_workspace_v2);
+        for enabled in [true, false] {
+            config.video_workspace_v2 = enabled;
+            let saved = serde_json::to_string(&config).unwrap();
+            let loaded: AppConfig = serde_json::from_str(&saved).unwrap();
+            assert_eq!(loaded.video_workspace_v2, enabled);
+        }
+    }
+
+    #[test]
+    fn onboarding_status_preserves_legacy_accounts_and_round_trips() {
+        let mut config: AppConfig = serde_json::from_str(r#"{"token":"existing-token"}"#).unwrap();
+        assert_eq!(config.onboarding_completed, None);
+        for completed in [false, true] {
+            config.onboarding_completed = Some(completed);
+            let saved = serde_json::to_string(&config).unwrap();
+            let loaded: AppConfig = serde_json::from_str(&saved).unwrap();
+            assert_eq!(loaded.onboarding_completed, Some(completed));
+        }
+    }
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -312,24 +414,6 @@ pub struct CourseMembership {
 pub struct LLMChatMessage {
     pub role: String,
     pub content: String,
-}
-
-#[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FileChatStreamChunkPayload {
-    pub request_id: String,
-    pub chunk: String,
-}
-
-#[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FileChatStreamDonePayload {
-    pub request_id: String,
-    pub content: String,
-}
-
-#[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FileChatStreamErrorPayload {
-    pub request_id: String,
-    pub error: String,
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -731,6 +815,79 @@ pub struct JBoxErrorMessage {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum JBoxConflictStrategy {
+    #[default]
+    Overwrite,
+    Rename,
+    Ask,
+}
+
+impl JBoxConflictStrategy {
+    pub fn as_query_value(self) -> &'static str {
+        match self {
+            Self::Overwrite => "overwrite",
+            Self::Rename => "rename",
+            Self::Ask => "ask",
+        }
+    }
+}
+
+fn deserialize_optional_u64<'de, D>(deserializer: D) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrU64 {
+        U64(u64),
+        String(String),
+    }
+
+    match Option::<StringOrU64>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(StringOrU64::U64(value)) => Ok(Some(value)),
+        Some(StringOrU64::String(value)) => Ok(value.trim().parse::<u64>().ok()),
+    }
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JBoxEntry {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, rename = "type")]
+    pub entry_type: String,
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub modification_time: Option<String>,
+    #[serde(default)]
+    pub creation_time: Option<String>,
+    #[serde(default)]
+    pub crc64: Option<String>,
+    #[serde(default)]
+    pub e_tag: Option<String>,
+    #[serde(default)]
+    pub file_type: Option<String>,
+    #[serde(skip_deserializing)]
+    pub path: String,
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JBoxDirectoryListing {
+    #[serde(default)]
+    pub contents: Vec<JBoxEntry>,
+    #[serde(default)]
+    pub next_marker: Option<String>,
+    #[serde(default)]
+    pub has_more: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
+    pub total_num: Option<u64>,
+}
+
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfirmChunkUploadResult {
@@ -739,6 +896,7 @@ pub struct ConfirmChunkUploadResult {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
+    #[serde(rename = "type")]
     pub type_: String,
     #[serde(default)]
     pub creation_time: String,
@@ -753,6 +911,7 @@ pub struct ConfirmChunkUploadResult {
     #[serde(default)]
     pub crc64: String,
     #[serde(default)]
+    #[serde(rename = "isOverwritten", alias = "isOverwrittened")]
     pub is_overwrittened: bool,
     #[serde(default)]
     pub virus_audit_status: i64,
@@ -1021,23 +1180,6 @@ pub struct ScoreStatistics {
     pub min: f64,
     pub max: f64,
     pub mean: f64,
-}
-
-#[derive(Default, Debug)]
-pub struct FoldersAndFiles {
-    pub files: Vec<File>,
-    // folder_id -> folder
-    pub folders_map: HashMap<i64, Folder>,
-}
-
-impl FoldersAndFiles {
-    pub fn new(folders: Vec<Folder>, files: Vec<File>) -> Self {
-        let mut folders_map = HashMap::new();
-        for folder in folders {
-            folders_map.insert(folder.id, folder);
-        }
-        Self { files, folders_map }
-    }
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1,3 +1,4 @@
+import { decodePreviewText } from "./preview_file_loader";
 import ArticleRoundedIcon from "@mui/icons-material/ArticleRounded";
 import type { DocRendererProps } from "@cyntler/react-doc-viewer";
 import { Box } from "@mui/material";
@@ -16,7 +17,8 @@ export default function MarkdownRenderer({
     return null;
   }
 
-  const data = typeof currentDocument.fileData === "string" ? currentDocument.fileData : "";
+  const { fileData } = currentDocument;
+  const data = fileData instanceof ArrayBuffer ? decodePreviewText(fileData) : fileData ?? "";
 
   return (
     <RendererShell
@@ -33,6 +35,3 @@ export default function MarkdownRenderer({
     </RendererShell>
   );
 }
-
-MarkdownRenderer.fileTypes = ["md", "markdown", "text/markdown"];
-MarkdownRenderer.weight = 2;

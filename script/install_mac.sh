@@ -1,7 +1,7 @@
 #!/bin/bash
 set -e
 
-VERSION="3.0.14"
+VERSION="3.0.15"
 
 ARCH=$(uname -m)
 if [ "$ARCH" = "arm64" ]; then

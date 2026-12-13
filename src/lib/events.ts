@@ -1,31 +1,8 @@
-import {
-  listen,
-  type Event as TauriEvent,
-  type EventCallback,
-  type UnlistenFn,
-} from "@tauri-apps/api/event";
+import type { Event as TauriEvent, EventCallback, UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { useEffect, useRef } from "react";
 
-import type {
-  FileChatStreamChunkPayload,
-  FileChatStreamDonePayload,
-  FileChatStreamErrorPayload,
-  ProgressPayload,
-} from "./model";
-
-/**
- * 应用级（全局）事件名 → 载荷类型。
- * Rust 端通过 app.emit 派发，任何窗口/Webview 都能收到。
- */
-export interface TauriEventMap {
-  "file_ai_chat://chunk": FileChatStreamChunkPayload;
-  "file_ai_chat://done": FileChatStreamDonePayload;
-  "file_ai_chat://error": FileChatStreamErrorPayload;
-  "video_ai_chat://chunk": FileChatStreamChunkPayload;
-  "video_ai_chat://done": FileChatStreamDonePayload;
-  "video_ai_chat://error": FileChatStreamErrorPayload;
-}
+import type { ProgressPayload } from "./model";
 
 /**
  * 当前 Webview 级事件名 → 载荷类型。
@@ -44,13 +21,6 @@ type EventSubscribe<T> = (
 ) => Promise<UnlistenFn>;
 
 const appWindow = getCurrentWebviewWindow();
-
-function subscribeGlobal<T>(
-  event: string,
-  handler: EventCallback<T>
-): Promise<UnlistenFn> {
-  return listen<T>(event, handler);
-}
 
 function subscribeWebview<T>(
   event: string,
@@ -107,20 +77,6 @@ function useTauriListener<T>(
       handlerRef.current(payload)
     );
   }, [subscribeFn, event, enabled]);
-}
-
-/** 订阅应用级事件，组件卸载时自动取消。 */
-export function useTauriEvent<K extends keyof TauriEventMap>(
-  event: K,
-  handler: (payload: TauriEventMap[K]) => void,
-  enabled = true
-) {
-  useTauriListener<TauriEventMap[K]>(
-    subscribeGlobal,
-    event,
-    handler,
-    enabled
-  );
 }
 
 /** 订阅当前 Webview 级事件，组件卸载时自动取消。 */

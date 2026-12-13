@@ -42,15 +42,19 @@ export default function RelationshipGraph() {
       height: container.clientHeight,
       ...graphOpt,
     });
-    graph.current = g;
     g.get("canvas").set("localRefresh", false);
+    graph.current = g;
+
     const resize = () => {
       if (graph.current === g) g.changeSize(container.clientWidth, container.clientHeight);
     };
-    window.addEventListener("resize", resize);
+    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(resize);
+    if (observer) observer.observe(container);
+    else window.addEventListener("resize", resize);
     return () => {
-      window.removeEventListener("resize", resize);
       graph.current = null;
+      if (observer) observer.disconnect();
+      else window.removeEventListener("resize", resize);
       g.destroy();
     };
   }, []);

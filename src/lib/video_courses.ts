@@ -36,10 +36,20 @@ function termKey(name: string): string {
 
 export function compareVideoCourses(a: Course, b: Course): number {
   const rank = (name: string) => {
-    const match = termKey(name).match(/^(20\d{2})-(20\d{2})-([123])$/);
-    return match ? Number(match[1]) * 3 + Number(match[3]) : -1;
+    const text = termKey(name);
+    const match = text.match(/^(20\d{2})-(20\d{2})-([123])$/);
+    if (match) {
+      const season = Number(match[3]);
+      return season === 1 ? Number(match[1]) * 3 + 2 : Number(match[2]) * 3 + season - 2;
+    }
+    const year = text.match(/20\d{2}/)?.[0];
+    const season = text.includes("秋") ? 2 : text.includes("夏") ? 1 : text.includes("春") ? 0 : undefined;
+    return year && season !== undefined ? Number(year) * 3 + season : -1;
   };
-  return rank(b.term.name) - rank(a.term.name)
+  const left = rank(a.term?.name ?? "");
+  const right = rank(b.term?.name ?? "");
+  return right - left
+    || (left === -1 ? (b.term?.id ?? 0) - (a.term?.id ?? 0) : 0)
     || a.name.localeCompare(b.name, "zh-CN", { numeric: true });
 }
 

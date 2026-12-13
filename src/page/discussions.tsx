@@ -18,11 +18,14 @@ import {
   Stack,
   Typography,
 } from "@mui/material";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import CourseSelect from "../components/course_select";
 import { WorkspaceHero } from "../components/workspace_hero";
 import BasicLayout from "../components/layout";
+import { ReferencedConversationDock } from "../components/canvas_agent_dock";
+import { useReferenceLocation } from "../lib/agent_reference_location";
+import { positiveReferenceId } from "../lib/agent_references";
 import { useCourses, useMe, useSelectedCourse, useAutoLoadCourse } from "../lib/hooks";
 import { useAppMessage } from "../lib/message";
 import {
@@ -83,10 +86,21 @@ export default function DiscussionsPage() {
   const [selectedTopicId, setSelectedTopicId] = useState<number | "">("");
   const [fullDiscussion, setFullDiscussion] = useState<FullDiscussion>();
   const [loadingTopic, setLoadingTopic] = useState(false);
-  const topicRequest = useRef(0);
   const { selectedCourseId, setSelectedCourseId } = useSelectedCourse();
   const courses = useCourses();
   const me = useMe();
+  const { params, locationKey } = useReferenceLocation();
+  const linkedCourseId = positiveReferenceId(params.get("courseId"));
+  const linkedTopicId = positiveReferenceId(params.get("topicId"));
+  const appliedLink = useRef<string>();
+  const topicRequest = useRef(0);
+  const discussionRequest = useRef(0);
+  const discussionDetail = useRef<HTMLDivElement>(null);
+  const [topicsCourseId, setTopicsCourseId] = useState<number>();
+
+  useEffect(() => {
+    if (linkedCourseId) setSelectedCourseId(linkedCourseId);
+  }, [linkedCourseId, locationKey, setSelectedCourseId]);
 
   const selectedTopic = useMemo(
     () => topics.find((topic) => topic.id === selectedTopicId),
@@ -121,39 +135,45 @@ export default function DiscussionsPage() {
   }, [fullDiscussion]);
 
   const handleGetDiscussionTopics = async (courseId: number) => {
+    const request = ++topicRequest.current;
+    setOperating(true);
     try {
       const nextTopics = (await invoke("list_discussion_topics", {
         courseId,
       })) as DiscussionTopic[];
+      if (topicRequest.current !== request) return;
       setTopics(nextTopics);
+      setTopicsCourseId(courseId);
     } catch (error) {
-      messageApi.error(`获取讨论话题失败：${error}`);
+      if (topicRequest.current === request) messageApi.error(`获取讨论话题失败：${error}`);
+    } finally {
+      if (topicRequest.current === request) setOperating(false);
     }
   };
 
-  const loadCourse = async (courseId: number) => {
+  const loadCourse = (courseId: number) => {
     setOperating(true);
-    topicRequest.current += 1;
+    discussionRequest.current += 1;
     setLoadingTopic(false);
     setTopics([]);
+    setTopicsCourseId(undefined);
     setSelectedTopicId("");
     setFullDiscussion(undefined);
-    try {
-      if (courses.data.find((course) => course.id === courseId)) {
-        await handleGetDiscussionTopics(courseId);
-      }
-    } finally {
+    if (courseId === linkedCourseId || courses.data.some((course) => course.id === courseId)) {
+      void handleGetDiscussionTopics(courseId);
+    } else {
+      topicRequest.current++;
       setOperating(false);
     }
   };
 
   useAutoLoadCourse(
-    (courseId) => void loadCourse(courseId),
-    courses.data.length > 0
+    loadCourse,
+    courses.data.length > 0 || selectedCourseId === linkedCourseId
   );
 
   const handleTopicSelect = async (topicId: number) => {
-    const request = ++topicRequest.current;
+    const request = ++discussionRequest.current;
     setSelectedTopicId(topicId);
     setFullDiscussion(undefined);
     setLoadingTopic(true);
@@ -162,28 +182,38 @@ export default function DiscussionsPage() {
         courseId: selectedCourseId,
         topicId,
       });
-      if (request === topicRequest.current) setFullDiscussion(discussion);
+      if (request === discussionRequest.current) setFullDiscussion(discussion);
     } catch (error) {
-      if (request === topicRequest.current) {
+      if (request === discussionRequest.current) {
         consoleLog(LOG_LEVEL_ERROR, error);
         messageApi.error(`获取讨论内容失败：${error}`);
       }
     } finally {
-      if (request === topicRequest.current) setLoadingTopic(false);
+      if (request === discussionRequest.current) setLoadingTopic(false);
     }
   };
 
-  const refreshTopics = async () => {
-    setOperating(true);
-    try {
-      await handleGetDiscussionTopics(selectedCourseId);
-    } finally {
-      setOperating(false);
+  const refreshTopics = () => handleGetDiscussionTopics(selectedCourseId);
+
+  useEffect(() => {
+    if (!locationKey || appliedLink.current === locationKey || !linkedCourseId || selectedCourseId !== linkedCourseId) return;
+    if (linkedTopicId && topicsCourseId !== linkedCourseId) return;
+    appliedLink.current = locationKey;
+    if (!linkedTopicId) return;
+    if (topics.some(({ id }) => id === linkedTopicId)) void handleTopicSelect(linkedTopicId);
+    else messageApi.error("该课程中找不到引用的讨论。");
+    // Apply the route after the requested course's topics arrive.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [linkedCourseId, linkedTopicId, locationKey, selectedCourseId, topics, topicsCourseId]);
+
+  useEffect(() => {
+    if (fullDiscussion && linkedCourseId === selectedCourseId && linkedTopicId === selectedTopicId) {
+      discussionDetail.current?.scrollIntoView?.({ block: "nearest" });
     }
-  };
+  }, [fullDiscussion, linkedCourseId, linkedTopicId, selectedCourseId, selectedTopicId]);
 
   return (
-    <BasicLayout>
+    <BasicLayout><ReferencedConversationDock courses={courses.data} priorityCourseId={selectedCourseId > 0 ? selectedCourseId : undefined}>
       {contextHolder}
       <Stack spacing={2}>
         <WorkspaceHero
@@ -258,7 +288,7 @@ export default function DiscussionsPage() {
             )}
           </Card>
 
-          <Card sx={surfaceCardSx}>
+          <Card ref={discussionDetail} sx={surfaceCardSx}>
             {loadingTopic && <LinearProgress aria-label="正在读取讨论" />}
             <CardContent sx={{ px: { xs: 1.5, sm: 2 }, py: 1.5, "&:last-child": { pb: 1.5 } }}>
               {selectedTopic ? (
@@ -321,6 +351,6 @@ export default function DiscussionsPage() {
           </Card>
         </Box>
       </Stack>
-    </BasicLayout>
+    </ReferencedConversationDock></BasicLayout>
   );
 }

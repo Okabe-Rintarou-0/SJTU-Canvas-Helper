@@ -26,9 +26,7 @@ import { surfaceCardSx } from "../lib/styles";
 import { defaultDownloadPath } from "../lib/downloads";
 import { save } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
-import ReactEcharts from "echarts-for-react";
-import html2canvas from "html2canvas";
-import jsPDF from "jspdf";
+import ReactEcharts from "../components/bar_chart";
 import { useMemo, useRef, useState } from "react";
 
 import BasicLayout from "../components/layout";
@@ -52,6 +50,9 @@ const barPalette = [
   "#8b5cf6",
   "#ec4899",
 ];
+
+const hourLabels = Array.from({ length: 24 }, (_, hour) => hour + ":00");
+const monthLabels = Array.from({ length: 12 }, (_, month) => (month + 1) + "月");
 
 const ANNUAL_EXPORT_ROOT_ID = "annual-export-root";
 
@@ -78,7 +79,7 @@ function formatDetailedTimeline(value?: string | null) {
 }
 
 const BarChart: React.FC<BarChartProps> = ({ data, xAxisData, themeMode }) => {
-  const option: echarts.EChartsOption = {
+  const option = useMemo<echarts.EChartsOption>(() => ({
     color: barPalette,
     tooltip: {
       trigger: "axis",
@@ -130,21 +131,15 @@ const BarChart: React.FC<BarChartProps> = ({ data, xAxisData, themeMode }) => {
         color: themeMode === "dark" ? "#cbd5e1" : "#475569",
       },
     },
-    series: [],
-  };
-
-  data.forEach((seriesData, name) => {
-    (option.series as any[]).push({
+    series: Array.from(data, ([name, seriesData]) => ({
       name,
       type: "bar",
       stack: "total",
       barMaxWidth: 18,
-      emphasis: {
-        focus: "series",
-      },
+      emphasis: { focus: "series" },
       data: seriesData,
-    });
-  });
+    })),
+  }), [data, themeMode, xAxisData]);
 
   return (
     <Box sx={{ width: "100%", minWidth: 0, overflow: "hidden" }}>
@@ -254,41 +249,37 @@ export default function AnnualPage() {
   const annualExportRef = useRef<HTMLDivElement>(null);
   const report = useAnnualReport(selectedYear);
   const [messageApi] = useAppMessage();
+  const viewYear = () => {
+    if (currentYear === selectedYear) void report.mutate();
+    else setSelectedYear(currentYear);
+  };
 
-  const [dayCount, nightCount] = report.data ? countDayAndNightSubmits(report.data) : [0, 0];
-  const hourCountMap = countSubmitsByHour(report.data);
-  const [monthCountMap, maxMonth] = countSubmitsByMonth(report.data);
+  const { dayCount, nightCount, hourCountMap, monthCountMap, maxMonth, courseCount,
+    totalAssignments, lateCount, gradedCount, totalScore, totalPointsPossible, topCourseStatistic } = useMemo(() => {
+    const data = report.data;
+    const [dayCount, nightCount] = data ? countDayAndNightSubmits(data) : [0, 0];
+    const [monthCountMap, maxMonth] = countSubmitsByMonth(data);
+    const courses = Object.values(data?.courseToStatistic ?? {});
+    const totals = { totalAssignments: 0, lateCount: 0, gradedCount: 0, totalScore: 0, totalPointsPossible: 0 };
+    for (const course of courses) {
+      totals.totalAssignments += course.assignmentCount;
+      totals.lateCount += course.lateCount;
+      totals.gradedCount += course.gradedCount;
+      totals.totalScore += course.totalScore;
+      totals.totalPointsPossible += course.totalPointsPossible;
+    }
+    return {
+      dayCount, nightCount, monthCountMap, maxMonth, courseCount: courses.length, ...totals,
+      hourCountMap: countSubmitsByHour(data),
+      topCourseStatistic: getTopCourseStatistic(data),
+    };
+  }, [report.data]);
   const totalSubmits = dayCount + nightCount;
-  const courseCount = report.data
-    ? Object.keys(report.data.courseToStatistic).length
-    : 0;
-  const totalAssignments = report.data
-    ? Object.values(report.data.courseToStatistic).reduce(
-        (sum, course) => sum + course.assignmentCount,
-        0
-      )
-    : 0;
-  const lateCount = report.data
-    ? Object.values(report.data.courseToStatistic).reduce((sum, course) => sum + course.lateCount, 0)
-    : 0;
-  const gradedCount = report.data
-    ? Object.values(report.data.courseToStatistic).reduce((sum, course) => sum + course.gradedCount, 0)
-    : 0;
-  const totalScore = report.data
-    ? Object.values(report.data.courseToStatistic).reduce((sum, course) => sum + course.totalScore, 0)
-    : 0;
-  const totalPointsPossible = report.data
-    ? Object.values(report.data.courseToStatistic).reduce(
-        (sum, course) => sum + course.totalPointsPossible,
-        0
-      )
-    : 0;
   const completionRate =
     totalAssignments > 0 ? Math.round((totalSubmits / totalAssignments) * 100) : 0;
   const scoreRate =
     totalPointsPossible > 0 ? Math.round((totalScore / totalPointsPossible) * 100) : 0;
   const activeDayCount = report.data?.activeDayCount ?? 0;
-  const topCourseStatistic = getTopCourseStatistic(report.data);
   const dominantTime =
     dayCount === nightCount ? "昼夜均衡" : dayCount > nightCount ? "白昼行动派" : "深夜创作者";
 
@@ -394,8 +385,10 @@ export default function AnnualPage() {
     if (!element) {
       throw new Error("未找到可导出的年度总结区域。");
     }
-    const exportWidth = Math.ceil(element.getBoundingClientRect().width);
-    const exportHeight = Math.ceil(element.getBoundingClientRect().height);
+    const { default: html2canvas } = await import("html2canvas");
+    const bounds = element.getBoundingClientRect();
+    const exportWidth = Math.ceil(bounds.width);
+    const exportHeight = Math.ceil(bounds.height);
     return html2canvas(element, {
       backgroundColor:
         options?.backgroundColor ?? (theme.palette.mode === "dark" ? "#11141a" : "#f2efe6"),
@@ -471,10 +464,10 @@ export default function AnnualPage() {
       if (!outputPath) {
         return;
       }
-      const canvas = await captureAnnualCard({
-        scale: 1.2,
-        backgroundColor: theme.palette.mode === "dark" ? "#11141a" : "#fffdf8",
-      });
+      const [canvas, { jsPDF }] = await Promise.all([
+        captureAnnualCard({ scale: 1.2, backgroundColor: theme.palette.mode === "dark" ? "#11141a" : "#fffdf8" }),
+        import("jspdf"),
+      ]);
       const imgData = canvas.toDataURL("image/jpeg", 0.88);
       const pdf = new jsPDF({
         orientation: canvas.width > canvas.height ? "landscape" : "portrait",
@@ -561,26 +554,25 @@ export default function AnnualPage() {
                     bgcolor: "background.paper",
                   }}
                 >
-                  <Stack spacing={1.25}>
-                    <Typography variant="body2" color="text.secondary">
-                      选择年份
-                    </Typography>
-                    <TextField
-                      type="number"
-                      value={currentYear}
-                      onChange={(event) => setCurrentYear(Number(event.target.value || 0))}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter") {
-                          setSelectedYear(currentYear);
-                        }
-                      }}
-                      inputProps={{ min: 0 }}
-                    />
-                    <Chip
-                      label="按回车重新生成"
-                      variant="outlined"
-                      sx={{ width: "fit-content" }}
-                    />
+                  <Stack component="form" spacing={1.25} onSubmit={(event) => {
+                    event.preventDefault();
+                    viewYear();
+                  }}>
+                    <Stack direction="row" spacing={1} alignItems="center">
+                      <TextField
+                        label="选择年份"
+                        size="small"
+                        type="number"
+                        value={currentYear}
+                        onChange={(event) => setCurrentYear(Number(event.target.value || 0))}
+                        slotProps={{ htmlInput: { min: 1, max: 9999 } }}
+                        sx={{ width: 120 }}
+                        required
+                      />
+                      <Button type="submit" variant="outlined" disabled={report.isLoading && currentYear === selectedYear}>
+                        {currentYear === selectedYear ? "重新生成" : "查看"}
+                      </Button>
+                    </Stack>
                   </Stack>
                 </Box>
               </Stack>
@@ -895,7 +887,7 @@ export default function AnnualPage() {
                     </Typography>
                     <BarChart
                       data={hourCountMap}
-                      xAxisData={Array.from({ length: 24 }, (_, i) => `${i}:00`)}
+                      xAxisData={hourLabels}
                       themeMode={theme.palette.mode}
                     />
                   </Box>
@@ -980,7 +972,7 @@ export default function AnnualPage() {
                     </Typography>
                     <BarChart
                       data={monthCountMap}
-                      xAxisData={Array.from({ length: 12 }, (_, i) => `${i + 1}月`)}
+                      xAxisData={monthLabels}
                       themeMode={theme.palette.mode}
                     />
                   </Box>

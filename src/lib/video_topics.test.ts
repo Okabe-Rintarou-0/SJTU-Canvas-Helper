@@ -1,20 +1,11 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { createDataMock } from "../test/app_data_mock";
-import { readVideoTopics, recordingTopic, validVideoTopic, videoTopicIndex, summaryBody, summaryTopics } from "./video_topics";
+import { readVideoTopics, recordingTopic, validVideoTopic, videoTopicIndex } from "./video_topics";
 import type { CanvasVideo } from "./model";
 
 const data = createDataMock();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (_command: string, args: Parameters<typeof data.invoke>[0]) => data.invoke(args) }));
 beforeEach(() => data.reset());
-
-it("hides streamed topic metadata and accepts only short topics for selected recordings", () => {
-  const body = "## 课堂总结\n正文内容。\n";
-  for (let end = 1; end <= "<video-topics>".length; end++) expect(summaryBody(body + "<video-topics>".slice(0, end))).toBe(body.trimEnd());
-  const content = body + '<video-topics>[{"key":"canvas:a","topic":"词法分析"},{"key":"canvas:b","topic":"无关录像"},{"key":"canvas:a","topic":"过长主题'.concat("字".repeat(30), '"}]</video-topics>');
-  expect(summaryBody(content)).toBe(body.trimEnd());
-  expect(summaryTopics(content, new Set(["canvas:a"]))).toEqual({ "canvas:a": "词法分析" });
-  expect(summaryTopics(body + "<video-topics>bad", new Set(["canvas:a"]))).toEqual({});
-});
 
 it("persists short Unicode topics independently of caption text and isolates accounts", async () => {
   const index = videoTopicIndex.forAccount("Default");

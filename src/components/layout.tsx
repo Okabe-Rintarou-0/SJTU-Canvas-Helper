@@ -43,7 +43,7 @@ import {
 } from "@mui/material";
 import { alpha, useTheme } from "@mui/material/styles";
 import { useAppMessage } from "../lib/message";
-import { useEffect, useId, useState, type PropsWithChildren } from "react";
+import { lazy, Suspense, useEffect, useId, useState, type PropsWithChildren } from "react";
 import { Link, useLocation } from "react-router-dom";
 
 import { useConfigSelector } from "../lib/hooks";
@@ -53,11 +53,14 @@ import { ChangeLogModal } from "./change_log_modal";
 import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
 import { useTasks } from "../lib/task_hooks";
 import { isTaskActive, taskManager } from "../lib/task_manager";
-import TaskPopover from "./task_popover";
 import LogModal from "./log_modal";
+
+const TaskPopover = lazy(() => import("./task_popover"));
+const collapsedSidebarKey = "sjtu-canvas-sidebar-collapsed";
 
 const drawerWidth = 248;
 const collapsedDrawerWidth = 76;
+const pagePadding = { xs: 1.5, md: 2.5 };
 const communityThreadUrl = "https://shuiyuan.sjtu.edu.cn/t/topic/245275";
 
 const utilityButtonSx = {
@@ -70,7 +73,7 @@ const utilityButtonSx = {
 const navigationTypography = { fontSize: 14.5, letterSpacing: "0.02em", lineHeight: 1.45, noWrap: true };
 
 const navigationItems = [
-  { key: "agent", label: "Canvas Agent", icon: <PsychologyRoundedIcon />, path: "/agent" },
+  { key: "agent", label: "Agents", icon: <PsychologyRoundedIcon />, path: "/agent" },
   { key: "files", label: "文件管理", icon: <FolderRoundedIcon />, path: "/files" },
   { key: "assignments", label: "作业列表", icon: <ChecklistRoundedIcon />, path: "/assignments" },
   { key: "calendar", label: "日程管理", icon: <CalendarMonthRoundedIcon />, path: "/calendar" },
@@ -88,7 +91,7 @@ const otherTools = [
 ];
 
 const pageTitleMap: Record<string, string> = {
-  agent: "Canvas Agent",
+  agent: "Agents",
   files: "文件管理",
   assignments: "作业列表",
   discussions: "讨论管理",
@@ -104,7 +107,7 @@ const pageTitleMap: Record<string, string> = {
   debug: "Debug 控制台",
 };
 
-export function AppShell({ children }: PropsWithChildren) {
+function TaskCenterButton({ compactRail }: { compactRail: boolean }) {
   const tasks = useTasks();
   const activeTasks = tasks.filter(isTaskActive);
   const activeTaskCount = activeTasks.length;
@@ -117,16 +120,45 @@ export function AppShell({ children }: PropsWithChildren) {
   const failedTaskCount = tasks.filter((task) => task.status === "failed").length;
   const unreadTaskCount = tasks.filter((task) => task.unreadCompletion).length;
   const [taskAnchor, setTaskAnchor] = useState<HTMLElement | null>(null);
+  const taskSummary = `任务中心 · 进行中 ${activeTaskCount} · 需处理 ${failedTaskCount}${progressText}`;
+  return <>
+    <Tooltip title={taskSummary}>
+      <Button sx={utilityButtonSx} onClick={(event) => {
+        taskManager.markCompletionsRead();
+        setTaskAnchor(event.currentTarget);
+      }} aria-haspopup="dialog" aria-expanded={!!taskAnchor}
+        aria-label={`${taskSummary} · 新完成 ${unreadTaskCount}`}>
+        <Badge badgeContent={!taskAnchor ? unreadTaskCount : 0} color="error" max={99}
+          sx={{ "& .MuiBadge-badge": { top: 3, right: 3, minWidth: 14, height: 14, px: 0.375, fontSize: 9 } }}>
+          <Box sx={{ position: "relative", display: "grid", placeItems: "center", width: 22, height: 22 }}>
+            {activeTaskCount > 0 && <>
+              <CircularProgress variant="determinate" value={100} size={22} thickness={3} aria-hidden
+                sx={{ position: "absolute", inset: 0, color: "action.disabledBackground" }} />
+              <CircularProgress variant={batchProgress === undefined ? "indeterminate" : "determinate"}
+                value={batchProgress} size={22} thickness={3} aria-label="任务总进度"
+                sx={{ position: "absolute", inset: 0 }} />
+            </>}
+            <DownloadRoundedIcon sx={{ fontSize: 18, color: failedTaskCount ? "error.main" : undefined }} />
+          </Box>
+        </Badge>
+        {!compactRail && "任务中心"}
+      </Button>
+    </Tooltip>
+    {taskAnchor && <Suspense fallback={null}>
+      <TaskPopover anchorEl={taskAnchor} onClose={() => setTaskAnchor(null)} />
+    </Suspense>}
+  </>;
+}
+
+export function AppShell({ children }: PropsWithChildren) {
   const theme = useTheme();
   const config = useConfigSelector((state) => state.config.data);
   const taskCenterEnabled = config?.experimental_task_center_only === true;
-  useEffect(() => {
-    if (!taskCenterEnabled) setTaskAnchor(null);
-  }, [taskCenterEnabled]);
   const isDesktop = useMediaQuery(theme.breakpoints.up("lg"));
   const isCompactWindow = useMediaQuery(theme.breakpoints.down("sm"));
   const location = useLocation();
   const currentKey = location.pathname.split("/").filter(Boolean).pop() || "files";
+  const fitViewport = currentKey === "agent";
   const currentTitle = pageTitleMap[currentKey] || "Canvas";
   const [toolsAnchor, setToolsAnchor] = useState<HTMLElement | null>(null);
   const toolsMenuId = useId();
@@ -137,7 +169,14 @@ export function AppShell({ children }: PropsWithChildren) {
   const [showChangeLog, setShowChangeLog] = useState(false);
   const [showLogModal, setShowLogModal] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(() => {
+    try { return localStorage.getItem(collapsedSidebarKey) === "true"; }
+    catch { return false; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem(collapsedSidebarKey, String(collapsed)); }
+    catch { /* Storage may be disabled. */ }
+  }, [collapsed]);
   const compactRail = isDesktop && collapsed;
   const [messageApi, contextHolder] = useAppMessage();
   const { availableVersion, setAvailableVersion, previewOnly } = useUpdateNotice();
@@ -150,7 +189,7 @@ export function AppShell({ children }: PropsWithChildren) {
     setMobileOpen(false);
     setToolsAnchor(null);
     setSupportAnchor(null);
-    setTaskAnchor(null);
+    setShowLogModal(false);
   }, [isDesktop, location.pathname]);
 
   const effectiveDrawerWidth = compactRail ? collapsedDrawerWidth : isCompactWindow ? 244 : drawerWidth;
@@ -176,7 +215,6 @@ export function AppShell({ children }: PropsWithChildren) {
     transition: "background-color 0.16s ease, color 0.16s ease",
     "&.Mui-selected, &.Mui-selected:hover": { bgcolor: "action.selected", color: "primary.main" },
   };
-  const taskSummary = `任务中心 · 进行中 ${activeTaskCount} · 需处理 ${failedTaskCount}${progressText}`;
   const versionLabel = version ? " v" + version : "";
   const drawerContent = (
     <Stack
@@ -300,30 +338,7 @@ export function AppShell({ children }: PropsWithChildren) {
                 {!compactRail && "检查更新"}
               </Button>
             </Tooltip>
-            {taskCenterEnabled && (
-              <Tooltip title={taskSummary}>
-                <Button sx={utilityButtonSx} onClick={(event) => {
-                  taskManager.markCompletionsRead();
-                  setTaskAnchor(event.currentTarget);
-                }} aria-haspopup="dialog" aria-expanded={!!taskAnchor}
-                  aria-label={`${taskSummary} · 新完成 ${unreadTaskCount}`}>
-                  <Badge badgeContent={!taskAnchor ? unreadTaskCount : 0} color="error" max={99}
-                    sx={{ "& .MuiBadge-badge": { top: 3, right: 3, minWidth: 14, height: 14, px: 0.375, fontSize: 9 } }}>
-                    <Box sx={{ position: "relative", display: "grid", placeItems: "center", width: 22, height: 22 }}>
-                      {activeTaskCount > 0 && <>
-                        <CircularProgress variant="determinate" value={100} size={22} thickness={3} aria-hidden
-                          sx={{ position: "absolute", inset: 0, color: "action.disabledBackground" }} />
-                        <CircularProgress variant={batchProgress === undefined ? "indeterminate" : "determinate"}
-                          value={batchProgress} size={22} thickness={3} aria-label="任务总进度"
-                          sx={{ position: "absolute", inset: 0 }} />
-                      </>}
-                      <DownloadRoundedIcon sx={{ fontSize: 18, color: failedTaskCount ? "error.main" : undefined }} />
-                    </Box>
-                  </Badge>
-                  {!compactRail && "任务中心"}
-                </Button>
-              </Tooltip>
-            )}
+            {taskCenterEnabled && <TaskCenterButton compactRail={compactRail} key={location.pathname} />}
             <Tooltip title="帮助">
               <Button sx={utilityButtonSx} aria-label="帮助" aria-haspopup="menu"
                 aria-expanded={!!supportAnchor} aria-controls={supportAnchor ? supportMenuId : undefined}
@@ -370,7 +385,12 @@ export function AppShell({ children }: PropsWithChildren) {
     );
 
   return (
-    <Box sx={{ display: "flex", minHeight: "100vh", overflowX: "clip" }}>
+    <Box sx={{
+      display: "flex",
+      ...(fitViewport
+        ? { position: "fixed", inset: 0, overflow: "hidden", overscrollBehaviorY: "none" }
+        : { minHeight: "100vh", overflowX: "clip" }),
+    }}>
       {contextHolder}
 
       <Drawer
@@ -401,11 +421,12 @@ export function AppShell({ children }: PropsWithChildren) {
         sx={{
           flex: 1,
           minWidth: 0,
-          p: { xs: 1.5, md: 2.5 },
+          p: pagePadding,
+          ...(fitViewport && { display: "flex", flexDirection: "column", minHeight: 0, overflow: "hidden" }),
         }}
       >
         {!isDesktop ? (
-          <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 1.5 }}>
+          <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 1.5, flexShrink: 0 }}>
             <IconButton aria-label="打开导航" onClick={() => setMobileOpen(true)}>
               <MenuRoundedIcon />
             </IconButton>
@@ -425,25 +446,27 @@ export function AppShell({ children }: PropsWithChildren) {
         onOk={() => setShowChangeLog(false)}
       />
       {showLogModal && <LogModal onClose={() => setShowLogModal(false)} />}
-      {taskCenterEnabled && <TaskPopover anchorEl={taskAnchor} onClose={() => setTaskAnchor(null)} />}
     </Box>
   );
 }
 
-export default function BasicLayout({ children, contentKey }: PropsWithChildren<{ contentKey?: string }>) {
+export default function BasicLayout({ children, contentKey, fillHeight }: PropsWithChildren<{ contentKey?: string; fillHeight?: boolean }>) {
   const { pathname } = useLocation();
   return (
     <Box
       key={contentKey ?? pathname}
       className="page-enter"
-      sx={{
-        p: { xs: 1.5, md: 2.5 },
-        minHeight: "calc(100vh - 32px)",
+      sx={(theme) => ({
+        p: pagePadding,
+        "--page-desktop-inset": `calc(${theme.spacing(2 * pagePadding.md)} + 1px)`,
+        ...(fillHeight
+          ? { display: "flex", flexDirection: "column", flex: 1, minHeight: 0, overflow: "hidden" }
+          : { minHeight: "calc(100vh - 32px)" }),
         borderRadius: "16px",
         bgcolor: "background.paper",
         border: "1px solid",
         borderColor: "divider",
-      }}
+      })}
     >
       {children}
     </Box>

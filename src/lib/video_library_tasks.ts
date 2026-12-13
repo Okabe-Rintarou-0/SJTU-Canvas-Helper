@@ -4,7 +4,7 @@ import type { CanvasVideo, VideoInfo, VideoPlayInfo } from "./model";
 import { enqueueTask } from "./task_runtime";
 import { taskManager } from "./task_manager";
 import { defaultDownloadPath, downloadDirectory, type DownloadCourse } from "./downloads";
-import { recordingKey, type VideoExportOptions, type VideoSession, type VideoMaterial } from "./video_library";
+import { recordingKey, type VideoExportOptions, type VideoSession } from "./video_library";
 
 export function enqueueVideoTrack(video: CanvasVideo, track: VideoPlayInfo, index: number, course?: DownloadCourse) {
   const name = `${Array.from(video.videoName, (c) => c.charCodeAt(0) < 32 ? "_" : c).join("").replace(/[<>:"/\\|?*]/g, "_")}_机位${index + 1}.mp4`;
@@ -27,9 +27,9 @@ export async function saveRecordingMaterial(video: CanvasVideo, kind: "ppt" | "s
     event: kind === "ppt" ? { channel: "ppt_download://progress", id: `ppt_${name}` } : undefined,
     run: async ({ update }) => {
       if (kind === "subtitle") {
-        const material = await invoke<VideoMaterial>("prepare_video_material", { request: recordingRequest(video), preferBefore: true, includeOcr: false });
-        if (!material.srt) throw new Error("该小节暂无可用字幕");
-        await invoke("save_path_file", { path: outputPath, content: Array.from(new TextEncoder().encode(material.srt)) });
+        const srt = await invoke<string>("get_video_subtitle_srt", { request: recordingRequest(video) });
+        if (!srt) throw new Error("该小节暂无可用字幕");
+        await invoke("save_path_file", { path: outputPath, content: Array.from(new TextEncoder().encode(srt)) });
       } else {
         const candidates = [video, ...(video.alternatives ?? [])].filter((v) => v.source !== "legacy");
         if (!candidates.length) throw new Error("此来源不提供 PPT 切片");
