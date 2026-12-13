@@ -7,7 +7,7 @@ import { MemoryRouter, useLocation } from "react-router-dom";
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(), getConfig: vi.fn(), saveConfig: vi.fn(), dispatch: vi.fn(), open: vi.fn(),
-  validatePath: vi.fn(), changeAccount: vi.fn(async (action: () => Promise<unknown>) => action()),
+  validatePath: vi.fn(), changeAccount: vi.fn(async (_previous: string, action: () => Promise<unknown>) => action()),
   message: { success: vi.fn(), error: vi.fn(), warning: vi.fn(), open: vi.fn(), destroy: vi.fn() },
   showQRCode: vi.fn(),
   writeClipboard: vi.fn(),
@@ -43,7 +43,7 @@ beforeEach(() => {
   mocks.open.mockResolvedValue("D:\\Selected");
   mocks.invoke.mockImplementation(async (command: string, args?: { request?: { op: string } }) => {
     if (command === "list_accounts") return ["Default", "Study"];
-    if (command === "read_account_info") return { current_account: "Default" };
+    if (command === "read_account_info") return { current_account: "Default", all_accounts: ["Default", "Study"] };
     if (command === "check_extra_login_status") return true;
     if (command === "list_external_agents") return ["opencode", "codex", "grok-build"];
     if (command === "probe_external_agent") return { version: "1.0.0", protocolVersion: 1, error: null };
@@ -428,5 +428,5 @@ it("can switch existing accounts and recover an unavailable extra login", async 
   fireEvent.mouseDown(screen.getByRole("combobox", { name: "选择账号" }));
   fireEvent.click(await screen.findByRole("option", { name: "Study" }));
   await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("switch_account", { account: "Study" }));
-  expect(mocks.changeAccount).toHaveBeenCalled();
+  expect(mocks.changeAccount).toHaveBeenCalledWith("Default", expect.any(Function));
 }, 15000);

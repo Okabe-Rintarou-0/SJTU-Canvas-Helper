@@ -46,6 +46,7 @@ import LlmBrandIcon from "../components/llm_brand_icon";
 import PrimaryColorField, { DEFAULT_PRIMARY } from "../components/primary_color_field";
 import CanvasTokenGuideDialog from "../components/canvas_token_guide";
 import { changeSessionAccount } from "../lib/account_sessions";
+import { currentAccountSession } from "../lib/account_transition";
 import { DEFAULT_VIDEO_SUMMARY_PROMPT } from "../lib/video_summary_prompt";
 import SettingsShell, { SettingsPanel, type SettingsSection } from "../components/settings_shell";
 import AppDataSettings from "../components/app_data_settings";
@@ -278,6 +279,7 @@ export default function SettingsPage() {
     return "account";
   });
   const dispatch = useConfigDispatch();
+  const [session] = useState(currentAccountSession);
   const [messageApi, contextHolder] = useAppMessage();
   const tokenFieldRef = useRef<HTMLDivElement>(null);
   const savePathFieldRef = useRef<HTMLDivElement>(null);
@@ -497,11 +499,9 @@ export default function SettingsPage() {
     setAccounts(nextAccounts);
   };
 
-  const initConfig = async () => {
+  const initConfig = useCallback(async () => {
     try {
-      await initAccounts();
-      const config = await getConfig(true);
-      const accountInfo = (await invoke("read_account_info")) as AccountInfo;
+      const [config, accountInfo] = await Promise.all([getConfig(true), invoke<AccountInfo>("read_account_info")]);
       const normalizedConfig = normalizeLlmConfigForSettings({
         ...config,
         theme: config.theme ?? "light",
@@ -519,6 +519,7 @@ export default function SettingsPage() {
         llm_active_api_key: config.llm_active_api_key ?? "",
       });
 
+      setAccounts(accountInfo.all_accounts);
       setCurrentAccount(accountInfo.current_account);
       setFormData(normalizedConfig);
       const snapshot = settingsSnapshot(normalizedConfig);
@@ -528,13 +529,13 @@ export default function SettingsPage() {
       setTokenTestResult(null);
       setSavePathError("");
     } catch (e) {
-      messageApi.error(`初始化时发生错误：${e}`);
+      if (session === currentAccountSession()) messageApi.error(`初始化时发生错误：${e}`);
     }
-  };
+  }, [messageApi, session]);
 
   useEffect(() => {
-    initConfig();
-  }, []);
+    void initConfig();
+  }, [initConfig]);
 
   const checkExtraLoginOnce = useRef(false);
   useEffect(() => {
@@ -554,7 +555,7 @@ export default function SettingsPage() {
 
   useEffect(() => {
     return () => {
-      if (!initialSnapshotRef.current || !latestFormDataRef.current) {
+      if (session !== currentAccountSession() || !initialSnapshotRef.current || !latestFormDataRef.current) {
         return;
       }
       const initialConfig = JSON.parse(initialSnapshotRef.current) as AppConfig;
@@ -568,7 +569,7 @@ export default function SettingsPage() {
         dispatch(updateConfig(initialConfig));
       }
     };
-  }, [dispatch]);
+  }, [dispatch, session]);
 
   useEffect(() => {
     if (!dirty) {
@@ -635,15 +636,16 @@ export default function SettingsPage() {
 
     try {
       await saveConfig(formData);
+      if (session !== currentAccountSession()) return;
       setInitialSnapshot(settingsSnapshot(formData));
       messageApi.success("保存成功！");
       if (rawConfig) {
         await getRawConfig();
       }
     } catch (e) {
-      messageApi.error(e as string);
+      if (session === currentAccountSession()) messageApi.error(String(e));
     }
-  }, [formData, messageApi, rawConfig, validateForm, proxyPortError]);
+  }, [formData, messageApi, rawConfig, validateForm, proxyPortError, session]);
 
   const handleTestToken = async () => {
     const token = formData?.token ?? "";
@@ -657,11 +659,11 @@ export default function SettingsPage() {
     setTokenTestResult(null);
     try {
       const me = (await invoke("test_token", { token })) as User;
-      if (latestFormDataRef.current?.token !== token) return;
+      if (session !== currentAccountSession() || latestFormDataRef.current?.token !== token) return;
       setTokenTestResult({ severity: "success", text: `Token 校验通过，已连接到 ${me.name} 的 Canvas。` });
       messageApi.success(`你好，${me.name}。欢迎使用 SJTU Canvas Helper。`, 2);
     } catch {
-      if (latestFormDataRef.current?.token !== token) return;
+      if (session !== currentAccountSession() || latestFormDataRef.current?.token !== token) return;
       setTokenTestResult({ severity: "error", text: "Token 校验失败，请检查 Token 或网络连接后重试。" });
       messageApi.error("Token 无效，请检查后重试。");
     } finally {
@@ -679,10 +681,10 @@ export default function SettingsPage() {
       });
       const resp = await invoke("chat", { prompt: "你好！" });
       messageApi.destroy("testing");
-      messageApi.success(`来自 LLM 的回复：${resp}`);
-    } catch (e) {
+      if (session === currentAccountSession()) messageApi.success(`来自 LLM 的回复：${resp}`);
+    } catch {
       messageApi.destroy("testing");
-      messageApi.error("API Key 无效，请检查后重试。");
+      if (session === currentAccountSession()) messageApi.error("API Key 无效，请检查后重试。");
     }
   };
 
@@ -701,6 +703,7 @@ export default function SettingsPage() {
         cash_balance?: number;
       }>("check_balance", { baseUrl, apiKey, provider });
       messageApi.destroy("bal");
+      if (session !== currentAccountSession()) return;
       const parts = [`可用余额: ¥${resp.available_balance.toFixed(2)}`];
       if (resp.voucher_balance !== undefined) {
         parts.push(`赠送余额: ¥${resp.voucher_balance.toFixed(2)}`);
@@ -711,7 +714,7 @@ export default function SettingsPage() {
       messageApi.success(parts.join(" | "));
     } catch (e) {
       messageApi.destroy("bal");
-      messageApi.error(e as string);
+      if (session === currentAccountSession()) messageApi.error(String(e));
     }
   };
 
@@ -743,8 +746,7 @@ export default function SettingsPage() {
 
   const handleSwitchAccount = async (account: string) => {
     try {
-      await changeSessionAccount(() => invoke("switch_account", { account }));
-      await initConfig();
+      await changeSessionAccount(currentAccount, () => invoke("switch_account", { account }));
     } catch (e) {
       messageApi.error(`切换账号失败：${e}`);
     }
@@ -752,8 +754,7 @@ export default function SettingsPage() {
 
   const handleDeleteAccount = useCallback(async () => {
     try {
-      await changeSessionAccount(() => invoke("delete_account", { account: currentAccount }));
-      await initConfig();
+      await changeSessionAccount(currentAccount, () => invoke("delete_account", { account: currentAccount }));
       messageApi.success("删除账号成功！");
     } catch (e) {
       messageApi.error(`删除账号失败：${e}`);

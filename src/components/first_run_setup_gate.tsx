@@ -2,13 +2,16 @@ import { lazy, Suspense, useCallback, useEffect, useState, type ReactNode } from
 import { useLocation, useNavigate } from "react-router-dom";
 import { Alert, Box, Button, CircularProgress, Stack, Typography } from "@mui/material";
 import { getConfig } from "../lib/config";
+import { useAccountSession } from "../lib/account_transition";
 import type { AppConfig } from "../lib/model";
 
 const FirstRunSetup = lazy(() => import("./first_run_setup").then(({ FirstRunSetup }) => ({ default: FirstRunSetup })));
 
 export default function FirstRunSetupGate({ children }: { children: ReactNode }) {
   const replayRequested = useLocation().pathname === "/setup";
-  return <SetupGate key={String(replayRequested)} replayRequested={replayRequested}>{children}</SetupGate>;
+  const session = useAccountSession();
+  if (session === null) return <Box role="status" sx={{ minHeight: "100dvh", display: "grid", placeItems: "center" }}>正在切换账号…</Box>;
+  return <SetupGate key={`${session}:${replayRequested}`} replayRequested={replayRequested}>{children}</SetupGate>;
 }
 
 function SetupGate({ children, replayRequested }: { children: ReactNode; replayRequested: boolean }) {

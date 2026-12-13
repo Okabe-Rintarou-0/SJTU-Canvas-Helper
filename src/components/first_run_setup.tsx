@@ -6,8 +6,10 @@ import ArrowForwardRoundedIcon from "@mui/icons-material/ArrowForwardRounded";
 import FolderOpenRoundedIcon from "@mui/icons-material/FolderOpenRounded";
 import SchoolRoundedIcon from "@mui/icons-material/SchoolRounded";
 import { getConfig, saveConfig } from "../lib/config";
-import { useQRCode } from "../lib/hooks";
-import type { AppConfig, User } from "../lib/model";
+import { useData, useQRCode } from "../lib/hooks";
+import { changeSessionAccount } from "../lib/account_sessions";
+import { useAppMessage } from "../lib/message";
+import type { AccountInfo, AppConfig, User } from "../lib/model";
 import { savePathValidator } from "../lib/utils";
 import { CanvasTokenGuideContent } from "./canvas_token_guide";
 import { LoginAlert } from "./login_alert";
@@ -69,6 +71,8 @@ export function FirstRunSetup({ initialConfig, onComplete, replay = false, onExi
   onExit?: () => void;
 }) {
   const [draft, setDraft] = useState(initialConfig);
+  const { data: accounts } = useData<AccountInfo>("read_account_info", !replay);
+  const [message] = useAppMessage();
   const [step, setStep] = useState(initialConfig.onboarding_completed === false && initialConfig.token.trim() && initialConfig.save_path.trim() ? 2 : 0);
   const [busy, setBusy] = useState(false);
   const [loginSaving, setLoginSaving] = useState(false);
@@ -202,6 +206,17 @@ export function FirstRunSetup({ initialConfig, onComplete, replay = false, onExi
       <Stack direction="row" alignItems="center" spacing={1.5} sx={{ mb: { xs: 2, md: 7 } }}><SchoolRoundedIcon color="primary" /><Typography fontWeight={700}>Canvas Helper</Typography></Stack>
       <Typography variant="overline" color="primary">欢迎使用</Typography>
       <Typography variant="h4" sx={{ mt: 1, mb: 3 }}>首次配置</Typography>
+      {accounts && accounts.all_accounts.length > 1 && (
+        <TextField select fullWidth size="small" label="当前账号" sx={{ mb: 2 }} value={accounts.current_account}
+          disabled={busy || loginSaving || importing}
+          onChange={(event) => {
+            const account = event.target.value;
+            void changeSessionAccount(accounts.current_account, () => invoke("switch_account", { account }))
+              .catch((e) => message.error(`切换账号失败：${e}`));
+          }}>
+          {accounts.all_accounts.map((account) => <MenuItem key={account} value={account}>{account}</MenuItem>)}
+        </TextField>
+      )}
       <Stepper activeStep={step} orientation="vertical" sx={{ display: { xs: "none", md: "flex" } }}>
         {steps.map((label, index) => <Step key={label} completed={step > index && (optionalSteps.get(index) ?? true)}>
           <StepLabel optional={optionalSteps.has(index) ? <Typography variant="caption">{step > index && !optionalSteps.get(index) ? "已跳过" : "可跳过"}</Typography> : undefined}>{label}</StepLabel>
