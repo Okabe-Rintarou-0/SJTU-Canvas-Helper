@@ -322,7 +322,16 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
       const cached = files.length === 1 && syncedSource
         ? await readSyncedDocument(files[0], syncedSource, controller.signal, objectUrls)
         : undefined;
-      const docs = cached ? [cached] : await Promise.all(files.map((file) => resolveLocalDocument(file, controller.signal, objectUrls)));
+      // Only this attempt shares pending reads and owns their generated URLs.
+      const pending = new Map<string, Promise<IDocument>>();
+      const docs = cached ? [cached] : await Promise.all(files.map((file) => {
+        const key = JSON.stringify([file.id, file.url, file.display_name, file.external_type, file["content-type"]]);
+        const existing = pending.get(key);
+        if (existing) return existing;
+        const document = resolveLocalDocument(file, controller.signal, objectUrls);
+        pending.set(key, document);
+        return document;
+      }));
       if (!controller.signal.aborted) setLoaded({ attempt, docs, fromDisk: Boolean(cached) });
     })()
       .catch((error: unknown) => {
