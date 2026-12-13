@@ -46,6 +46,7 @@ import LlmBrandIcon from "../components/llm_brand_icon";
 import PrimaryColorField, { DEFAULT_PRIMARY } from "../components/primary_color_field";
 import CanvasTokenGuideDialog from "../components/canvas_token_guide";
 import { changeSessionAccount } from "../lib/account_sessions";
+import { currentAccountSession } from "../lib/account_transition";
 import { DEFAULT_VIDEO_SUMMARY_PROMPT } from "../lib/video_summary_prompt";
 import SettingsShell, { SettingsPanel, type SettingsSection } from "../components/settings_shell";
 import AppDataSettings from "../components/app_data_settings";
@@ -278,6 +279,7 @@ export default function SettingsPage() {
     return "account";
   });
   const dispatch = useConfigDispatch();
+  const [session] = useState(currentAccountSession);
   const [messageApi, contextHolder] = useAppMessage();
   const tokenFieldRef = useRef<HTMLDivElement>(null);
   const savePathFieldRef = useRef<HTMLDivElement>(null);
@@ -429,20 +431,32 @@ export default function SettingsPage() {
     [updateField]
   );
 
+  const persistSettings = useCallback(async (draft: AppConfig, success?: string) => {
+    try {
+      // QR login saves independently while this form stays open.
+      const { ja_auth_cookie } = await getConfig();
+      await saveConfig({ ...draft, ja_auth_cookie });
+      if (session !== currentAccountSession()) return false;
+      setInitialSnapshot(settingsSnapshot(draft));
+      if (success) messageApi.success(success);
+      return true;
+    } catch (e) {
+      if (session === currentAccountSession()) messageApi.error(String(e));
+      return false;
+    }
+  }, [messageApi, session]);
+
   // Auto-save debug_mode immediately on toggle
   const prevDebugModeRef = useRef(formData?.debug_mode);
   useEffect(() => {
     if (!formData) return;
     if (prevDebugModeRef.current !== undefined && prevDebugModeRef.current !== formData.debug_mode) {
       prevDebugModeRef.current = formData.debug_mode;
-      saveConfig(formData).then(
-        () => messageApi.success(formData.debug_mode ? "Debug 模式已开启" : "Debug 模式已关闭"),
-        (e) => messageApi.error("保存失败：" + e)
-      );
+      void persistSettings(formData, formData.debug_mode ? "Debug 模式已开启" : "Debug 模式已关闭");
     } else {
       prevDebugModeRef.current = formData.debug_mode;
     }
-  }, [formData?.debug_mode, formData, messageApi]);
+  }, [formData, persistSettings]);
 
   const handleLlmTemperatureChange = useCallback(
     (rawValue: string) => {
@@ -497,11 +511,9 @@ export default function SettingsPage() {
     setAccounts(nextAccounts);
   };
 
-  const initConfig = async () => {
+  const initConfig = useCallback(async () => {
     try {
-      await initAccounts();
-      const config = await getConfig(true);
-      const accountInfo = (await invoke("read_account_info")) as AccountInfo;
+      const [config, accountInfo] = await Promise.all([getConfig(true), invoke<AccountInfo>("read_account_info")]);
       const normalizedConfig = normalizeLlmConfigForSettings({
         ...config,
         theme: config.theme ?? "light",
@@ -519,6 +531,7 @@ export default function SettingsPage() {
         llm_active_api_key: config.llm_active_api_key ?? "",
       });
 
+      setAccounts(accountInfo.all_accounts);
       setCurrentAccount(accountInfo.current_account);
       setFormData(normalizedConfig);
       const snapshot = settingsSnapshot(normalizedConfig);
@@ -528,13 +541,13 @@ export default function SettingsPage() {
       setTokenTestResult(null);
       setSavePathError("");
     } catch (e) {
-      messageApi.error(`初始化时发生错误：${e}`);
+      if (session === currentAccountSession()) messageApi.error(`初始化时发生错误：${e}`);
     }
-  };
+  }, [messageApi, session]);
 
   useEffect(() => {
-    initConfig();
-  }, []);
+    void initConfig();
+  }, [initConfig]);
 
   const checkExtraLoginOnce = useRef(false);
   useEffect(() => {
@@ -554,7 +567,7 @@ export default function SettingsPage() {
 
   useEffect(() => {
     return () => {
-      if (!initialSnapshotRef.current || !latestFormDataRef.current) {
+      if (session !== currentAccountSession() || !initialSnapshotRef.current || !latestFormDataRef.current) {
         return;
       }
       const initialConfig = JSON.parse(initialSnapshotRef.current) as AppConfig;
@@ -568,7 +581,7 @@ export default function SettingsPage() {
         dispatch(updateConfig(initialConfig));
       }
     };
-  }, [dispatch]);
+  }, [dispatch, session]);
 
   useEffect(() => {
     if (!dirty) {
@@ -614,12 +627,13 @@ export default function SettingsPage() {
     return valid;
   }, [formData]);
 
-  const handleSaveConfig = useCallback(async () => {
+  const handleSaveConfig = async () => {
     if (!formData) {
       return;
     }
 
     const valid = await validateForm();
+    if (session !== currentAccountSession()) return;
     if (!valid) {
       setActiveSection(!formData.token.trim() ? "account" : "storage");
       messageApi.error("请先修正表单中的错误，再保存设置。");
@@ -633,17 +647,8 @@ export default function SettingsPage() {
       return;
     }
 
-    try {
-      await saveConfig(formData);
-      setInitialSnapshot(settingsSnapshot(formData));
-      messageApi.success("保存成功！");
-      if (rawConfig) {
-        await getRawConfig();
-      }
-    } catch (e) {
-      messageApi.error(e as string);
-    }
-  }, [formData, messageApi, rawConfig, validateForm, proxyPortError]);
+    if (await persistSettings(formData, "保存成功！") && rawConfig) await getRawConfig();
+  };
 
   const handleTestToken = async () => {
     const token = formData?.token ?? "";
@@ -657,11 +662,11 @@ export default function SettingsPage() {
     setTokenTestResult(null);
     try {
       const me = (await invoke("test_token", { token })) as User;
-      if (latestFormDataRef.current?.token !== token) return;
+      if (session !== currentAccountSession() || latestFormDataRef.current?.token !== token) return;
       setTokenTestResult({ severity: "success", text: `Token 校验通过，已连接到 ${me.name} 的 Canvas。` });
       messageApi.success(`你好，${me.name}。欢迎使用 SJTU Canvas Helper。`, 2);
     } catch {
-      if (latestFormDataRef.current?.token !== token) return;
+      if (session !== currentAccountSession() || latestFormDataRef.current?.token !== token) return;
       setTokenTestResult({ severity: "error", text: "Token 校验失败，请检查 Token 或网络连接后重试。" });
       messageApi.error("Token 无效，请检查后重试。");
     } finally {
@@ -679,10 +684,10 @@ export default function SettingsPage() {
       });
       const resp = await invoke("chat", { prompt: "你好！" });
       messageApi.destroy("testing");
-      messageApi.success(`来自 LLM 的回复：${resp}`);
-    } catch (e) {
+      if (session === currentAccountSession()) messageApi.success(`来自 LLM 的回复：${resp}`);
+    } catch {
       messageApi.destroy("testing");
-      messageApi.error("API Key 无效，请检查后重试。");
+      if (session === currentAccountSession()) messageApi.error("API Key 无效，请检查后重试。");
     }
   };
 
@@ -701,6 +706,7 @@ export default function SettingsPage() {
         cash_balance?: number;
       }>("check_balance", { baseUrl, apiKey, provider });
       messageApi.destroy("bal");
+      if (session !== currentAccountSession()) return;
       const parts = [`可用余额: ¥${resp.available_balance.toFixed(2)}`];
       if (resp.voucher_balance !== undefined) {
         parts.push(`赠送余额: ¥${resp.voucher_balance.toFixed(2)}`);
@@ -711,7 +717,7 @@ export default function SettingsPage() {
       messageApi.success(parts.join(" | "));
     } catch (e) {
       messageApi.destroy("bal");
-      messageApi.error(e as string);
+      if (session === currentAccountSession()) messageApi.error(String(e));
     }
   };
 
@@ -743,8 +749,7 @@ export default function SettingsPage() {
 
   const handleSwitchAccount = async (account: string) => {
     try {
-      await changeSessionAccount(() => invoke("switch_account", { account }));
-      await initConfig();
+      await changeSessionAccount(currentAccount, () => invoke("switch_account", { account }));
     } catch (e) {
       messageApi.error(`切换账号失败：${e}`);
     }
@@ -752,8 +757,7 @@ export default function SettingsPage() {
 
   const handleDeleteAccount = useCallback(async () => {
     try {
-      await changeSessionAccount(() => invoke("delete_account", { account: currentAccount }));
-      await initConfig();
+      await changeSessionAccount(currentAccount, () => invoke("delete_account", { account: currentAccount }));
       messageApi.success("删除账号成功！");
     } catch (e) {
       messageApi.error(`删除账号失败：${e}`);
@@ -812,31 +816,12 @@ export default function SettingsPage() {
           color: "text.primary",
         }}
       >
-        <SettingsShell active={activeSection} onSectionChange={setActiveSection} dirty={dirty} onSave={() => void handleSaveConfig()}>
+        <SettingsShell active={activeSection} onSectionChange={setActiveSection} account={currentAccount} dirty={dirty} onSave={() => void handleSaveConfig()}>
             <SettingsPanel id="account" active={activeSection}>
               <Card sx={cardSx}>
                 <CardContent sx={{ p: { xs: 2.5, md: 3 } }}>
                   <Stack spacing={2.5}>
-                    <Stack
-                      direction={{ xs: "column", sm: "row" }}
-                      justifyContent="space-between"
-                      spacing={1.5}
-                      sx={{ width: "100%" }}
-                    >
-                      <Box>
-                        <Typography variant="h5">账号设置</Typography>
-                      </Box>
-                      <Chip
-                        color="primary"
-                        variant="outlined"
-                        label={`当前账号：${currentAccount || "未选择"}`}
-                        sx={{
-                          maxWidth: "100%",
-                          alignSelf: "flex-start",
-                          flexShrink: 0,
-                        }}
-                      />
-                    </Stack>
+                    <Typography variant="h5">账号设置</Typography>
 
                     {accountMode === "select" ? (
                       <Box
@@ -859,7 +844,7 @@ export default function SettingsPage() {
                           onChange={(event) =>
                             void handleSwitchAccount(event.target.value)
                           }
-                          helperText="切换后会自动加载该账号的完整配置。"
+                          helperText={dirty ? "切换账号会丢弃未保存的修改。" : undefined}
                         >
                           {accounts.map((account) => (
                             <MenuItem key={account} value={account}>
@@ -1256,11 +1241,7 @@ export default function SettingsPage() {
                             setEditingKey(null);
                             setEditingBaseUrl(null);
                             setEditingModel(null);
-                            try {
-                              await saveConfig(next);
-                            } catch (e) {
-                              messageApi.error(e as string);
-                            }
+                            await persistSettings(next);
                           }}
                         >
                           {(formData?.llm_api_keys ?? []).length === 0 ? (
@@ -1327,7 +1308,7 @@ export default function SettingsPage() {
                                       const newActive = formData.llm_active_api_key === entry.name ? editingName.trim() : formData.llm_active_api_key;
                                       const next = { ...formData, llm_api_keys: updated, llm_active_api_key: newActive };
                                       setFormData(next);
-                                      try { await saveConfig(next); } catch (e) { messageApi.error(e as string); }
+                                      await persistSettings(next);
                                     }}
                                     placeholder="Key 名称"
                                     autoComplete="off"
@@ -1348,7 +1329,7 @@ export default function SettingsPage() {
                                       );
                                       const next = { ...formData, llm_api_keys: updated, llm_api_key: keyVal };
                                       setFormData(next);
-                                      try { await saveConfig(next); } catch (e) { messageApi.error(e as string); }
+                                      await persistSettings(next);
                                     }}
                                     placeholder="sk-…"
                                     autoComplete="off"
@@ -1393,7 +1374,7 @@ export default function SettingsPage() {
                                         ...(val ? { llm_base_url: val } : {}),
                                       };
                                       setFormData(next);
-                                      try { await saveConfig(next); } catch (e) { messageApi.error(e as string); }
+                                      await persistSettings(next);
                                     }}
                                     placeholder={formData?.llm_base_url || DEFAULT_LLM_BASE_URL}
                                     autoComplete="off"
@@ -1423,7 +1404,7 @@ export default function SettingsPage() {
                                       );
                                       const next = { ...formData, llm_api_keys: updated, ...(val ? { llm_model: val } : {}) };
                                       setFormData(next);
-                                      try { await saveConfig(next); } catch (e) { messageApi.error(e as string); }
+                                      await persistSettings(next);
                                     }}
                                     renderInput={(params) => (
                                       <TextField
@@ -1643,12 +1624,7 @@ export default function SettingsPage() {
                             setNewKeyBaseUrl("");
                             setNewKeyModel("");
                             setShowAddKeyDialog(false);
-                            try {
-                              await saveConfig(next);
-                              messageApi.success(`已添加 API Key「${name}」。`);
-                            } catch (e) {
-                              messageApi.error(e as string);
-                            }
+                            await persistSettings(next, `已添加 API Key「${name}」。`);
                           }}
                         >
                           添加

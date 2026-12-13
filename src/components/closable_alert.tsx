@@ -1,7 +1,9 @@
 import { Alert, Checkbox, FormControlLabel, Stack } from "@mui/material";
 import { ReactNode, useEffect, useState } from "react";
 
+import { currentAccountSession } from "../lib/account_transition";
 import { getConfig, saveConfig } from "../lib/config";
+import { appMessage } from "../lib/message";
 
 export interface ClosableAlertProps {
   configKey: string;
@@ -14,22 +16,23 @@ export default function ClosableAlert(props: ClosableAlertProps) {
   const [show, setShow] = useState<boolean>(false);
 
   useEffect(() => {
-    getConfig(true).then((config) => {
-      if (
-        !Object.prototype.hasOwnProperty.call(config.show_alert_map, props.configKey) ||
-        config.show_alert_map[props.configKey]
-      ) {
-        setShow(true);
-      }
-    });
+    let active = true;
+    void getConfig().then((config) => {
+      if (active) setShow(config.show_alert_map[props.configKey] !== false);
+    }).catch(() => { if (active) setShow(false); });
+    return () => { active = false; };
   }, [props.configKey]);
 
-  const notShowAgain = () => {
-    getConfig(true).then((config) => {
+  const notShowAgain = async () => {
+    const session = currentAccountSession();
+    try {
+      const config = await getConfig(true);
       config.show_alert_map[props.configKey] = false;
-      saveConfig(config);
+      await saveConfig(config);
       setShow(false);
-    });
+    } catch {
+      if (session !== null && session === currentAccountSession()) appMessage().error("提示偏好未能保存，请重试。");
+    }
   };
 
   if (!show) {

@@ -3,21 +3,30 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Link, MemoryRouter, useLocation } from "react-router-dom";
 import FirstRunSetupGate from "../first_run_setup_gate";
 import { FirstRunSetup } from "../first_run_setup";
-import type { AppConfig } from "../../lib/model";
+import type { AccountInfo, AppConfig } from "../../lib/model";
+import { runAccountTransition } from "../../lib/account_transition";
 
 const mocks = vi.hoisted(() => ({ invoke: vi.fn(), getConfig: vi.fn(), saveConfig: vi.fn(), open: vi.fn(), validatePath: vi.fn(), showQRCode: vi.fn(), qr: { qrcode: "", loading: false, error: "" }, onScanSuccess: undefined as undefined | (() => void), onSavingChange: undefined as undefined | ((saving: boolean) => void) }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
+vi.mock("../../lib/account_sessions", () => ({
+  changeSessionAccount: (_previous: string, change: () => Promise<unknown>) => runAccountTransition(change, () => false, () => {}),
+}));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: mocks.open }));
 vi.mock("../../lib/config", () => ({ getConfig: mocks.getConfig, saveConfig: mocks.saveConfig }));
 vi.mock("../../lib/utils", () => ({ savePathValidator: mocks.validatePath }));
-vi.mock("../../lib/hooks", () => ({ useQRCode: (options: { onScanSuccess: () => void; onSavingChange: (saving: boolean) => void }) => {
-  mocks.onScanSuccess = options.onScanSuccess; mocks.onSavingChange = options.onSavingChange;
-  return { ...mocks.qr, showQRCode: mocks.showQRCode, refreshQRCode: vi.fn() };
-} }));
+let accounts: AccountInfo;
+vi.mock("../../lib/hooks", () => ({
+  useData: (_command: string, active: boolean) => ({ data: active ? accounts : undefined }),
+  useQRCode: (options: { onScanSuccess: () => void; onSavingChange: (saving: boolean) => void }) => {
+    mocks.onScanSuccess = options.onScanSuccess; mocks.onSavingChange = options.onSavingChange;
+    return { ...mocks.qr, showQRCode: mocks.showQRCode, refreshQRCode: vi.fn() };
+  },
+}));
 
 let config: AppConfig;
 beforeEach(() => {
   vi.resetAllMocks();
+  accounts = { current_account: "Default", all_accounts: ["Default"] };
   config = { token: "", account_type: "Default", save_path: "", ja_auth_cookie: "", disabled_external_agents: ["opencode", "codex"] } as AppConfig;
   mocks.getConfig.mockImplementation(async () => structuredClone(config));
   mocks.saveConfig.mockImplementation(async (next: AppConfig) => { config = structuredClone(next); });
@@ -50,6 +59,7 @@ async function saveBasics() {
 it("gates unconfigured pages, saves basics, allows skipping login and completes into files", async () => {
   renderGate();
   await screen.findByRole("main", { name: "首次配置向导" });
+  expect(screen.queryByRole("combobox", { name: "当前账号" })).not.toBeInTheDocument();
   expect(screen.queryByText("当前页面：/video")).not.toBeInTheDocument();
   await saveBasics();
   expect(mocks.invoke).toHaveBeenCalledWith("test_token", { token: "valid-token", accountType: "Default" });
@@ -90,6 +100,32 @@ it("does not force existing accounts through setup and retries configuration rea
   fireEvent.click(await screen.findByRole("button", { name: "重试" }));
   await screen.findByText("当前页面：/video");
   expect(screen.queryByRole("main")).not.toBeInTheDocument();
+});
+
+it("hides the old workspace and lets someone return from an unfinished account without signing in", async () => {
+  config.token = "configured";
+  renderGate();
+  await screen.findByText("当前页面：/video");
+  let finish!: () => void;
+  let changing!: Promise<void>;
+  act(() => {
+    changing = runAccountTransition(() => new Promise<void>((resolve) => { finish = resolve; }), () => false, () => {});
+  });
+  expect(screen.queryByText("当前页面：/video")).not.toBeInTheDocument();
+  expect(screen.getByRole("status")).toHaveTextContent("正在切换账号");
+  config.token = "";
+  accounts = { current_account: "Study", all_accounts: ["Default", "Study"] };
+  mocks.invoke.mockImplementation(async (command: string) => {
+    if (command === "switch_account") config.token = "configured";
+  });
+  await act(async () => { finish(); await changing; });
+  await screen.findByRole("main", { name: "首次配置向导" });
+  expect(screen.getByLabelText("Canvas Token")).toHaveValue("");
+  fireEvent.mouseDown(await screen.findByRole("combobox", { name: "当前账号" }));
+  fireEvent.click(await screen.findByRole("option", { name: "Default" }));
+  await screen.findByText("当前页面：/video");
+  expect(mocks.invoke).toHaveBeenCalledWith("switch_account", { account: "Default" });
+  expect(mocks.saveConfig).not.toHaveBeenCalled();
 });
 
 it("reopens from setup with the latest saved config and exits without saving", async () => {
