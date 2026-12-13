@@ -1,4 +1,4 @@
-import G6, { Graph, GraphData } from "@antv/g6";
+import G6, { type Graph, type GraphData } from "@antv/g6";
 import { Box, CircularProgress, Typography } from "@mui/material";
 import { useEffect, useRef } from "react";
 
@@ -45,15 +45,17 @@ export default function RelationshipGraph() {
     g.get("canvas").set("localRefresh", false);
     graph.current = g;
 
-    const resize = () => g.changeSize(container.clientWidth, container.clientHeight);
+    const resize = () => {
+      if (graph.current === g) g.changeSize(container.clientWidth, container.clientHeight);
+    };
     const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(resize);
     if (observer) observer.observe(container);
     else window.addEventListener("resize", resize);
     return () => {
-      observer?.disconnect();
-      window.removeEventListener("resize", resize);
-      g.destroy();
       graph.current = null;
+      if (observer) observer.disconnect();
+      else window.removeEventListener("resize", resize);
+      g.destroy();
     };
   }, []);
 
