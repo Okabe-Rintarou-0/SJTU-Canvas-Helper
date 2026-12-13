@@ -2,15 +2,16 @@ import { Accordion, AccordionDetails, AccordionSummary, Alert, Box, Button, Card
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import FolderOpenRoundedIcon from "@mui/icons-material/FolderOpenRounded";
 import { open } from "@tauri-apps/plugin-dialog";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { appDataRequest, currentDataAccount, type DataOverview } from "../lib/app_data";
 import { displayLocalPath } from "../lib/downloads";
-import { deleteSummaryCache, readSummaryCache, type VideoSummaryCache } from "../lib/video_summary_cache";
-import { videoSummarySession } from "../lib/video_summary_session";
+import { canvasAgentSession, clearFileSummaryHistory } from "../lib/canvas_agent_session";
+import { deleteSummaryCache, readSummaryCache, videoSummaryHistory, type VideoSummaryCache } from "../lib/video_summary_cache";
 import { useAISession } from "../lib/ai_session_store";
 import { surfaceCardSx } from "../lib/styles";
-import MarkdownContent from "./markdown_content";
-import { videoSummaryMarkdownComponents } from "./video_summary_citations";
+import CanvasAgentDock from "./canvas_agent_dock";
+import { useCanvasAgentDock } from "../lib/use_canvas_agent_dock";
+import { useCourses } from "../lib/hooks";
 import VideoSummaryScope from "./video_summary_scope";
 
 function dataSize(bytes: number) {
@@ -29,10 +30,11 @@ export default function AppDataSettings({ active }: { active: boolean }) {
   const [notice, setNotice] = useState("");
   const [working, setWorking] = useState(false);
   const [action, setAction] = useState<Action>();
-  const [preview, setPreview] = useState<VideoSummaryCache>();
-  const historyMarkdownComponents = useMemo(() => videoSummaryMarkdownComponents(preview?.scopes ?? []), [preview]);
-  const summary = useAISession(videoSummarySession);
-  const blocked = working || summary.loading;
+  const dock = useCanvasAgentDock(active);
+  const { data: courses } = useCourses(dock.open);
+  const { runningIds, configuring } = useAISession(canvasAgentSession);
+  const aiBusy = !!runningIds.length || configuring || canvasAgentSession.busy();
+  const blocked = working || aiBusy;
   const currentDirectory = overview ? displayLocalPath(overview.directory) : "";
   const targetDirectory = (directory ?? currentDirectory).trim();
   const directoryChanged = targetDirectory !== currentDirectory;
@@ -52,7 +54,7 @@ export default function AppDataSettings({ active }: { active: boolean }) {
     let disposed = false;
     void refresh().catch((e) => { if (!disposed) setError(String(e)); });
     return () => { disposed = true; };
-  }, [active, refresh, summary.loading, summary.cacheEntry]);
+  }, [active, refresh, aiBusy]);
 
   const run = async (operation: () => Promise<void>) => {
     setWorking(true); setError(""); setNotice("");
@@ -61,10 +63,10 @@ export default function AppDataSettings({ active }: { active: boolean }) {
     finally { setWorking(false); }
   };
   const confirm = async () => {
-    if (!action || blocked) return;
+    if (!action || blocked || canvasAgentSession.busy()) return;
     const confirmed = action;
     setAction(undefined);
-    await run(async () => {
+    await run(() => canvasAgentSession.manageData(async () => {
       if ("directory" in confirmed) {
         const result = await appDataRequest<{ previousDirectory: string }>(account, { op: "relocate", directory: confirmed.directory });
         setDirectory(undefined);
@@ -72,17 +74,23 @@ export default function AppDataSettings({ active }: { active: boolean }) {
       } else {
         if ("entry" in confirmed) {
           if (!await deleteSummaryCache(confirmed.entry.key, account)) throw new Error("删除总结历史失败");
+          canvasAgentSession.discardSummaries(account, "video", confirmed.entry.key);
+        } else if (confirmed.category === "history") {
+          await readSummaryCache(account);
+          const results = await Promise.allSettled([
+            videoSummaryHistory.forAccount(account).clear().then(() => canvasAgentSession.discardSummaries(account, "video")),
+            clearFileSummaryHistory(account).then(() => canvasAgentSession.discardSummaries(account, "file")),
+            ...["video-subtitle-proofreads", "video-transcripts", "video-recording-topics"].map((collection) =>
+              appDataRequest(account, { op: "clear", category: "history", collection })),
+          ]);
+          const errors = results.flatMap((result) => result.status === "rejected" ? [String(result.reason)] : []);
+          if (errors.length) throw new Error(errors.join("；"));
         } else {
-          if (confirmed.category === "history") await readSummaryCache(account);
           await appDataRequest(account, { op: "clear", category: confirmed.category });
         }
-        if (("entry" in confirmed && summary.cacheEntry?.key === confirmed.entry.key) || ("category" in confirmed && confirmed.category === "history")) {
-          videoSummarySession.update({ cacheEntry: undefined, cacheNotice: "已删除保存的历史，当前会话仍可阅读" });
-        }
-        if ("category" in confirmed && (confirmed.category === "cache" || confirmed.category === "history")) videoSummarySession.clearMaterials();
         setNotice("操作已完成。");
       }
-    });
+    }));
   };
   const choose = async (backup: boolean) => {
     try {
@@ -96,7 +104,7 @@ export default function AppDataSettings({ active }: { active: boolean }) {
     } catch (e) { setError(String(e)); }
   };
 
-  return <Stack spacing={2}>
+  return <CanvasAgentDock {...dock} courses={courses} active={false}><Stack spacing={2}>
     <Card sx={surfaceCardSx}><CardContent><Stack spacing={2}>
       <Box><Typography variant="h5">应用数据</Typography>
         <Typography variant="body2" color="text.secondary">自动保存 AI 总结、精校字幕等内容与应用记录。清理缓存会保留这些内容。</Typography></Box>
@@ -119,7 +127,7 @@ export default function AppDataSettings({ active }: { active: boolean }) {
           <Button disabled={blocked} onClick={() => setAction({ category: "cache" })}>清理缓存</Button>
         </Stack>
         <Typography variant="caption" color="text.secondary">缓存占用 {dataSize(overview.categories.find((c) => c.category === "cache")?.bytes ?? 0)}。清理仅影响当前账号；目录迁移和备份包含全部账号，目标需为空文件夹。</Typography>
-        {summary.loading && <Alert severity="info">视频 AI 正在处理，请等待完成后再迁移、备份或删除数据。</Alert>}
+        {aiBusy && <Alert severity="info">AI 正在处理，请等待完成后再迁移、备份或删除数据。</Alert>}
       </>}
       <Accordion disableGutters elevation={0} sx={{ borderTop: 1, borderColor: "divider" }}>
       <AccordionSummary expandIcon={<ExpandMoreRoundedIcon />}><Typography>管理已保存的 AI 内容</Typography></AccordionSummary>
@@ -131,11 +139,11 @@ export default function AppDataSettings({ active }: { active: boolean }) {
         <Box sx={{ flex: 1, minWidth: 0 }}><Typography sx={{ overflowWrap: "anywhere" }}>{entry.title}</Typography>
           <Typography variant="caption" color="text.secondary">{entry.organization === "combined" ? "综合总结" : "逐堂总结"} · 保存于 {new Date(entry.savedAt).toLocaleString("zh-CN")} · {entry.messages.length} 条消息</Typography>
           <VideoSummaryScope scopes={entry.scopes} /></Box>
-        <Button onClick={() => setPreview(entry)}>查看</Button>
+        <Button onClick={() => dock.restoreVideoSummary(entry, account)}>在 Agents 查看</Button>
         <Button color="error" disabled={blocked} onClick={() => setAction({ entry })}>删除</Button>
       </Stack>)}
-      <Box><Button color="error" disabled={blocked || !overview?.categories.some((c) => c.category === "history" && c.files > 0)} onClick={() => setAction({ category: "history" })}>删除全部 AI 内容</Button>
-        <Typography variant="caption" display="block" color="text.secondary">删除当前账号的全部总结、转写、精校字幕等保存内容，无法撤销。</Typography></Box>
+      <Box><Button color="error" disabled={blocked || !overview} onClick={() => setAction({ category: "history" })}>删除总结和课堂资料</Button>
+        <Typography variant="caption" display="block" color="text.secondary">删除当前账号的文件总结、课堂总结、转录、精校字幕和课堂主题，无法撤销。</Typography></Box>
       </Stack></AccordionDetails></Accordion>
     </Stack></CardContent></Card>
     <Dialog open={!!action} onClose={() => setAction(undefined)} maxWidth="sm" fullWidth>
@@ -147,15 +155,5 @@ export default function AppDataSettings({ active }: { active: boolean }) {
       </Typography></DialogContent>
       <DialogActions><Button onClick={() => setAction(undefined)}>取消</Button><Button color={action && "directory" in action ? "primary" : "error"} disabled={blocked} onClick={() => void confirm()}>确认操作</Button></DialogActions>
     </Dialog>
-    <Dialog open={!!preview} onClose={() => setPreview(undefined)} fullWidth maxWidth="md">
-      <DialogTitle>{preview?.title}</DialogTitle>
-      <DialogContent><Stack spacing={2}>{preview && <VideoSummaryScope scopes={preview.scopes} />}{preview?.messages.map((message) => <Box key={message.id}>
-        <Typography variant="subtitle2">{message.role === "user" ? "你" : "AI"}</Typography>
-        <Box sx={{ typography: "body2", overflowWrap: "anywhere", "& p": { mt: 0 }, "& pre": { overflow: "auto" } }}>
-          <MarkdownContent components={historyMarkdownComponents}>{message.content}</MarkdownContent>
-        </Box>
-      </Box>)}</Stack></DialogContent>
-      <DialogActions><Button onClick={() => setPreview(undefined)}>关闭</Button></DialogActions>
-    </Dialog>
-  </Stack>;
+  </Stack></CanvasAgentDock>;
 }

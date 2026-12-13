@@ -1,29 +1,35 @@
-import type { FileAIChatMessage } from "../components/file_ai_chat_modal";
-import type { CanvasVideo } from "./model";
+import type { CanvasAgentChatMessage, CanvasVideo } from "./model";
 import { videoCourseKey } from "./video_courses";
-import { recordingKey, type VideoSession } from "./video_library";
-import { videoSummaryOptions, videoSummaryOptionsError, type VideoSummaryOptions } from "./video_summary_config";
+import { type VideoSession } from "./video_library";
 import { currentDataAccount, defineDataCollection } from "./app_data";
 import { validSummarySources, type VideoSummarySource } from "./video_summary_sources";
+import { isCourseScope, type AgentReferenceScope } from "./agent_references";
+import { isExternalAgentProvider, type ExternalAgentProvider } from "./external_agents";
 
 export interface VideoPreparedContext { sourceHash: string; text: string }
-export interface VideoChatResponse { content: string; preparedContext?: VideoPreparedContext | null }
 
 export interface VideoSummaryCache {
   key: string;
   namespace: string;
   title: string;
+  provider?: ExternalAgentProvider;
+  nativeSessionId?: string;
+  selectionKey?: string;
   scopes: VideoSession[];
   organization: string;
-  messages: FileAIChatMessage[];
+  messages: CanvasAgentChatMessage[];
   text: string;
   coverage: string;
   sources?: VideoSummarySource[];
   savedAt: string;
-  summaryOptions?: VideoSummaryOptions;
+  summaryOptions?: { prompt: string; contextTokens: number; outputTokens: number };
   preparedContext?: VideoPreparedContext;
+  canvasModelProfile?: string | null;
+  initialPrompt?: string;
   transcribeMissing?: boolean;
   generateTopics?: boolean;
+  courseId?: number | null;
+  courseScope?: AgentReferenceScope | null;
 }
 // Rebuild contexts with concise chronological OCR evidence, without processing metadata.
 const STORAGE_KEY = "video-material-summaries-v7";
@@ -37,34 +43,24 @@ function isRecording(value: unknown, depth = 0): value is CanvasVideo {
     && (v.alternatives === undefined || (depth < 2 && Array.isArray(v.alternatives) && v.alternatives.every((item) => isRecording(item, depth + 1))));
 }
 
-export function summaryCacheKey(namespace: string, scopes: VideoSession[], organization: string, options = videoSummaryOptions(), transcribeMissing = true) {
-  const groups = scopes.map((scope) => scope.videos.map((v) => `${recordingKey(v)}:${v.courseBeginTime}:${v.courseEndTime}`).sort());
-  return JSON.stringify([transcribeMissing ? "canvas-optimized-transcript-v1" : "canvas-existing-material-v1", namespace, organization, options.prompt.trim(), options.contextTokens, options.outputTokens,
-    organization === "combined" ? groups.flat().sort() : groups.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))]);
-}
-
-/** Regeneration retains the original course/account scope while adopting the current model. */
-export function withSummaryModelIdentity(namespace: string, modelIdentity: string): string {
-  const match = /^(.*)(:ppt-cleanup-v\d+=[01])$/.exec(namespace);
-  if (!match) return namespace;
-  try {
-    const parts: unknown = JSON.parse(match[1]);
-    if (!Array.isArray(parts) || parts.length !== 6) return namespace;
-    parts[5] = modelIdentity;
-    return `${JSON.stringify(parts)}${match[2]}`;
-  } catch { return namespace; }
-}
-
 export function isSummaryCache(value: unknown): value is VideoSummaryCache {
     if (!value || typeof value !== "object") return false;
     const item = value as VideoSummaryCache;
     return typeof item.key === "string" && typeof item.namespace === "string" && typeof item.text === "string" && typeof item.title === "string" && typeof item.coverage === "string" && typeof item.savedAt === "string" && ["combined", "sessions"].includes(item.organization)
-      && (item.summaryOptions === undefined || (typeof item.summaryOptions?.prompt === "string" && !videoSummaryOptionsError(item.summaryOptions)))
+      && (item.provider === undefined || (typeof item.provider === "string" && isExternalAgentProvider(item.provider)))
+      && (item.nativeSessionId === undefined || typeof item.nativeSessionId === "string")
+      && (item.selectionKey === undefined || typeof item.selectionKey === "string")
+      && (item.summaryOptions === undefined || (typeof item.summaryOptions?.prompt === "string"
+        && Number.isInteger(item.summaryOptions.contextTokens) && Number.isInteger(item.summaryOptions.outputTokens)))
       && (item.preparedContext === undefined || (typeof item.preparedContext?.sourceHash === "string" && typeof item.preparedContext?.text === "string"))
+      && (item.canvasModelProfile == null || typeof item.canvasModelProfile === "string")
+      && (item.initialPrompt === undefined || typeof item.initialPrompt === "string")
       && (item.transcribeMissing === undefined || typeof item.transcribeMissing === "boolean")
       && (item.generateTopics === undefined || typeof item.generateTopics === "boolean")
+      && (item.courseScope == null || isCourseScope(item.courseScope))
+      && (item.courseId == null || (Number.isSafeInteger(item.courseId) && item.courseId > 0))
       && (item.sources === undefined || validSummarySources(item.sources))
-      && Array.isArray(item.messages) && item.messages.every((m: FileAIChatMessage) => m && typeof m.content === "string" && typeof m.id === "string" && typeof m.createdAt === "string" && ["user", "assistant"].includes(m.role))
+      && Array.isArray(item.messages) && item.messages.every((m) => m && typeof m.content === "string" && typeof m.id === "string" && typeof m.createdAt === "string" && ["user", "assistant"].includes(m.role))
       && Array.isArray(item.scopes) && item.scopes.length > 0 && item.scopes.every((s: VideoSession) => s && typeof s.id === "string" && typeof s.title === "string" && Array.isArray(s.videos) && s.videos.length > 0 && s.videos.every((v) => isRecording(v)));
 }
 
@@ -85,9 +81,14 @@ export function summaryAccount(namespace: string): string | undefined {
   if (typeof account === "string") return account;
 }
 
-export function summaryCourseKey(namespace: string): string | undefined {
+export function summaryCourseIds(namespace: string) {
   const [, canvasId, teachingClassId] = summaryNamespaceParts(namespace) ?? [];
-  return videoCourseKey(typeof canvasId === "number" ? canvasId : undefined, typeof teachingClassId === "number" ? teachingClassId : undefined);
+  return { canvasId: typeof canvasId === "number" ? canvasId : undefined, teachingClassId: typeof teachingClassId === "number" ? teachingClassId : undefined };
+}
+
+export function summaryCourseKey(namespace: string): string | undefined {
+  const { canvasId, teachingClassId } = summaryCourseIds(namespace);
+  return videoCourseKey(canvasId, teachingClassId);
 }
 
 const migrations = new Map<string, Promise<void>>();

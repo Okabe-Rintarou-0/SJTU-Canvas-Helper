@@ -13,12 +13,11 @@ mod canvas_session;
 pub mod constants;
 mod debug;
 mod file_parser;
-pub mod jbox;
+pub(crate) mod jbox;
 mod llm;
 pub mod video;
 mod video_auth;
 pub mod zhiyuan_import;
-pub mod video_library;
 mod transcription;
 pub mod subtitle_proofread;
 

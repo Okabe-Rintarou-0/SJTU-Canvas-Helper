@@ -1,18 +1,29 @@
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::process;
 
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+static OFFICE_CONVERSION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+use axum::{
+    body::Body,
+    extract::{OriginalUri, Path as RoutePath, State},
+    http::{HeaderMap, Response, StatusCode},
+    routing::get,
+    Router,
+};
 use dirs::config_dir;
 use error::{AppError, Result};
 use futures::StreamExt;
-use reqwest::{header::TE, StatusCode};
 use rust_xlsxwriter::Workbook;
-use std::convert::Infallible;
 use std::{
     fs,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 use tauri::{Emitter, Runtime, Window};
@@ -20,8 +31,6 @@ use tokio::{io::AsyncReadExt, process::Command as TokioCommand};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 use crate::utils::download as outputs;
-use warp::filters::query::raw as query_raw;
-use warp::{hyper::Response, Filter};
 
 use crate::{
     client::{
@@ -34,17 +43,106 @@ use crate::{
 };
 
 use super::{
-    constants::{COURSES_CACHE_KEY, RELATIONSHIP_CACHE_KEY},
+    constants::{COURSES_CACHE_KEY, ME_CACHE_KEY, RELATIONSHIP_CACHE_KEY},
     App,
 };
 
 const MY_CANVAS_FILES_FOLDER_NAME: &str = "我的Canvas文件";
+
+fn normalized_open_path(path: &Path) -> String {
+    let normalized =
+        fs::canonicalize(path).unwrap_or_else(|_| path.components().collect::<PathBuf>());
+    let display = outputs::display_path(&normalized);
+    #[cfg(target_os = "windows")]
+    let display = display.replace('/', "\\");
+    display
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn normalizes_windows_paths_for_the_shell() {
+    for (path, expected) in [
+        ("D:/Canvas/课程, 作业 (1)/", r"D:\Canvas\课程, 作业 (1)"),
+        (r"D:\Canvas\课件\", r"D:\Canvas\课件"),
+        (r"D:\", r"D:\"),
+        (r"\\?\D:\Canvas\课件\", r"D:\Canvas\课件"),
+    ] {
+        assert_eq!(normalized_open_path(Path::new(path)), expected);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn shell_reveal_path(path: &Path) -> String {
+    outputs::display_path(path).replace('/', "\\")
+}
+
+#[cfg(target_os = "windows")]
+fn select_in_file_manager(path: &Path) -> bool {
+    use std::ptr::null;
+    use windows_sys::Win32::{
+        System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED},
+        UI::Shell::{ILCreateFromPathW, SHOpenFolderAndSelectItems},
+    };
+    let path: Vec<_> = shell_reveal_path(path).encode_utf16().chain([0]).collect();
+    // This runs on a blocking thread. Balance COM initialization and release
+    // the shell item ID list after Explorer has received the request.
+    unsafe {
+        if CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) < 0 {
+            return false;
+        }
+        let item = ILCreateFromPathW(path.as_ptr());
+        let selected = !item.is_null() && SHOpenFolderAndSelectItems(item, 0, null(), 0) >= 0;
+        if !item.is_null() {
+            CoTaskMemFree(item.cast());
+        }
+        CoUninitialize();
+        selected
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn select_in_file_manager(path: &Path) -> bool {
+    Command::new("open").arg("-R").arg(path).status().is_ok_and(|status| status.success())
+}
+
+#[cfg(target_os = "linux")]
+fn select_in_file_manager(path: &Path) -> bool {
+    let Ok(url) = tauri::Url::from_file_path(path) else { return false };
+    Command::new("gdbus")
+        .args(["call", "--session", "--timeout", "3", "--dest", "org.freedesktop.FileManager1",
+            "--object-path", "/org/freedesktop/FileManager1", "--method", "org.freedesktop.FileManager1.ShowItems"])
+        .arg(format!("['{}']", url.as_str().replace('\\', "\\\\").replace('\'', "\\'")))
+        .arg("''")
+        .output().is_ok_and(|output| output.status.success())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+fn select_in_file_manager(_path: &Path) -> bool {
+    false
+}
+
+fn reveal_parent(path: &Path) -> &Path {
+    path.parent().unwrap_or(path)
+}
+
+#[cfg(test)]
+#[test]
+fn reveal_falls_back_to_the_containing_directory() {
+    #[cfg(target_os = "windows")]
+    assert_eq!(shell_reveal_path(Path::new(r"\\?\UNC\server\课程\讲义.pdf")), r"\\server\课程\讲义.pdf");
+    let parent = std::env::temp_dir();
+    let missing = parent.join("不存在的讲义.pdf");
+    assert_eq!(reveal_parent(&missing), parent);
+}
 
 fn canvas_stream_host(host: &str) -> bool {
     host == "live.sjtu.edu.cn" || host.strip_prefix("mss")
         .and_then(|rest| rest.strip_suffix(".sjtu.edu.cn"))
         .is_some_and(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
 }
+
+static PLAYLIST_URI_ATTRIBUTE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r#"URI="([^"]+)""#).unwrap());
 
 fn rewrite_live_playlist(playlist: &str, upstream: &str, proxy_origin: &str) -> String {
     let Ok(base) = tauri::Url::parse(upstream) else { return playlist.to_string(); };
@@ -55,46 +153,47 @@ fn rewrite_live_playlist(playlist: &str, upstream: &str, proxy_origin: &str) -> 
         format!("{proxy_origin}/canvas-stream/{host}{}{}", url.path(),
             url.query().map(|query| format!("?{query}")).unwrap_or_default())
     };
-    let uri_attribute = regex::Regex::new(r#"URI="([^"]+)""#).unwrap();
     playlist.lines().map(|line| {
         if line.starts_with('#') {
-            uri_attribute.replace_all(line, |captures: &regex::Captures| format!("URI=\"{}\"", rewrite(&captures[1]))).into_owned()
+            PLAYLIST_URI_ATTRIBUTE.replace_all(line, |captures: &regex::Captures| format!("URI=\"{}\"", rewrite(&captures[1]))).into_owned()
         } else if line.trim().is_empty() { line.to_string() }
         else { rewrite(line.trim()) }
     }).collect::<Vec<_>>().join("\n") + "\n"
 }
 
-async fn proxy_video_request(
-    upstream_base: &str,
+#[derive(Clone)]
+struct VideoProxy {
+    client: reqwest::Client,
+    origin: String,
+}
+
+#[derive(Clone, Copy)]
+struct VideoUpstream<'a> {
+    base: &'a str,
     referer: &'static str,
     origin: &'static str,
-    tail: warp::path::Tail,
-    query: String,
-    headers: warp::http::HeaderMap,
-    hls_proxy_origin: Option<String>,
-) -> std::result::Result<Response<warp::hyper::Body>, Infallible> {
-    let range_value = headers
-        .get("Range")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .to_string();
+}
 
-    let mut url = format!("{upstream_base}/{}", tail.as_str());
-    if !query.is_empty() {
+async fn proxy_video_request(
+    client: &reqwest::Client,
+    upstream: VideoUpstream<'_>,
+    path: &str,
+    query: Option<&str>,
+    headers: HeaderMap,
+    playlist_proxy_origin: Option<&str>,
+) -> Response<Body> {
+    let mut url = format!("{}/{}", upstream.base, path);
+    if let Some(query) = query {
         url.push('?');
-        url.push_str(&query);
+        url.push_str(query);
     }
 
-    let client = reqwest::Client::new();
     let mut request = client
         .get(&url)
-        .header("Referer", referer)
-        .header("Origin", origin)
+        .header("Referer", upstream.referer)
+        .header("Origin", upstream.origin)
         .header("Accept-Encoding", "identity");
-    if !range_value.is_empty() {
-        request = request.header("Range", range_value);
-    }
-    for name in ["If-Range", "Accept", "User-Agent"] {
+    for name in ["Range", "If-Range", "Accept", "User-Agent"] {
         if let Some(value) = headers.get(name) {
             request = request.header(name, value.as_bytes());
         }
@@ -103,55 +202,110 @@ async fn proxy_video_request(
     match request.send().await {
         Ok(response) => {
             let status = response.status();
-            if status.is_success() && tail.as_str().ends_with(".m3u8") {
-                if let Some(proxy_origin) = hls_proxy_origin {
-                    return match response.text().await {
-                        Ok(playlist) => Ok(Response::builder().status(status)
-                            .header("Content-Type", "application/vnd.apple.mpegurl")
-                            .header("Cache-Control", "no-store")
-                            .header("Access-Control-Allow-Origin", "*")
-                            .body(rewrite_live_playlist(&playlist, &url, &proxy_origin).into()).unwrap()),
-                        Err(_) => Ok(Response::builder().status(StatusCode::BAD_GATEWAY)
-                            .header("Access-Control-Allow-Origin", "*")
-                            .body("Failed to read live playlist".into()).unwrap()),
-                    };
-                }
+            if let Some(proxy_origin) = playlist_proxy_origin.filter(|_| {
+                status.is_success() && path.ends_with(".m3u8")
+            }) {
+                return match response.text().await {
+                    Ok(playlist) => Response::builder()
+                        .status(status.as_u16())
+                        .header("Content-Type", "application/vnd.apple.mpegurl")
+                        .header("Cache-Control", "no-store")
+                        .header("Access-Control-Allow-Origin", "*")
+                        .body(Body::from(rewrite_live_playlist(&playlist, &url, proxy_origin)))
+                        .unwrap(),
+                    Err(_) => proxy_error(StatusCode::BAD_GATEWAY, "Failed to read live playlist"),
+                };
             }
-            let mut builder = Response::builder().status(status);
+            let mut builder = Response::builder().status(status.as_u16());
             for (key, value) in response.headers() {
-                if key.as_str() != TE.as_str()
-                    && !matches!(
-                        key.as_str(),
-                        "connection"
-                            | "keep-alive"
-                            | "proxy-authenticate"
-                            | "proxy-authorization"
-                            | "trailer"
-                            | "transfer-encoding"
-                            | "upgrade"
-                            | "access-control-allow-origin"
-                            | "access-control-expose-headers"
-                    )
-                {
-                    builder = builder.header(key, value);
+                if !matches!(
+                    key.as_str(),
+                    "te"
+                        | "connection"
+                        | "keep-alive"
+                        | "proxy-authenticate"
+                        | "proxy-authorization"
+                        | "trailer"
+                        | "transfer-encoding"
+                        | "upgrade"
+                        | "access-control-allow-origin"
+                        | "access-control-expose-headers"
+                ) {
+                    builder = builder.header(key.as_str(), value.as_bytes());
                 }
             }
-            builder = builder.header("Access-Control-Allow-Origin", "*").header(
-                "Access-Control-Expose-Headers",
-                "Accept-Ranges, Content-Length, Content-Range, Content-Type, ETag, Last-Modified",
-            );
-            let stream = response
-                .bytes_stream()
-                .map(|chunk| chunk.map_err(std::io::Error::other));
-            let body = warp::hyper::Body::wrap_stream(stream);
-            Ok(builder.body(body).unwrap())
+            builder
+                .header("Access-Control-Allow-Origin", "*")
+                .header(
+                    "Access-Control-Expose-Headers",
+                    "Accept-Ranges, Content-Length, Content-Range, Content-Type, ETag, Last-Modified",
+                )
+                .body(Body::from_stream(response.bytes_stream()))
+                .unwrap()
         }
-        Err(error) => Ok(Response::builder()
-            .status(StatusCode::INTERNAL_SERVER_ERROR)
-            .header("Access-Control-Allow-Origin", "*")
-            .body(if hls_proxy_origin.is_some() { "Error connecting to live media".to_string() } else { format!("Error downloading video: {error}") }.into())
-            .unwrap()),
+        Err(error) => {
+            let message = if playlist_proxy_origin.is_some() {
+                "Error connecting to live media".to_string()
+            } else {
+                format!("Error downloading video: {error}")
+            };
+            proxy_error(StatusCode::INTERNAL_SERVER_ERROR, message)
+        }
     }
+}
+
+fn proxy_error(status: StatusCode, message: impl Into<Body>) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .header("Access-Control-Allow-Origin", "*")
+        .body(message.into())
+        .unwrap()
+}
+
+fn video_proxy_routes(state: VideoProxy) -> Router {
+    const COURSES: &str = "https://courses.sjtu.edu.cn";
+    const VIDEO: &str = "https://v.sjtu.edu.cn";
+    const VIDEO_REFERER: &str = "https://v.sjtu.edu.cn/";
+    let upstreams = [
+        ("/vod", VideoUpstream { base: "https://live.sjtu.edu.cn/vod", referer: COURSES, origin: COURSES }),
+        ("/canvas-vod", VideoUpstream { base: "https://videos.sjtu.edu.cn/vod", referer: VIDEO_REFERER, origin: VIDEO }),
+        ("/legacy-vod", VideoUpstream { base: "https://videos.sjtu.edu.cn/vod", referer: "https://courses.sjtu.edu.cn/", origin: COURSES }),
+        ("/canvas-live", VideoUpstream { base: "https://live.sjtu.edu.cn", referer: VIDEO_REFERER, origin: VIDEO }),
+    ];
+
+    let mut routes = Router::new().route("/ready", get(|| async { StatusCode::OK }));
+    for (prefix, upstream) in upstreams {
+        let proxy = get(move |State(state): State<VideoProxy>, OriginalUri(uri): OriginalUri, headers: HeaderMap| async move {
+            // Preserve the upstream URL's encoded path and query as sent by the player.
+            let suffix = uri.path().strip_prefix(prefix).unwrap_or_default();
+            let path = suffix.strip_prefix('/').unwrap_or(suffix);
+            proxy_video_request(&state.client, upstream, path, uri.query(), headers, None).await
+        });
+        routes = routes
+            .route(prefix, proxy.clone())
+            .route(&format!("{prefix}/"), proxy.clone())
+            .route(&format!("{prefix}/{{*path}}"), proxy);
+    }
+
+    #[derive(serde::Deserialize)]
+    struct StreamHost {
+        host: String,
+    }
+
+    let stream = get(|State(state): State<VideoProxy>, RoutePath(StreamHost { host }): RoutePath<StreamHost>, OriginalUri(uri): OriginalUri, headers: HeaderMap| async move {
+        if !canvas_stream_host(&host) {
+            return proxy_error(StatusCode::BAD_REQUEST, "Unsupported live media host");
+        }
+        let path = uri.path().splitn(4, '/').nth(3).unwrap_or_default();
+        let base = format!("https://{host}");
+        let upstream = VideoUpstream { base: &base, referer: VIDEO_REFERER, origin: VIDEO };
+        proxy_video_request(&state.client, upstream, path, uri.query(), headers, Some(&state.origin)).await
+    });
+    routes
+        .route("/canvas-stream/{host}", stream.clone())
+        .route("/canvas-stream/{host}/", stream.clone())
+        .route("/canvas-stream/{host}/{*path}", stream)
+        .with_state(state)
 }
 
 impl App {
@@ -270,19 +424,24 @@ impl App {
         }
         let config_path = App::get_config_path(account);
         let config = App::read_config_from_file(&config_path)?;
+        let _agent_account = crate::external_agent::ACCOUNT_CHANGE.write().await;
+        crate::external_agent::close_all().await;
         crate::diagnostics::protect_config(&config);
         let base_url = Self::get_base_url(&config.account_type);
         self.client.set_base_url(base_url).await;
         self.client.configure_video_auth(&config.token, &config.ja_auth_cookie, true).await;
         Self::apply_llm_config(&config, &self.client).await?;
         self.client.set_debug_mode(config.debug_mode);
-        *self.config.write().await = config;
+        {
+            let mut current = self.config.write().await;
+            self.invalidate_cache()?;
+            *current = config;
+        }
 
         let mut account_info = App::read_account_info()?;
         account_info.current_account = account.clone();
         App::save_account_info(&account_info)?;
         *self.current_account.write().await = account.clone();
-        self.invalidate_cache()?;
         // Restart MCP server if enabled (token may have changed)
         if self.config.read().await.mcp_enabled {
             self.restart_mcp().await?;
@@ -333,17 +492,46 @@ impl App {
     }
 
     pub async fn init(&self) -> Result<()> {
-        let mut config = self.get_config().await;
+        let config = self.get_config().await;
         self.client.configure_video_auth(&config.token, &config.ja_auth_cookie, false).await;
         let cookies = &config.video_cookies;
         if !cookies.is_empty() {
             tracing::info!("Restoring saved video login");
             self.client.init_cookie(cookies);
-            if let Ok(Some(consumer_key)) = self.client.get_oauth_consumer_key().await {
-                config.oauth_consumer_key = consumer_key;
-                self.save_config(config).await?;
-            }
         }
+        Ok(())
+    }
+
+    pub async fn refresh_video_oauth_key(&self) -> Result<()> {
+        let (account, initial) = {
+            let _account_change = crate::external_agent::ACCOUNT_CHANGE.read().await;
+            (self.current_account.read().await.clone(), self.get_config().await)
+        };
+        if initial.video_cookies.is_empty() {
+            return Ok(());
+        }
+        let Some(key) = self.client.get_oauth_consumer_key().await? else {
+            return Ok(());
+        };
+
+        // Serialize the write with settings changes and merge only the refreshed key.
+        let _account_change = crate::external_agent::ACCOUNT_CHANGE.write().await;
+        if *self.current_account.read().await != account {
+            return Ok(());
+        }
+        let mut config = self.config.write().await;
+        if config.account_type != initial.account_type
+            || config.video_cookies != initial.video_cookies
+            || config.ja_auth_cookie != initial.ja_auth_cookie
+            || config.oauth_consumer_key != initial.oauth_consumer_key
+            || config.oauth_consumer_key == key
+        {
+            return Ok(());
+        }
+        let mut refreshed = config.clone();
+        refreshed.oauth_consumer_key = key;
+        tokio::fs::write(App::get_config_path(&account), serde_json::to_vec(&refreshed)?).await?;
+        *config = refreshed;
         Ok(())
     }
 
@@ -374,99 +562,22 @@ impl App {
         }
         let proxy_port = self.config.read().await.proxy_port;
 
-        // Proxy Endpoint: /vod/*
-        let legacy_video_proxy = warp::get()
-            .and(warp::path("vod").and(warp::path::tail()))
-            .and(query_raw().or(warp::any().map(|| "".to_string())).unify())
-            .and(warp::header::headers_cloned())
-            .and_then(|tail, query, headers| {
-                proxy_video_request(
-                    "https://live.sjtu.edu.cn/vod",
-                    "https://courses.sjtu.edu.cn",
-                    "https://courses.sjtu.edu.cn",
-                    tail,
-                    query,
-                    headers,
-                    None,
-                )
-            });
-        let canvas_video_proxy = warp::get()
-            .and(warp::path("canvas-vod").and(warp::path::tail()))
-            .and(query_raw().or(warp::any().map(|| "".to_string())).unify())
-            .and(warp::header::headers_cloned())
-            .and_then(|tail, query, headers| {
-                proxy_video_request(
-                    "https://videos.sjtu.edu.cn/vod",
-                    "https://v.sjtu.edu.cn/",
-                    "https://v.sjtu.edu.cn",
-                    tail,
-                    query,
-                    headers,
-                    None,
-                )
-            });
-        let legacy_canvas_video_proxy = warp::get()
-            .and(warp::path("legacy-vod").and(warp::path::tail()))
-            .and(query_raw().or(warp::any().map(|| "".to_string())).unify())
-            .and(warp::header::headers_cloned())
-            .and_then(|tail, query, headers| {
-                proxy_video_request(
-                    "https://videos.sjtu.edu.cn/vod",
-                    "https://courses.sjtu.edu.cn/",
-                    "https://courses.sjtu.edu.cn",
-                    tail,
-                    query,
-                    headers,
-                    None,
-                )
-            });
-        let canvas_live_proxy = warp::get()
-            .and(warp::path("canvas-live").and(warp::path::tail()))
-            .and(query_raw().or(warp::any().map(|| "".to_string())).unify())
-            .and(warp::header::headers_cloned())
-            .and_then(|tail, query, headers| {
-                proxy_video_request(
-                    "https://live.sjtu.edu.cn",
-                    "https://v.sjtu.edu.cn/",
-                    "https://v.sjtu.edu.cn",
-                    tail,
-                    query,
-                    headers,
-                    None,
-                )
-            });
-        let canvas_stream_proxy = warp::get()
-            .and(warp::path("canvas-stream"))
-            .and(warp::path::param::<String>())
-            .and(warp::path::tail())
-            .and(query_raw().or(warp::any().map(|| "".to_string())).unify())
-            .and(warp::header::headers_cloned())
-            .and_then(move |host: String, tail, query, headers| async move {
-                if !canvas_stream_host(&host) {
-                    return Ok::<_, Infallible>(Response::builder().status(StatusCode::BAD_REQUEST)
-                        .header("Access-Control-Allow-Origin", "*").body("Unsupported live media host".into()).unwrap());
-                }
-                proxy_video_request(&format!("https://{host}"), "https://v.sjtu.edu.cn/",
-                    "https://v.sjtu.edu.cn", tail, query, headers,
-                    Some(format!("http://localhost:{proxy_port}"))).await
-            });
-        // Ready Check Endpoint: /ready
-        let ready_check = warp::path!("ready").map(|| Response::builder().body(""));
-
-        let routes = legacy_video_proxy
-            .or(legacy_canvas_video_proxy)
-            .or(canvas_video_proxy)
-            .or(canvas_live_proxy)
-            .or(canvas_stream_proxy)
-            .or(ready_check);
-        let (_, server) = warp::serve(routes).try_bind_ephemeral(([127, 0, 0, 1], proxy_port))
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, proxy_port)).await
             .map_err(|error| {
                 tracing::warn!(proxy_port, error = ?error, "Could not bind playback proxy");
                 AppError::VideoDownloadError(format!(
                     "播放代理无法绑定 127.0.0.1:{proxy_port}：{error}。端口可能被其他程序绑定（包括未监听的连接），或被系统限制；请前往「设置 → 高级与实验 → 播放代理端口」更换端口，保存后返回重试"
                 ))
             })?;
-        *proxy_handle = Some(tokio::spawn(server));
+        let routes = video_proxy_routes(VideoProxy {
+            client: reqwest::Client::builder().build()?,
+            origin: format!("http://localhost:{proxy_port}"),
+        });
+        *proxy_handle = Some(tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, routes).await {
+                tracing::warn!(%error, "Playback proxy stopped");
+            }
+        }));
         let ready = self.wait_proxy_ready(proxy_port).await;
         if !matches!(ready, Ok(true)) {
             if let Some(handle) = proxy_handle.take() { handle.abort(); }
@@ -514,7 +625,7 @@ impl App {
         Ok(config)
     }
 
-    fn get_config_path(account: &Account) -> String {
+    pub(super) fn get_config_path(account: &Account) -> String {
         let config_dir = App::config_dir().unwrap();
         let mut config_file_name = "sjtu_canvas_helper_config".to_owned();
         if let Account::Custom(name) = account {
@@ -528,11 +639,14 @@ impl App {
         self.config.read().await.clone()
     }
 
-    async fn update_runtime_config(&self, config: AppConfig) -> AppConfig {
+    async fn update_runtime_config(&self, config: AppConfig) -> Result<AppConfig> {
         // Use the same lock order as startup so it cannot reuse a listener on the old port.
         let mut proxy_handle = self.handle.write().await;
         let mut current = self.config.write().await;
         let port_changed = current.proxy_port != config.proxy_port;
+        if current.token != config.token || current.account_type != config.account_type {
+            self.invalidate_cache()?;
+        }
         let previous = std::mem::replace(&mut *current, config);
         drop(current);
         if port_changed {
@@ -542,7 +656,7 @@ impl App {
                 let _ = handle.await;
             }
         }
-        previous
+        Ok(previous)
     }
 
     pub async fn get_raw_config(&self) -> Result<String> {
@@ -611,19 +725,18 @@ impl App {
     pub async fn list_external_module_items(&self, course_id: i64) -> Result<Vec<ModuleItem>> {
         let token = self.config.read().await.token.clone();
         let modules = self.client.list_modules(course_id, &token).await?;
-        let mut ret = vec![];
-        for module in modules {
-            let items = self
-                .client
-                .list_module_items(course_id, module.id, &token)
-                .await?;
-            for item in items {
-                if item.type_ == ModuleItemType::ExternalUrl {
-                    ret.push(item);
-                }
-            }
+        let token = &token;
+        let mut requests = futures::stream::iter(modules.into_iter().enumerate().map(|(index, module)| async move {
+            self.client.list_module_items(course_id, module.id, token).await.map(|items| (index, items))
+        })).buffer_unordered(6);
+        let mut results = Vec::new();
+        while let Some(result) = requests.next().await {
+            results.push(result?);
         }
-        Ok(ret)
+        results.sort_unstable_by_key(|(index, _)| *index);
+        Ok(results.into_iter().flat_map(|(_, items)| items)
+            .filter(|item| item.type_ == ModuleItemType::ExternalUrl)
+            .collect())
     }
 
     pub async fn update_grade(
@@ -749,7 +862,13 @@ impl App {
     }
 
     pub async fn get_me(&self) -> Result<User> {
-        self.client.get_me(&self.config.read().await.token).await
+        let config = self.config.read().await;
+        if let Some(user) = self.cache.get(ME_CACHE_KEY)? {
+            return Ok(user);
+        }
+        let user = self.client.get_me(&config.token).await?;
+        self.cache.set(ME_CACHE_KEY, &user)?;
+        Ok(user)
     }
 
     pub async fn list_discussion_topics(&self, course_id: i64) -> Result<Vec<DiscussionTopic>> {
@@ -773,11 +892,36 @@ impl App {
         self.client.list_course_files(course_id, &token).await
     }
 
+    pub(crate) async fn get_reference_file(&self, file_id: i64, course_id: Option<i64>) -> Result<File> {
+        let token = self.config.read().await.token.clone();
+        self.client.get_reference_file(file_id, course_id, &token).await
+    }
+
+    pub(crate) async fn get_reference_module_file(&self, item_id: i64, course_id: Option<i64>) -> Result<File> {
+        let invalid = || AppError::AgentReference("当前课程中没有可读取的外部 PDF 或 DOCX 文件".to_owned());
+        let course_id = course_id.ok_or_else(invalid)?;
+        let item = self.list_external_module_items(course_id).await?.into_iter()
+            .find(|item| item.id == item_id).ok_or_else(invalid)?;
+        let url = item.external_url.ok_or_else(invalid)?;
+        let parsed = reqwest::Url::parse(&url).map_err(|_| invalid())?;
+        let name = parsed.path_segments().and_then(|mut segments| segments.next_back()).ok_or_else(invalid)?;
+        let name = urlencoding::decode(name).map_err(|_| invalid())?.into_owned();
+        if !matches!(parsed.scheme(), "https" | "http") || !name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("pdf") || ext.eq_ignore_ascii_case("docx")) {
+            return Err(invalid());
+        }
+        Ok(File { id: item.id, display_name: name.clone(), filename: name, url, ..Default::default() })
+    }
+
     pub async fn get_file_preview_session_url(&self, file_id: i64) -> Result<String> {
         let token = self.config.read().await.token.clone();
         self.client
             .get_file_preview_session_url(file_id, &token)
             .await
+    }
+
+    pub async fn get_file_preview_url(&self, file_id: i64) -> Result<String> {
+        let token = self.config.read().await.token.clone();
+        self.client.get_file_preview_url(file_id, &token).await
     }
 
     pub async fn list_course_images(&self, course_id: i64) -> Result<Vec<File>> {
@@ -881,112 +1025,9 @@ impl App {
         Ok(())
     }
 
-    pub async fn download_course_file<F: Fn(ProgressPayload) + Send>(
-        &self,
-        file: &File,
-        course: &Course,
-        folder_path: &str,
-        progress_handler: F,
-    ) -> Result<()> {
-        let output = self.download_output().await?;
-        let guard = self.config.read().await;
-        let token = &guard.token.clone();
-        let save_path = outputs::directory(Path::new(&guard.save_path), "file", Some(&course.into()))?
-            .join(outputs::relative_path(folder_path)?);
-        let save_path = save_path.to_str().unwrap_or_default();
-        App::ensure_directory(save_path);
-        tracing::info!("Starting course file download");
-        self.client
-            .download_file(file, token, save_path, progress_handler)
-            .await?;
-        output.register(&Path::new(save_path).join(outputs::safe_name(&file.display_name))).await?;
-        Ok(())
-    }
-
-    pub async fn download_my_file<F: Fn(ProgressPayload) + Send>(
-        &self,
-        file: &File,
-        folder_path: &str,
-        progress_handler: F,
-    ) -> Result<()> {
-        let output = self.download_output().await?;
-        let guard = self.config.read().await;
-        let token = &guard.token.clone();
-        let save_path = Path::new(&guard.save_path)
-            .join(MY_CANVAS_FILES_FOLDER_NAME)
-            .join(outputs::relative_path(folder_path)?);
-        let save_path = save_path.to_str().unwrap_or_default();
-        App::ensure_directory(save_path);
-        tracing::info!("Starting personal file download");
-        self.client
-            .download_file(file, token, save_path, progress_handler)
-            .await?;
-        output.register(&Path::new(save_path).join(outputs::safe_name(&file.display_name))).await?;
-        Ok(())
-    }
-
-    pub async fn download_course_file_as_pdf(
-        &self,
-        file: &File,
-        course: &Course,
-        folder_path: &str,
-    ) -> Result<()> {
-        let output = self.download_output().await?;
-        let (pdf_name, pdf_content) = self.convert_office_file_to_pdf(file).await?;
-        let save_path = outputs::directory(Path::new(&self.config.read().await.save_path), "file", Some(&course.into()))?
-            .join(outputs::relative_path(folder_path)?);
-        fs::create_dir_all(&save_path)?;
-        let path = save_path.join(outputs::safe_name(&pdf_name));
-        fs::write(&path, pdf_content)?;
-        output.register(&path).await?;
-        Ok(())
-    }
-
-    pub async fn download_my_file_as_pdf(&self, file: &File, folder_path: &str) -> Result<()> {
-        let output = self.download_output().await?;
-        let (pdf_name, pdf_content) = self.convert_office_file_to_pdf(file).await?;
-        let save_path = Path::new(&self.config.read().await.save_path)
-            .join(MY_CANVAS_FILES_FOLDER_NAME)
-            .join(outputs::relative_path(folder_path)?);
-        fs::create_dir_all(&save_path)?;
-        let path = save_path.join(outputs::safe_name(&pdf_name));
-        fs::write(&path, pdf_content)?;
-        output.register(&path).await?;
-        Ok(())
-    }
-
-    pub async fn sync_course_files(&self, course: &Course) -> Result<Vec<File>> {
-        let guard = self.config.read().await;
-        let save_dir = guard.save_path.clone();
-        let token = guard.token.clone();
-        self.client
-            .sync_course_files(course, &save_dir, &token)
-            .await
-    }
-
     pub async fn open_file(&self, name: &str, kind: &str, course: Option<&outputs::DownloadCourse>) -> Result<()> {
         let save_path = &self.config.read().await.save_path;
         let path = outputs::existing_file(Path::new(save_path), name, kind, course);
-        self.open_path(path.to_str().unwrap_or_default())
-    }
-
-    pub async fn open_course_file(
-        &self,
-        name: &str,
-        course: &Course,
-        folder_path: &str,
-    ) -> Result<()> {
-        let save_path = &self.config.read().await.save_path;
-        let path = outputs::course_file_path(Path::new(save_path), course, folder_path, name)?;
-        self.open_path(path.to_str().unwrap_or_default())
-    }
-
-    pub async fn open_my_file(&self, name: &str, folder_path: &str) -> Result<()> {
-        let save_path = &self.config.read().await.save_path;
-        let path = Path::new(save_path)
-            .join(MY_CANVAS_FILES_FOLDER_NAME)
-            .join(outputs::relative_path(folder_path)?)
-            .join(outputs::safe_name(name));
         self.open_path(path.to_str().unwrap_or_default())
     }
 
@@ -1000,17 +1041,56 @@ impl App {
         self.open_path(path)
     }
 
+    pub async fn reveal_local_path(&self, path: &str) -> Result<()> {
+        let local = PathBuf::from(path);
+        if !local.is_absolute() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "请选择本地文件或目录的绝对路径").into());
+        }
+        let (selected, local) = tokio::task::spawn_blocking(move || {
+            (local.exists() && select_in_file_manager(&local), local)
+        }).await?;
+        if selected {
+            return Ok(());
+        }
+        self.open_local_path(&outputs::display_path(reveal_parent(&local)))
+    }
+
     fn open_path(&self, path: &str) -> Result<()> {
-        let path = outputs::display_path(Path::new(path));
+        let path = normalized_open_path(Path::new(path));
         #[cfg(target_os = "macos")]
-        let _ = std::process::Command::new("open").arg(&path).output()?;
+        let mut child = TokioCommand::new("open").arg(&path).spawn()?;
 
         #[cfg(target_os = "linux")]
-        let _ = std::process::Command::new("xdg-open").arg(&path).output()?;
+        let mut child = TokioCommand::new("xdg-open").arg(&path).spawn()?;
 
         #[cfg(target_os = "windows")]
-        let _ = std::process::Command::new("explorer").arg(&path).output()?;
+        {
+            use std::ptr::{null, null_mut};
+            use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 
+            let operation: Vec<_> = "open".encode_utf16().chain([0]).collect();
+            let path: Vec<_> = path.encode_utf16().chain([0]).collect();
+            // The operation and path are NUL-terminated UTF-16 buffers valid for the call.
+            let result = unsafe {
+                ShellExecuteW(
+                    null_mut(),
+                    operation.as_ptr(),
+                    path.as_ptr(),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                )
+            } as isize;
+            if result <= 32 {
+                return Err(std::io::Error::other(format!(
+                    "无法打开本地文件或目录（ShellExecuteW 返回 {result}）"
+                ))
+                .into());
+            }
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        tokio::spawn(async move { let _ = child.wait().await; });
         Ok(())
     }
 
@@ -1132,21 +1212,24 @@ impl App {
         if config.proxy_port == 0 {
             return Err(AppError::VideoDownloadError("播放代理端口必须为 1–65535 之间的整数，请前往「设置 → 高级与实验 → 播放代理端口」修改".into()));
         }
-        crate::model::VideoSummaryOptions { prompt: config.video_summary_prompt.clone(),
-            context_tokens: config.video_summary_context_tokens, output_tokens: config.video_summary_output_tokens }.validate()?;
+        let _agent_account = crate::external_agent::ACCOUNT_CHANGE.write().await;
+        let agent_account_changed = {
+            let previous = self.config.read().await;
+            previous.account_type != config.account_type || previous.token != config.token
+        };
+        if agent_account_changed {
+            crate::external_agent::close_all().await;
+        }
         crate::diagnostics::protect_config(&config);
         let account = self.current_account.read().await.clone();
         let config_path = App::get_config_path(&account);
         fs::write(&config_path, serde_json::to_vec(&config).unwrap())?;
         let base_url = Self::get_base_url(&config.account_type);
         let base_changed = self.client.set_base_url(base_url).await;
-        if base_changed {
-            self.invalidate_cache()?;
-        }
         Self::apply_llm_config(&config, &self.client).await?;
         self.client.set_debug_mode(config.debug_mode);
         self.client.configure_video_auth(&config.token, &config.ja_auth_cookie, base_changed).await;
-        let was_enabled = self.update_runtime_config(config).await.mcp_enabled;
+        let was_enabled = self.update_runtime_config(config).await?.mcp_enabled;
         let is_enabled = self.config.read().await.mcp_enabled;
         if was_enabled != is_enabled {
             if is_enabled {
@@ -1176,36 +1259,16 @@ impl App {
         self.client.llm_snapshot().await
     }
 
-    pub async fn explain_file(&self, file: &File) -> Result<String> {
-        self.client.explain_file(file).await
-    }
-
-    pub async fn chat_with_file(&self, file: &File, messages: &[LLMChatMessage]) -> Result<String> {
-        self.client.chat_with_file(file, messages).await
-    }
-
-    pub async fn chat_with_file_stream(
+    pub(crate) async fn read_reference_file(
         &self,
-        file: &File,
-        messages: &[LLMChatMessage],
-        on_chunk: &mut (dyn FnMut(String) + Send),
-    ) -> Result<String> {
-        self.client.chat_with_file_stream(file, messages, on_chunk).await
-    }
-
-    pub async fn summarize_subtitle(&self, canvas_course_id: i64) -> Result<String> {
-        self.client.summarize_subtitle(canvas_course_id).await
-    }
-
-    pub async fn chat_with_subtitle_stream(
-        &self,
-        canvas_course_id: i64,
-        messages: &[LLMChatMessage],
-        on_chunk: &mut (dyn FnMut(String) + Send),
-    ) -> Result<String> {
-        self.client
-            .chat_with_subtitle_stream(canvas_course_id, messages, on_chunk)
-            .await
+        file_id: i64,
+        course_id: Option<i64>,
+        module_item: bool,
+    ) -> Result<(File, String)> {
+        let file = if module_item { self.get_reference_module_file(file_id, course_id).await? }
+            else { self.get_reference_file(file_id, course_id).await? };
+        let text = self.client.read_file_content(&file).await?;
+        Ok((file, text))
     }
 
     pub fn check_path(path: &str) -> bool {
@@ -1311,7 +1374,6 @@ impl App {
     }
 
     fn try_convert_with_libreoffice(
-        &self,
         input_path: &Path,
         pdf_path: &Path,
     ) -> std::result::Result<(), String> {
@@ -1342,7 +1404,10 @@ impl App {
         let mut errors = Vec::new();
 
         for candidate in candidates {
-            match Command::new(candidate)
+            let mut command = Command::new(candidate);
+            #[cfg(target_os = "windows")]
+            command.creation_flags(CREATE_NO_WINDOW);
+            match command
                 .args(["--headless", "--convert-to", "pdf", "--outdir"])
                 .arg(output_dir)
                 .arg(input_path)
@@ -1367,9 +1432,8 @@ impl App {
     }
 
     #[cfg(target_os = "macos")]
-    fn convert_pptx_to_pdf_inner(&self, pptx_path: &Path, pdf_path: &Path) -> Result<()> {
-        if self
-            .try_convert_with_libreoffice(pptx_path, pdf_path)
+    fn convert_pptx_to_pdf_inner(pptx_path: &Path, pdf_path: &Path) -> Result<()> {
+        if Self::try_convert_with_libreoffice(pptx_path, pdf_path)
             .is_ok()
         {
             return Ok(());
@@ -1402,9 +1466,8 @@ impl App {
     }
 
     #[cfg(target_os = "macos")]
-    fn convert_docx_to_pdf_inner(&self, docx_path: &Path, pdf_path: &Path) -> Result<()> {
-        if self
-            .try_convert_with_libreoffice(docx_path, pdf_path)
+    fn convert_docx_to_pdf_inner(docx_path: &Path, pdf_path: &Path) -> Result<()> {
+        if Self::try_convert_with_libreoffice(docx_path, pdf_path)
             .is_ok()
         {
             return Ok(());
@@ -1452,15 +1515,15 @@ try {{
 }}"#
         );
         process::Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
             .args(["-NoProfile", "-NonInteractive", "-Command"])
             .arg(command)
             .output()
     }
 
     #[cfg(target_os = "windows")]
-    fn convert_docx_to_pdf_inner(&self, docx_path: &Path, pdf_path: &Path) -> Result<()> {
-        if self
-            .try_convert_with_libreoffice(docx_path, pdf_path)
+    fn convert_docx_to_pdf_inner(docx_path: &Path, pdf_path: &Path) -> Result<()> {
+        if Self::try_convert_with_libreoffice(docx_path, pdf_path)
             .is_ok()
         {
             return Ok(());
@@ -1492,8 +1555,8 @@ try {{
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    fn convert_docx_to_pdf_inner(&self, docx_path: &Path, pdf_path: &Path) -> Result<()> {
-        self.try_convert_with_libreoffice(docx_path, pdf_path)
+    fn convert_docx_to_pdf_inner(docx_path: &Path, pdf_path: &Path) -> Result<()> {
+        Self::try_convert_with_libreoffice(docx_path, pdf_path)
             .map_err(|error| {
                 AppError::DocumentConversion(format!(
                     "需要安装 LibreOffice 才能转换 Word 文件：{error}"
@@ -1502,9 +1565,8 @@ try {{
     }
 
     #[cfg(target_os = "windows")]
-    fn convert_pptx_to_pdf_inner(&self, pptx_path: &Path, pdf_path: &Path) -> Result<()> {
-        if self
-            .try_convert_with_libreoffice(pptx_path, pdf_path)
+    fn convert_pptx_to_pdf_inner(pptx_path: &Path, pdf_path: &Path) -> Result<()> {
+        if Self::try_convert_with_libreoffice(pptx_path, pdf_path)
             .is_ok()
         {
             return Ok(());
@@ -1515,23 +1577,45 @@ try {{
         let script = format!(
             r#"$powerPointWasRunning = [bool](Get-Process -Name POWERPNT -ErrorAction SilentlyContinue)
 $powerPointApp = $null
-$presentation = $null
 try {{
     $powerPointApp = New-Object -ComObject PowerPoint.Application
-    $presentation = $powerPointApp.Presentations.Open('{input}', $true, $false, $false)
-    try {{
-        # Export all slides using PowerPoint's fixed-format PDF exporter.
-        $presentation.ExportAsFixedFormat('{output_path}', 2, 1, 0, 1, 1, 0, $null, 1)
-    }} catch {{
-        $exportError = $_.Exception.Message
+    $failures = @()
+    foreach ($withWindow in @($false, $true)) {{
+        $presentation = $null
         try {{
-            $presentation.SaveAs('{output_path}', 32)
+            Remove-Item -LiteralPath '{output_path}' -ErrorAction SilentlyContinue
+            $presentation = $powerPointApp.Presentations.Open('{input}', $true, $false, $withWindow)
+            if ($withWindow) {{
+                # ppWindowMinimized
+                try {{ $presentation.Windows.Item(1).WindowState = 2 }} catch {{}}
+            }}
+            try {{
+                $presentation.ExportAsFixedFormat('{output_path}', 2, 1, 0, 1, 1, 0,
+                    [System.Type]::Missing, 1, '', $true, $true, $true, $true)
+                if (-not (Test-Path -LiteralPath '{output_path}' -PathType Leaf)) {{
+                    throw 'ExportAsFixedFormat did not produce a PDF'
+                }}
+            }} catch {{
+                $exportError = $_.Exception.Message
+                try {{
+                    Remove-Item -LiteralPath '{output_path}' -ErrorAction SilentlyContinue
+                    $presentation.SaveAs('{output_path}', 32)
+                    if (-not (Test-Path -LiteralPath '{output_path}' -PathType Leaf)) {{
+                        throw 'SaveAs did not produce a PDF'
+                    }}
+                }} catch {{
+                    throw ('ExportAsFixedFormat: ' + $exportError + ' / SaveAs: ' + $_.Exception.Message)
+                }}
+            }}
+            return
         }} catch {{
-            throw ('ExportAsFixedFormat: ' + $exportError + ' / SaveAs: ' + $_.Exception.Message)
+            $failures += ('WithWindow=' + $withWindow + ': ' + $_.Exception.Message)
+        }} finally {{
+            if ($null -ne $presentation) {{ $presentation.Close() }}
         }}
     }}
+    throw ($failures -join ' / ')
 }} finally {{
-    if ($null -ne $presentation) {{ $presentation.Close() }}
     if ($null -ne $powerPointApp -and -not $powerPointWasRunning -and $powerPointApp.Presentations.Count -eq 0) {{
         $powerPointApp.Quit()
     }}
@@ -1548,8 +1632,8 @@ try {{
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    fn convert_pptx_to_pdf_inner(&self, pptx_path: &Path, pdf_path: &Path) -> Result<()> {
-        self.try_convert_with_libreoffice(pptx_path, pdf_path)
+    fn convert_pptx_to_pdf_inner(pptx_path: &Path, pdf_path: &Path) -> Result<()> {
+        Self::try_convert_with_libreoffice(pptx_path, pdf_path)
             .map_err(|error| {
                 AppError::DocumentConversion(format!(
                     "需要安装 LibreOffice 才能转换 PowerPoint 文件：{error}"
@@ -1567,6 +1651,11 @@ try {{
     }
 
     pub async fn convert_office_file_to_pdf(&self, file: &File) -> Result<(String, Vec<u8>)> {
+        let token = self.config.read().await.token.clone();
+        self.convert_office_file_to_pdf_with_token(file, &token).await
+    }
+
+    pub(super) async fn convert_office_file_to_pdf_with_token(&self, file: &File, token: &str) -> Result<(String, Vec<u8>)> {
         let extension = Path::new(&file.display_name)
             .extension()
             .and_then(|value| value.to_str())
@@ -1583,27 +1672,56 @@ try {{
         let input_path = temp_dir.join(format!("source.{extension}"));
         let pdf_path = temp_dir.join("source.pdf");
         let pdf_name = Self::pdf_file_name(&file.display_name)?;
-        let token = self.config.read().await.token.clone();
         let mut temp_file = file.clone();
         temp_file.display_name = format!("source.{extension}");
 
         let result = async {
             let temp_dir_string = temp_dir.to_string_lossy().into_owned();
             self.client
-                .download_file(&temp_file, &token, &temp_dir_string, |_| {})
+                .download_file(&temp_file, token, &temp_dir_string, |_| {})
                 .await?;
-            if matches!(extension.as_str(), "doc" | "docx") {
-                self.convert_docx_to_pdf_inner(&input_path, &pdf_path)?;
-            } else {
-                self.convert_pptx_to_pdf_inner(&input_path, &pdf_path)?;
-            }
-            Ok((pdf_name, fs::read(&pdf_path)?))
+            let contents = Self::convert_office_paths(input_path, pdf_path, extension, false).await?;
+            Ok((pdf_name, contents))
         }
         .await;
 
         if let Err(error) = fs::remove_dir_all(&temp_dir) {
             tracing::warn!("Failed to remove conversion temp directory: {error}");
         }
+        result
+    }
+
+    async fn convert_office_paths(input: PathBuf, output: PathBuf, extension: String, preview: bool) -> Result<Vec<u8>> {
+        let conversion = OFFICE_CONVERSION_LOCK.lock().await;
+        tokio::task::spawn_blocking(move || {
+            let _conversion = conversion;
+            if matches!(extension.as_str(), "doc" | "docx") {
+                Self::convert_docx_to_pdf_inner(&input, &output)?;
+            } else {
+                Self::convert_pptx_to_pdf_inner(&input, &output)?;
+            }
+            use crate::client::basic::{PREVIEW_FILE_LIMIT, PREVIEW_FILE_LIMIT_MB};
+            if preview && fs::metadata(&output)?.len() > PREVIEW_FILE_LIMIT as u64 {
+                return Err(AppError::PreviewFileTooLarge(PREVIEW_FILE_LIMIT_MB));
+            }
+            Ok(fs::read(output)?)
+        }).await?
+    }
+
+    pub(super) async fn convert_preview_bytes(name: &str, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        let extension = Path::new(name).extension().and_then(|value| value.to_str())
+            .unwrap_or_default().to_ascii_lowercase();
+        if !matches!(extension.as_str(), "doc" | "ppt") {
+            return Err(AppError::UnsupportedFileExtensionError(extension));
+        }
+        let temp_dir = std::env::temp_dir().join("sjtu-canvas-helper").join(Uuid::new_v4().to_string());
+        tokio::fs::create_dir_all(&temp_dir).await?;
+        let input = temp_dir.join(format!("source.{extension}"));
+        let result = async {
+            tokio::fs::write(&input, bytes).await?;
+            Self::convert_office_paths(input, temp_dir.join("source.pdf"), extension, true).await
+        }.await;
+        let _ = tokio::fs::remove_dir_all(temp_dir).await;
         result
     }
 
@@ -1728,6 +1846,7 @@ try {{
 #[cfg(test)]
 mod live_proxy_tests {
     use super::*;
+    use reqwest::StatusCode;
 
     fn proxy_app(port: u16) -> App {
         App {
@@ -1736,6 +1855,308 @@ mod live_proxy_tests {
             config: RwLock::new(AppConfig { proxy_port: port, ..Default::default() }),
             handle: Default::default(), mcp_handle: Default::default(), cache: Default::default(),
         }
+    }
+
+    fn app_with_base_url(base_url: &str, token: &str) -> App {
+        App {
+            client: Arc::new(Client::new_without_proxy(base_url, "", "", "", None)),
+            current_account: Default::default(),
+            config: RwLock::new(AppConfig {
+                token: token.to_owned(),
+                ..Default::default()
+            }),
+            handle: Default::default(),
+            mcp_handle: Default::default(),
+            cache: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn video_proxy_preserves_range_requests_and_streams_partial_responses() {
+        use httpmock::prelude::*;
+
+        let server = MockServer::start();
+        let upstream_request = server.mock(|when, then| {
+            when.method(GET)
+                .path("/recording%20part.mp4")
+                .query_param("signature", "a+b")
+                .header("range", "bytes=0-2")
+                .header("if-range", "video-etag")
+                .header("referer", "https://v.sjtu.edu.cn/");
+            then.status(206)
+                .header("content-range", "bytes 0-2/10")
+                .header("content-type", "video/mp4")
+                .header("access-control-allow-origin", "https://v.sjtu.edu.cn")
+                .body("abc");
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert("range", "bytes=0-2".parse().unwrap());
+        headers.insert("if-range", "video-etag".parse().unwrap());
+        let response = proxy_video_request(
+            &reqwest::Client::builder().no_proxy().build().unwrap(),
+            VideoUpstream {
+                base: &server.base_url(),
+                referer: "https://v.sjtu.edu.cn/",
+                origin: "https://v.sjtu.edu.cn",
+            },
+            "recording%20part.mp4",
+            Some("signature=a%2Bb"),
+            headers,
+            None,
+        )
+        .await;
+        upstream_request.assert_hits(1);
+        assert_eq!(response.status(), axum::http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()["content-range"], "bytes 0-2/10");
+        assert_eq!(response.headers()["access-control-allow-origin"], "*");
+        assert_eq!(axum::body::to_bytes(response.into_body(), 10).await.unwrap(), "abc");
+    }
+
+    #[tokio::test]
+    async fn video_proxy_rewrites_live_playlists_and_reports_upstream_errors() {
+        use httpmock::prelude::*;
+
+        let server = MockServer::start();
+        let playlist_mock = server.mock(|when, then| {
+            when.method(GET)
+                .path("/live/a/index.m3u8")
+                .query_param("auth_key", "abc");
+            then.status(200)
+                .body("#EXTM3U\nhttps://mss2.sjtu.edu.cn/live/segment.ts?sig=1\n");
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = proxy_video_request(
+            &client,
+            VideoUpstream {
+                base: &server.base_url(),
+                referer: "https://v.sjtu.edu.cn/",
+                origin: "https://v.sjtu.edu.cn",
+            },
+            "live/a/index.m3u8",
+            Some("auth_key=abc"),
+            HeaderMap::new(),
+            Some("http://localhost:3030"),
+        )
+        .await;
+        playlist_mock.assert_hits(1);
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "application/vnd.apple.mpegurl");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(response.headers()["access-control-allow-origin"], "*");
+        let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        assert!(std::str::from_utf8(&body)
+            .unwrap()
+            .contains("http://localhost:3030/canvas-stream/mss2.sjtu.edu.cn/live/segment.ts?sig=1"));
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let dead_base = format!("http://127.0.0.1:{dead_port}");
+        let dead_upstream = VideoUpstream {
+            base: &dead_base,
+            referer: "https://v.sjtu.edu.cn/",
+            origin: "https://v.sjtu.edu.cn",
+        };
+        let live_err = proxy_video_request(
+            &client,
+            dead_upstream,
+            "live/index.m3u8",
+            None,
+            HeaderMap::new(),
+            Some("http://localhost:3030"),
+        )
+        .await;
+        assert_eq!(live_err.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            axum::body::to_bytes(live_err.into_body(), 256).await.unwrap(),
+            "Error connecting to live media"
+        );
+
+        let vod_err = proxy_video_request(
+            &client,
+            dead_upstream,
+            "video.mp4",
+            None,
+            HeaderMap::new(),
+            None,
+        )
+        .await;
+        assert_eq!(vod_err.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        let vod_body = axum::body::to_bytes(vod_err.into_body(), 1024).await.unwrap();
+        assert!(std::str::from_utf8(&vod_body)
+            .unwrap()
+            .starts_with("Error downloading video: "));
+    }
+
+    #[tokio::test]
+    async fn list_external_module_items_preserves_module_order_and_filters_types() {
+        use httpmock::prelude::*;
+        use serde_json::json;
+
+        let server = MockServer::start();
+        let modules_mock = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses/42/modules")
+                .header("Authorization", "Bearer test-token");
+            then.status(200)
+                .header("Link", "</api/v1/courses/42/modules>; rel=\"last\"")
+                .json_body(json!([
+                    {
+                        "id": 10,
+                        "position": 1,
+                        "name": "Module 1",
+                        "unlock_at": null,
+                        "require_sequential_progress": false,
+                        "prerequisite_module_ids": [],
+                        "items_count": 2,
+                        "items_url": "",
+                        "items": null,
+                        "state": null,
+                        "completed_at": null,
+                        "publish_final_grade": null,
+                        "published": true
+                    },
+                    {
+                        "id": 20,
+                        "position": 2,
+                        "name": "Module 2",
+                        "unlock_at": null,
+                        "require_sequential_progress": false,
+                        "prerequisite_module_ids": [],
+                        "items_count": 1,
+                        "items_url": "",
+                        "items": null,
+                        "state": null,
+                        "completed_at": null,
+                        "publish_final_grade": null,
+                        "published": true
+                    }
+                ]));
+        });
+        let module1_items = server.mock(|when, then| {
+            when.method(GET).path("/api/v1/courses/42/modules/10/items");
+            then.status(200)
+                .header("Link", "</api/v1/courses/42/modules/10/items>; rel=\"last\"")
+                .json_body(json!([
+                    {
+                        "id": 101,
+                        "module_id": 10,
+                        "position": 1,
+                        "title": "Internal File",
+                        "indent": 0,
+                        "type": "File",
+                        "content_id": 1,
+                        "html_url": "https://example.test/file",
+                        "url": null,
+                        "page_url": null,
+                        "external_url": null,
+                        "new_tab": false,
+                        "completion_requirement": null,
+                        "content_details": null,
+                        "published": true
+                    },
+                    {
+                        "id": 102,
+                        "module_id": 10,
+                        "position": 2,
+                        "title": "External PDF 1",
+                        "indent": 0,
+                        "type": "ExternalUrl",
+                        "content_id": null,
+                        "html_url": "https://example.test/item/102",
+                        "url": null,
+                        "page_url": null,
+                        "external_url": "https://example.test/a.pdf",
+                        "new_tab": true,
+                        "completion_requirement": null,
+                        "content_details": null,
+                        "published": true
+                    }
+                ]));
+        });
+        let module2_items = server.mock(|when, then| {
+            when.method(GET).path("/api/v1/courses/42/modules/20/items");
+            then.status(200)
+                .header("Link", "</api/v1/courses/42/modules/20/items>; rel=\"last\"")
+                .json_body(json!([
+                    {
+                        "id": 201,
+                        "module_id": 20,
+                        "position": 1,
+                        "title": "External PDF 2",
+                        "indent": 0,
+                        "type": "ExternalUrl",
+                        "content_id": null,
+                        "html_url": "https://example.test/item/201",
+                        "url": null,
+                        "page_url": null,
+                        "external_url": "https://example.test/b.pdf",
+                        "new_tab": true,
+                        "completion_requirement": null,
+                        "content_details": null,
+                        "published": true
+                    }
+                ]));
+        });
+
+        let app = app_with_base_url(&server.base_url(), "test-token");
+        let items = app.list_external_module_items(42).await.unwrap();
+        let ids: Vec<i64> = items.into_iter().map(|item| item.id).collect();
+        assert_eq!(ids, vec![102, 201]);
+        modules_mock.assert_hits(1);
+        module1_items.assert_hits(1);
+        module2_items.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn get_me_caches_user_and_invalidates_on_token_change() {
+        use httpmock::prelude::*;
+
+        let server = MockServer::start();
+        let first_user = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/users/self")
+                .header("Authorization", "Bearer token-1");
+            then.status(200).json_body(
+                serde_json::to_value(User {
+                    id: 1,
+                    name: "Alice".to_owned(),
+                    ..Default::default()
+                })
+                .unwrap(),
+            );
+        });
+        let second_user = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/users/self")
+                .header("Authorization", "Bearer token-2");
+            then.status(200).json_body(
+                serde_json::to_value(User {
+                    id: 2,
+                    name: "Bob".to_owned(),
+                    ..Default::default()
+                })
+                .unwrap(),
+            );
+        });
+
+        let app = app_with_base_url(&server.base_url(), "token-1");
+        assert_eq!(app.get_me().await.unwrap().id, 1);
+        assert_eq!(app.get_me().await.unwrap().id, 1);
+        first_user.assert_hits(1);
+
+        let mut updated = app.get_config().await;
+        updated.token = "token-2".to_owned();
+        app.update_runtime_config(updated).await.unwrap();
+        assert_eq!(app.get_me().await.unwrap().id, 2);
+        second_user.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn init_and_refresh_video_oauth_key_skip_network_when_video_cookies_empty() {
+        let app = proxy_app(3030);
+        app.init().await.unwrap();
+        app.refresh_video_oauth_key().await.unwrap();
     }
 
     #[tokio::test]
@@ -1748,14 +2169,14 @@ mod live_proxy_tests {
         app.config.write().await.proxy_port = old_port;
         assert!(app.prepare_proxy().await.unwrap());
         let original_task = app.handle.read().await.as_ref().unwrap().id();
-        app.update_runtime_config(app.get_config().await).await;
+        app.update_runtime_config(app.get_config().await).await.unwrap();
         assert_eq!(app.handle.read().await.as_ref().unwrap().id(), original_task);
 
         let conflict = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let new_port = conflict.local_addr().unwrap().port();
         let mut config = app.get_config().await;
         config.proxy_port = new_port;
-        app.update_runtime_config(config).await;
+        app.update_runtime_config(config).await.unwrap();
         assert!(app.handle.read().await.is_none());
         let _released = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, old_port)).unwrap();
         let error = app.prepare_proxy().await.unwrap_err().to_string();

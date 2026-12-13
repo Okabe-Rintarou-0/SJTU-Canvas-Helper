@@ -1,7 +1,11 @@
+/* eslint react-refresh/only-export-components: "off" -- These hooks also provide dialog content. */
 import { invoke } from "@tauri-apps/api/core";
 import dayjs from "dayjs";
 import {
   CSSProperties,
+  MutableRefObject,
+  Suspense,
+  lazy,
   Dispatch,
   ReactNode,
   SetStateAction,
@@ -12,10 +16,7 @@ import {
   useState,
 } from "react";
 import { TypedUseSelectorHook, useDispatch, useSelector } from "react-redux";
-import useWebSocket, { ReadyState } from "react-use-websocket";
-import { LoginAlertModal } from "../components/login_alert_modal";
-import PreviewModal from "../components/preview_modal";
-import { getConfig, saveConfig } from "./config";
+import { getConfig } from "./config";
 import { BASE_URL, JI_BASE_URL } from "./constants";
 import { appMessage } from "./message";
 import {
@@ -26,7 +27,6 @@ import {
   File,
   Folder,
   LOG_LEVEL_ERROR,
-  LoginMessage,
   ModuleItem,
   RelationshipTopo,
   User,
@@ -36,37 +36,38 @@ import {
 import { ConfigDispatch, ConfigState, courseSlice } from "./store";
 import { consoleLog, moduleItem2File } from "./utils";
 
-const UPDATE_QRCODE_MESSAGE = '{ "type": "UPDATE_QR_CODE" }';
-const SEND_INTERVAL = 1000 * 25;
-const QRCODE_BASE_URL = "https://jaccount.sjtu.edu.cn/jaccount/confirmscancode";
-const WEBSOCKET_BASE_URL = "wss://jaccount.sjtu.edu.cn/jaccount/sub";
-const QRCODE_TIMEOUT = 1000 * 8;
+import type { SyncedPreviewSource } from "../components/preview_modal";
 
-const EMPTY_ARRAY: any[] = [];
+const PreviewModal = lazy(() => import("../components/preview_modal"));
+const LoginAlertModal = lazy(() => import("../components/login_alert_modal").then(({ LoginAlertModal }) => ({ default: LoginAlertModal })));
+
+const EMPTY_ARRAY: never[] = [];
 const EMPTY_FILES: File[] = [];
 
 export function usePreview(
   footer?: ReactNode,
   bodyStyle?: CSSProperties,
-  monitorBlankKey = true
+  monitorBlankKey = true,
+  getSyncedSource?: (file: File) => SyncedPreviewSource | undefined,
 ) {
-  const [entries, setEntries] = useState<Entry[]>([]);
+  const entries = useRef<Entry[]>([]);
+  const setEntries = useCallback<Dispatch<SetStateAction<Entry[]>>>((next) => {
+    entries.current = typeof next === "function" ? next(entries.current) : next;
+  }, []);
   const [previewEntry, setPreviewEntry] = useState<Entry | undefined>(
     undefined
   );
-  const [hoveredEntry, setHoveredEntry] = useState<Entry | undefined>(
-    undefined
-  );
+  const hoveredEntry = useRef<EntryType>(undefined);
 
   const onHoverEntry = useCallback((entry: Entry) => {
     if (!previewEntry) {
-      setHoveredEntry(entry);
+      hoveredEntry.current = entry;
     }
   }, [previewEntry]);
 
   const onLeaveEntry = useCallback(() => {
     if (!previewEntry) {
-      setHoveredEntry(undefined);
+      hoveredEntry.current = undefined;
     }
   }, [previewEntry]);
 
@@ -76,14 +77,14 @@ export function usePreview(
         previewEntry={previewEntry}
         setPreviewEntry={setPreviewEntry}
         hoveredEntry={hoveredEntry}
-        setHoveredEntry={setHoveredEntry}
         entries={entries}
         footer={footer}
         bodyStyle={bodyStyle}
         monitorBlankKey={monitorBlankKey}
+        getSyncedSource={getSyncedSource}
       />
     ),
-    [bodyStyle, entries, footer, hoveredEntry, monitorBlankKey, previewEntry]
+    [bodyStyle, footer, monitorBlankKey, previewEntry, getSyncedSource]
   );
 
   return {
@@ -96,30 +97,28 @@ export function usePreview(
   };
 }
 
-// type FileType = File | undefined;
 type EntryType = Entry | undefined;
 
 function Previewer({
   previewEntry,
   setPreviewEntry,
   hoveredEntry,
-  setHoveredEntry,
   entries,
   footer,
   bodyStyle,
   monitorBlankKey,
+  getSyncedSource,
 }: {
   previewEntry: EntryType;
   setPreviewEntry: Dispatch<SetStateAction<EntryType>>;
-  hoveredEntry: EntryType;
-  setHoveredEntry: Dispatch<SetStateAction<EntryType>>;
-  entries: Entry[];
+  hoveredEntry: MutableRefObject<EntryType>;
+  entries: MutableRefObject<Entry[]>;
   footer?: ReactNode;
   bodyStyle?: CSSProperties;
   monitorBlankKey: boolean;
+  getSyncedSource?: (file: File) => SyncedPreviewSource | undefined;
 }) {
   const previewEntryRef = useRef<EntryType>(previewEntry);
-  const hoveredEntryRef = useRef<EntryType>(hoveredEntry);
   const monitorBlankKeyRef = useRef(monitorBlankKey);
 
   useEffect(() => {
@@ -127,92 +126,42 @@ function Previewer({
   }, [previewEntry]);
 
   useEffect(() => {
-    hoveredEntryRef.current = hoveredEntry;
-  }, [hoveredEntry]);
-
-  useEffect(() => {
     monitorBlankKeyRef.current = monitorBlankKey;
   }, [monitorBlankKey]);
-
-  const entryIndexMap = useMemo(() => {
-    const map = new Map<Entry["id"], number>();
-    entries.forEach((entry, index) => {
-      map.set(entry.id, index);
-    });
-    return map;
-  }, [entries]);
-
-  const getNextEntry = useCallback((entry: Entry) => {
-    const index = entryIndexMap.get(entry.id);
-    if (index === -1) {
-      return null;
-    }
-    if (index === undefined) {
-      return null;
-    }
-    if (index === entries.length - 1) {
-      return entries[0];
-    }
-    return entries[index + 1];
-  }, [entries, entryIndexMap]);
-
-  const getPrevEntry = useCallback((entry: Entry) => {
-    const index = entryIndexMap.get(entry.id);
-    if (index === -1) {
-      return null;
-    }
-    if (index === undefined) {
-      return null;
-    }
-    if (index === 0) {
-      return entries[entries.length - 1];
-    }
-    return entries[index - 1];
-  }, [entries, entryIndexMap]);
 
   useEffect(() => {
     const handleKeyDownEvent = (ev: KeyboardEvent) => {
       const currentPreviewEntry = previewEntryRef.current;
-      const currentHoveredEntry = hoveredEntryRef.current;
+      const currentHoveredEntry = hoveredEntry.current;
 
       if (!monitorBlankKeyRef.current) {
         return;
       }
       const target = ev.target as HTMLElement;
-      if (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable) {
+      if (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable || target.closest('[role="tree"], [role="separator"], [aria-label="预览方式"]')) {
         return;
       }
       if (ev.key === " " && !ev.repeat) {
+      if (currentPreviewEntry && target.closest("button, a")?.closest('[role="dialog"]')) return;
         ev.stopPropagation();
         ev.preventDefault();
         if (currentHoveredEntry && !currentPreviewEntry) {
-          setHoveredEntry(undefined);
+          hoveredEntry.current = undefined;
           setPreviewEntry(currentHoveredEntry);
         } else if (currentPreviewEntry) {
           setPreviewEntry(undefined);
         }
         return;
       }
-      if (!currentPreviewEntry) {
-        return;
-      }
-
-      if (ev.key === "ArrowRight" && !ev.repeat) {
+      if (currentPreviewEntry && !ev.repeat && (ev.key === "ArrowRight" || ev.key === "ArrowLeft")) {
         ev.stopPropagation();
         ev.preventDefault();
-        const entry = getNextEntry(currentPreviewEntry);
-        if (entry) {
-          setHoveredEntry(undefined);
-          setPreviewEntry(entry);
-        }
-      }
-      if (ev.key === "ArrowLeft" && !ev.repeat) {
-        ev.stopPropagation();
-        ev.preventDefault();
-        const entry = getPrevEntry(currentPreviewEntry);
-        if (entry) {
-          setHoveredEntry(undefined);
-          setPreviewEntry(entry);
+        const list = entries.current;
+        const index = list.findIndex((entry) => entry.id === currentPreviewEntry.id);
+        if (index >= 0) {
+          const step = ev.key === "ArrowRight" ? 1 : -1;
+          hoveredEntry.current = undefined;
+          setPreviewEntry(list[(index + step + list.length) % list.length]);
         }
       }
     };
@@ -221,7 +170,7 @@ function Previewer({
     return () => {
       document.body.removeEventListener("keydown", handleKeyDownEvent, true);
     };
-  }, [getNextEntry, getPrevEntry, setHoveredEntry, setPreviewEntry]);
+  }, [entries, hoveredEntry, setPreviewEntry]);
 
   const currentFile = useMemo(() => {
     if (previewEntry && isFile(previewEntry)) {
@@ -238,175 +187,36 @@ function Previewer({
     setPreviewEntry(undefined);
   }, [setPreviewEntry]);
 
+  const syncedSource = useMemo(() => currentFile && getSyncedSource?.(currentFile), [currentFile, getSyncedSource]);
   const shouldOpen = previewEntry !== undefined && currentFile !== undefined;
   return (
-    <>
+    <Suspense fallback={null}>
       {shouldOpen && (
         <PreviewModal
           open={shouldOpen}
           files={previewFiles}
+          syncedSource={syncedSource}
           footer={footer}
           bodyStyle={bodyStyle}
           title={currentFile.display_name}
           handleCancelPreview={handleCancelPreview}
         />
       )}
-    </>
+    </Suspense>
   );
 }
 
-export function useQRCode({
-  onScanSuccess,
-  onSavingChange,
-}: {
-  onScanSuccess?: () => void;
-  onSavingChange?: (saving: boolean) => void;
-}) {
-  const [uuid, setUuid] = useState<string>("");
-  const [qrcode, setQrcode] = useState<string>("");
-  const [wsURL, setWsURL] = useState<string>("");
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
-  const hasRetriedRef = useRef(false);
-  const uuidRef = useRef("");
-  const mountedRef = useRef(true);
-  const loginPendingRef = useRef(false);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => { mountedRef.current = false; };
-  }, []);
-  const { sendMessage, lastMessage, readyState } = useWebSocket(
-    wsURL,
-    undefined,
-    wsURL.length > 0
-  );
-
-  const showQRCode = useCallback(async () => {
-    setLoading(true);
-    setError("");
-    setQrcode("");
-    hasRetriedRef.current = false;
-    try {
-      const nextUuid = await invoke<string | null>("get_uuid");
-      if (!mountedRef.current) return;
-      if (nextUuid) {
-        uuidRef.current = nextUuid;
-        setUuid(nextUuid);
-        setWsURL(`${WEBSOCKET_BASE_URL}/${nextUuid}`);
-        return;
-      }
-    } catch { /* Fall through to the retryable error. */ }
-    if (mountedRef.current) {
-      setLoading(false);
-      setError("未能获取登录二维码，请检查网络后重试。");
-    }
-  }, []);
-
-  const handleScanSuccess = async () => {
-    if (!mountedRef.current || loginPendingRef.current) return;
-    loginPendingRef.current = true;
-    onSavingChange?.(true);
-    try {
-      const cookie = await invoke<string | null>("express_login", { uuid: uuidRef.current || uuid });
-      if (!mountedRef.current) return;
-      if (!cookie) {
-        setError("扫码登录未完成，请重新扫码。");
-        return;
-      }
-      const config = await getConfig(true);
-      if (!mountedRef.current) return;
-      await saveConfig({ ...config, ja_auth_cookie: cookie });
-      if (mountedRef.current) onScanSuccess?.();
-    } catch (e) {
-      if (!mountedRef.current) return;
-      setError("扫码登录未能保存，请重新扫码或稍后重试。");
-      consoleLog(LOG_LEVEL_ERROR, e);
-    } finally {
-      loginPendingRef.current = false;
-      if (mountedRef.current) onSavingChange?.(false);
-    }
-  };
-
-  useEffect(() => {
-    if (readyState == ReadyState.OPEN) {
-      sendMessage(UPDATE_QRCODE_MESSAGE);
-      const handle = setInterval(() => {
-        refreshQRCode();
-      }, SEND_INTERVAL);
-      return () => {
-        clearInterval(handle);
-      };
-    }
-  }, [readyState]);
-
-  useEffect(() => {
-    if (!wsURL || readyState !== ReadyState.CLOSED || qrcode) {
-      return;
-    }
-    setLoading(false);
-    setError("二维码连接未建立成功，请重新获取。");
-  }, [readyState, wsURL, qrcode]);
-
-  useEffect(() => {
-    if (lastMessage) {
-      try {
-        const loginMessage = JSON.parse(lastMessage.data) as LoginMessage;
-        switch (loginMessage.type.toUpperCase()) {
-          case "UPDATE_QR_CODE":
-            handleUpdateQrcode(loginMessage);
-            break;
-          case "LOGIN":
-            handleScanSuccess();
-            break;
-        }
-      } catch (e) {
-        consoleLog(LOG_LEVEL_ERROR, e);
-      }
-    }
-  }, [lastMessage]);
-
-  useEffect(() => {
-    if (!loading || qrcode || !wsURL) {
-      return;
-    }
-
-    const timeout = window.setTimeout(() => {
-      if (!hasRetriedRef.current) {
-        hasRetriedRef.current = true;
-        refreshQRCode();
-        return;
-      }
-      setLoading(false);
-      setError("二维码获取超时，请重新获取。");
-    }, QRCODE_TIMEOUT);
-
-    return () => window.clearTimeout(timeout);
-  }, [loading, qrcode, wsURL]);
-
-  const handleUpdateQrcode = (loginMessage: LoginMessage) => {
-    const payload = loginMessage.payload;
-    const qrcode = `${QRCODE_BASE_URL}?uuid=${uuidRef.current || uuid}&ts=${payload.ts}&sig=${payload.sig}`;
-    setQrcode(qrcode);
-    setLoading(false);
-    setError("");
-  };
-
-  const refreshQRCode = () => {
-    setLoading(true);
-    setError("");
-    sendMessage(UPDATE_QRCODE_MESSAGE);
-  };
-
-  return { qrcode, showQRCode, refreshQRCode, loading, error };
-}
+export { useQRCode } from "./use_qrcode";
 
 export function useLoginModal({ onLogin }: { onLogin?: () => void }) {
   const [open, setOpen] = useState<boolean>(false);
   const showModal = () => setOpen(true);
   const closeModal = () => setOpen(false);
-  const modal = (
-    <LoginAlertModal open={open} onCancelLogin={closeModal} onLogin={onLogin} />
-  );
+  const modal = open ? (
+    <Suspense fallback={null}>
+      <LoginAlertModal open={open} onCancelLogin={closeModal} onLogin={onLogin} />
+    </Suspense>
+  ) : null;
 
   return { modal, showModal, closeModal };
 }
@@ -414,32 +224,37 @@ export function useLoginModal({ onLogin }: { onLogin?: () => void }) {
 export function useData<T>(
   command: string,
   shouldFetch: boolean,
-  args?: any,
+  args?: Parameters<typeof invoke>[1],
   notifyOnError = true
 ) {
   const [data, setData] = useState<T | undefined>();
   const [error, setError] = useState<unknown>();
   const [isLoading, setIsLoading] = useState(shouldFetch);
 
-  const mutate = async () => {
+  const latestRequest = useRef({ id: 0 });
+  const mutate = useCallback(async () => {
+    const request = ++latestRequest.current.id;
     setIsLoading(true);
     setError(undefined);
     try {
       const data = (await invoke(command, args)) as T;
-      setData(data);
+      if (request === latestRequest.current.id) setData(data);
     } catch (e) {
+      if (request !== latestRequest.current.id) return;
       consoleLog(LOG_LEVEL_ERROR, e);
       if (notifyOnError) appMessage().error(e as string);
       setError(e);
+    } finally {
+      if (request === latestRequest.current.id) setIsLoading(false);
     }
-    setIsLoading(false);
-  };
+  }, [command, args, notifyOnError]);
 
   useEffect(() => {
-    if (shouldFetch) {
-      mutate();
-    }
-  }, [command, args]);
+    if (shouldFetch) void mutate();
+    else setIsLoading(false);
+    const sequence = latestRequest.current;
+    return () => { sequence.id++; };
+  }, [mutate, shouldFetch]);
   return {
     data,
     isLoading,
@@ -450,8 +265,8 @@ export function useData<T>(
 
 export { useCourseSyllabus } from "./course_syllabus";
 
-export function useCourses() {
-  const courses = useData<Course[]>("list_courses", true);
+export function useCourses(shouldFetch = true) {
+  const courses = useData<Course[]>("list_courses", shouldFetch);
 
   return {
     ...courses,
@@ -476,16 +291,13 @@ export function useTAOrTeacherCourses(notifyOnError = true) {
 
 export function useCurrentTermCourses() {
   const courses = useCourses();
-  courses.data = courses.data.filter((course) => {
-    const courseEnd = dayjs(course.term.end_at);
+  const data = useMemo(() => {
     const now = dayjs();
-    return (
-      now.isBefore(courseEnd) ||
-      course.enrollments.find((enroll) => enroll.role === "TaEnrollment") !=
-      undefined
+    return courses.data.filter((course) =>
+      now.isBefore(dayjs(course.term.end_at)) || course.enrollments.some((enroll) => enroll.role === "TaEnrollment")
     );
-  });
-  return courses;
+  }, [courses.data]);
+  return { ...courses, data };
 }
 
 export function useMe() {
@@ -541,28 +353,19 @@ export function useRelationship() {
 }
 
 export function useFolderFiles(folderId?: number) {
-  const [args, setArgs] = useState<any>({ folderId });
-  useEffect(() => {
-    setArgs({ folderId });
-  }, [folderId]);
+  const args = useMemo(() => ({ folderId }), [folderId]);
   const shouldFetch = folderId != undefined;
   return useData<File[]>("list_folder_files", shouldFetch, args);
 }
 
 export function useFolderFolders(folderId?: number) {
-  const [args, setArgs] = useState<any>({ folderId });
-  useEffect(() => {
-    setArgs({ folderId });
-  }, [folderId]);
+  const args = useMemo(() => ({ folderId }), [folderId]);
   const shouldFetch = folderId != undefined;
   return useData<Folder[]>("list_folder_folders", shouldFetch, args);
 }
 
 export function useCourseFolders(courseId?: number) {
-  const [args, setArgs] = useState<any>({ courseId });
-  useEffect(() => {
-    setArgs({ courseId });
-  }, [courseId]);
+  const args = useMemo(() => ({ courseId }), [courseId]);
   const shouldFetch = courseId != undefined;
   return useData<Folder[]>("list_course_folders", shouldFetch, args);
 }
@@ -585,24 +388,25 @@ export const useKeyPress = (targetKey: string, action: () => void) => {
 };
 
 export const useBaseURL = () => {
-  const [isLoading, setIsLoading] = useState<boolean>(true);
-  const [baseURL, setBaseURL] = useState<string>(BASE_URL);
+  const accountType = useConfigSelector((state) => state.config.data?.account_type);
+  const [fallback, setFallback] = useState<{ accountType?: string }>();
   useEffect(() => {
-    getConfig(true).then((config) => {
-      if (config.account_type === "JI") {
-        setBaseURL(JI_BASE_URL);
-      }
-      setIsLoading(false);
-    });
-  }, []);
-  return { isLoading, data: baseURL };
+    if (accountType !== undefined) return;
+    let active = true;
+    void getConfig().then(
+      (config) => { if (active) setFallback({ accountType: config.account_type }); },
+      () => { if (active) setFallback({}); },
+    );
+    return () => { active = false; };
+  }, [accountType]);
+  return {
+    isLoading: accountType === undefined && fallback === undefined,
+    data: (accountType ?? fallback?.accountType) === "JI" ? JI_BASE_URL : BASE_URL,
+  };
 };
 
 export const useAnnualReport = (year: number) => {
-  const [args, setArgs] = useState<any>({ year });
-  useEffect(() => {
-    setArgs({ year });
-  }, [year]);
+  const args = useMemo(() => ({ year }), [year]);
   return useData<AnnualReport>("generate_annual_report", true, args);
 };
 
@@ -642,10 +446,7 @@ export function useAutoLoadCourse(
 }
 
 export function useExternalFiles(courseId?: number) {
-  const [args, setArgs] = useState<any>({ courseId });
-  useEffect(() => {
-    setArgs({ courseId });
-  }, [courseId]);
+  const args = useMemo(() => ({ courseId }), [courseId]);
   const shouldFetch = courseId !== undefined && courseId !== -1;
   const { data,
     isLoading,

@@ -10,6 +10,7 @@ pub mod annual;
 pub mod basic;
 pub mod data;
 pub mod downloads;
+pub mod file_sync;
 mod qrcode;
 pub mod cache;
 mod constants;
@@ -188,7 +189,7 @@ mod test {
             ..Default::default()
         };
         app.client
-            .upload_file(&file, "/test", &info, |payload| {
+            .upload_file(&file, &app.get_config().await.token, "/test", &info, crate::model::JBoxConflictStrategy::Rename, |payload| {
                 tracing::info!("Processed: {}/{}", payload.processed, payload.total);
             })
             .await?;

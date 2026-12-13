@@ -18,6 +18,28 @@ const tomorrow = {
 beforeEach(() => { vi.clearAllMocks(); mocks.invoke.mockResolvedValue(list); });
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 describe("live course panel", () => {
+  it("collapses an idle compact panel and expands the schedule on request", async () => {
+    mocks.invoke.mockResolvedValue({ sessions: [tomorrow], serverTime: now });
+    render(<VideoLivePanel compact canvasCourseId={10} refresh={0} playback="recording" onPlay={() => {}} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "刷新直播" })).toBeEnabled());
+    expect(screen.getByText("课堂直播：暂无正在进行的直播")).toBeVisible();
+    expect(screen.getByText("本课程今天暂无待播或正在进行的直播。")).not.toBeVisible();
+    expect(screen.queryByText(/2026-10-13 08:00/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "查看安排" }));
+    expect(await screen.findByRole("button", { name: "收起安排" })).toHaveAttribute("aria-expanded", "true");
+    await waitFor(() => expect(screen.getByText("本课程今天暂无待播或正在进行的直播。")).toBeVisible());
+    expect(screen.getByText(/2026-10-13 08:00/)).toBeVisible();
+  });
+  it("automatically reveals ongoing live lessons in the compact panel", async () => {
+    const onPlay = vi.fn();
+    render(<VideoLivePanel compact canvasCourseId={10} refresh={0} playback="live" onPlay={onPlay} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "刷新直播" })).toBeEnabled());
+    expect(screen.getByText("课堂直播：1 节正在进行")).toBeVisible();
+    const buttons = screen.getAllByRole("button", { name: "观看直播" });
+    fireEvent.click(buttons[0]);
+    expect(onPlay).toHaveBeenCalledOnce();
+    expect(screen.getByTestId("live-player")).toHaveTextContent("直播 live");
+  });
   it("keeps following the live schedule off-page and pauses polling after closing", async () => {
     vi.useFakeTimers();
     let view!: ReturnType<typeof render>;

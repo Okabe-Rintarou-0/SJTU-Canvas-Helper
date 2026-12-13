@@ -7,7 +7,7 @@ import type { File } from "../../lib/model";
 const mocks = vi.hoisted(() => ({ invoke: vi.fn(), create: vi.fn(), revoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
 vi.mock("../renderers", () => ({ BasicRenderers: [{ fileTypes: ["pdf", "pptx"] }] }));
-vi.mock("../../lib/utils", () => ({ getFileType: async () => "pdf" }));
+vi.mock("../../lib/utils", () => ({ getFileType: async () => "pdf", renderFileNameIcon: () => null }));
 vi.mock("@cyntler/react-doc-viewer", () => ({
   default: ({ documents }: { documents: { uri: string }[] }) =>
     <div data-testid="documents">{documents.map((doc) => doc.uri).join(",")}</div>,

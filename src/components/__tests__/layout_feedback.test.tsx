@@ -1,7 +1,9 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import BasicLayout, { AppShell } from "../layout";
+import RetainedVideoWorkspace from "../retained_video_workspace";
+import { resetVideoWorkspace } from "../../lib/video_workspace";
 import type { Task } from "../../lib/task_manager";
 
 const mocks = vi.hoisted(() => ({
@@ -31,6 +33,28 @@ afterEach(() => {
   mocks.tasks = [];
   mocks.availableVersion = null;
   vi.clearAllMocks();
+});
+
+it("lazily retains layout content without the pathname key remounting media or leaking dialogs", async () => {
+  render(<MemoryRouter initialEntries={["/settings"]}>
+    <Link to="/settings">去设置</Link><Link to="/video">去视频</Link>
+    <AppShell><RetainedVideoWorkspace>{() => <BasicLayout contentKey="video-workspace"><video data-testid="media" /></BasicLayout>}</RetainedVideoWorkspace></AppShell>
+  </MemoryRouter>);
+  expect(screen.queryByTestId("media")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("link", { name: "去视频" }));
+  const media = screen.getByTestId("media");
+  fireEvent.click(screen.getByRole("button", { name: "帮助" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "反馈" }));
+  expect(await screen.findByRole("dialog", { name: "日志与反馈" })).toBeInTheDocument();
+  // Programmatic/browser navigation can occur even with a portal open.
+  fireEvent.click(screen.getByText("去设置"));
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(media).toBeInTheDocument(); expect(media).not.toBeVisible();
+  fireEvent.click(screen.getByRole("link", { name: "去视频" }));
+  expect(screen.getByTestId("media")).toBe(media);
+  fireEvent.click(screen.getByText("去设置"));
+  act(() => resetVideoWorkspace());
+  expect(media).not.toBeInTheDocument();
 });
 
 it("opens logs and feedback from the regular sidebar with no debug or experimental flags", async () => {

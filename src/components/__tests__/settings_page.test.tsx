@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { PropsWithChildren } from "react";
 import SettingsPage from "../../page/settings";
 import type { AppConfig } from "../../lib/model";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(), getConfig: vi.fn(), saveConfig: vi.fn(), dispatch: vi.fn(), open: vi.fn(),
@@ -15,7 +15,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: mocks.open }));
 vi.mock("../../lib/config", () => ({ getConfig: mocks.getConfig, saveConfig: mocks.saveConfig, updateConfig: (data: unknown) => data }));
-vi.mock("../../lib/hooks", () => ({ useConfigDispatch: () => mocks.dispatch,
+vi.mock("../../lib/hooks", () => ({ useConfigDispatch: () => mocks.dispatch, useCourses: () => ({ data: [] }),
   useQRCode: () => ({ qrcode: null, showQRCode: mocks.showQRCode, refreshQRCode: vi.fn(), loading: false, error: "测试二维码" }) }));
 vi.mock("../../lib/utils", () => ({ consoleLog: vi.fn(), savePathValidator: mocks.validatePath }));
 vi.mock("../../lib/account_sessions", () => ({ changeSessionAccount: mocks.changeAccount }));
@@ -45,6 +45,8 @@ beforeEach(() => {
     if (command === "list_accounts") return ["Default", "Study"];
     if (command === "read_account_info") return { current_account: "Default" };
     if (command === "check_extra_login_status") return true;
+    if (command === "list_external_agents") return ["opencode", "codex", "grok-build"];
+    if (command === "probe_external_agent") return { version: "1.0.0", protocolVersion: 1, error: null };
     if (command === "get_raw_config") return JSON.stringify({ theme: "light" });
     if (command === "test_token") return { name: "测试用户" };
     if (command === "downloaded_files") return { directory: config.save_path, files: [], totalBytes: 0, warnings: [], busy: false };
@@ -58,6 +60,120 @@ async function openSettings() {
 }
 function section(name: string) { fireEvent.click(screen.getByRole("tab", { name })); }
 function save() { fireEvent.click(screen.getAllByRole("button", { name: "保存全部设置" })[0]); }
+
+it("saves external Agent availability independently for each provider", async () => {
+  await openSettings();
+  section("AI 与模型");
+  const opencode = screen.getByRole("switch", { name: "OpenCode" });
+  const codex = screen.getByRole("switch", { name: "Codex CLI" });
+  const grok = screen.getByRole("switch", { name: "Grok Build" });
+  await waitFor(() => expect(opencode).toBeEnabled());
+  expect(opencode).toBeChecked();
+  expect(codex).toBeChecked();
+  expect(grok).not.toBeChecked();
+  expect(screen.getByRole("switch", { name: "Claude Code CLI" })).toBeDisabled();
+  expect(screen.getByText("所有设置已同步")).toBeVisible();
+  fireEvent.click(codex);
+  expect(screen.getByText("修改尚未保存")).toBeVisible();
+  fireEvent.click(codex);
+  await waitFor(() => expect(screen.getByText("所有设置已同步")).toBeVisible());
+  fireEvent.click(opencode);
+  fireEvent.click(grok);
+  await waitFor(() => expect(grok).toBeChecked());
+  save();
+  await waitFor(() => expect(mocks.saveConfig).toHaveBeenCalledWith(expect.objectContaining({
+    disabled_external_agents: ["opencode"],
+    enabled_additional_external_agents: ["grok-build"],
+  })));
+  expect(codex).toBeChecked();
+});
+
+it("shows the installed Agent version and leaves an incompatible Agent disabled", async () => {
+  await openSettings();
+  section("AI 与模型");
+  const grok = screen.getByRole("switch", { name: "Grok Build" });
+  await waitFor(() => expect(grok).toBeEnabled());
+  mocks.invoke.mockResolvedValueOnce({ version: "0.9.0", protocolVersion: 2, error: "未协商到 ACP v1。" });
+  fireEvent.click(grok);
+  expect(await screen.findByText(/0\.9\.0.*未协商到 ACP v1/)).toBeVisible();
+  expect(grok).not.toBeChecked();
+  expect(screen.getByText("所有设置已同步")).toBeVisible();
+});
+
+it("defaults automatic conversation titles on and saves when switched off", async () => {
+  await openSettings();
+  section("AI 与模型");
+  const toggle = screen.getByRole("switch", { name: "自动生成会话标题" });
+  expect(toggle).toBeChecked();
+  fireEvent.click(toggle);
+  save();
+  await waitFor(() => expect(mocks.saveConfig).toHaveBeenCalledWith(expect.objectContaining({
+    agent_auto_title: false,
+  })));
+});
+
+it("defaults recording topics off and saves the experiment setting", async () => {
+  await openSettings();
+  section("高级与实验");
+  const toggle = screen.getByRole("switch", { name: "生成课堂主题" });
+  expect(toggle).not.toBeChecked();
+  fireEvent.click(toggle);
+  save();
+  await waitFor(() => expect(mocks.saveConfig).toHaveBeenCalledWith(expect.objectContaining({
+    experimental_video_topics: true,
+  })));
+});
+
+it("defaults to the original video UI and persists both choices from appearance settings", async () => {
+  await openSettings();
+  section("界面偏好");
+  const toggle = screen.getByRole("switch", { name: "使用新版视频工作台" });
+  expect(toggle).not.toBeChecked();
+  fireEvent.click(toggle);
+  expect(mocks.saveConfig).not.toHaveBeenCalled();
+  section("账号与连接");
+  save();
+  await waitFor(() => expect(mocks.saveConfig).toHaveBeenLastCalledWith(expect.objectContaining({ video_workspace_v2: true })));
+  section("界面偏好");
+  expect(toggle).toBeChecked();
+  fireEvent.click(toggle);
+  save();
+  await waitFor(() => expect(mocks.saveConfig).toHaveBeenLastCalledWith(expect.objectContaining({ video_workspace_v2: false })));
+});
+
+it("defaults to Canvas previews and persists both preview modes", async () => {
+  await openSettings();
+  section("界面偏好");
+  expect(screen.getByRole("combobox", { name: "文件预览方式" })).toHaveTextContent("支持的类型使用 Canvas");
+  fireEvent.mouseDown(screen.getByRole("combobox", { name: "文件预览方式" }));
+  fireEvent.click(await screen.findByRole("option", { name: "全部内联预览" }));
+  expect(mocks.saveConfig).not.toHaveBeenCalled();
+  section("账号与连接");
+  save();
+  await waitFor(() => expect(mocks.saveConfig).toHaveBeenLastCalledWith(expect.objectContaining({ file_preview_mode: "inline" })));
+  section("界面偏好");
+  fireEvent.mouseDown(screen.getByRole("combobox", { name: "文件预览方式" }));
+  fireEvent.click(await screen.findByRole("option", { name: "支持的类型使用 Canvas" }));
+  save();
+  await waitFor(() => expect(mocks.saveConfig).toHaveBeenLastCalledWith(expect.objectContaining({ file_preview_mode: "canvas" })));
+});
+
+it("offers a setup debugging entry and protects unsaved settings", async () => {
+  function CurrentPath() { return <div>路径：{useLocation().pathname}</div>; }
+  render(<MemoryRouter initialEntries={["/settings"]}><SettingsPage /><CurrentPath /></MemoryRouter>);
+  await screen.findByRole("tab", { name: "账号与连接" });
+  section("工具与诊断");
+  const launch = screen.getByRole("link", { name: "预览配置向导" });
+  expect(launch).not.toHaveAttribute("aria-disabled", "true");
+  section("账号与连接");
+  fireEvent.change(screen.getByLabelText("Canvas Token"), { target: { value: "draft-token" } });
+  section("工具与诊断");
+  expect(launch).toHaveAttribute("aria-disabled", "true");
+  save();
+  await waitFor(() => expect(launch).not.toHaveAttribute("aria-disabled", "true"));
+  fireEvent.click(launch);
+  expect(screen.getByText("路径：/setup")).toBeVisible();
+});
 
 it("keeps the footer save status across categories and failed saves, then clears it on success", async () => {
   await openSettings();
@@ -91,6 +207,12 @@ it("focuses the PPT cleanup switch from the download settings link", async () =>
   const cleanupSwitch = await screen.findByRole("switch", { name: "导出 PPT 时去除无用页面" });
   expect(screen.getByText("导出 PPT 时去除无用页面")).toBeVisible();
   await waitFor(() => expect(cleanupSwitch).toHaveFocus());
+});
+
+it("opens the external Agent settings from the Agents page link", async () => {
+  render(<MemoryRouter initialEntries={["/settings?section=ai"]}><SettingsPage /></MemoryRouter>);
+  expect(await screen.findByRole("heading", { name: "外部 Agent" })).toBeVisible();
+  expect(screen.getByRole("tab", { name: "AI 与模型" })).toHaveAttribute("aria-selected", "true");
 });
 
 it("rejects empty, out-of-range and fractional playback ports before saving", async () => {
@@ -136,6 +258,14 @@ it("links to the full-window setup guide from diagnostics", async () => {
   section("工具与诊断");
   expect(screen.getByRole("link", { name: "预览配置向导" })).toHaveAttribute("href", "/setup");
   expect(mocks.saveConfig).not.toHaveBeenCalled();
+});
+
+it("keeps token help available without the old first-run dialog", async () => {
+  config.token = "";
+  render(<MemoryRouter><SettingsPage /></MemoryRouter>);
+  fireEvent.click(await screen.findByRole("button", { name: "获取 Canvas Token" }));
+  const guide = within(screen.getByRole("dialog", { name: "获取 Canvas Token" }));
+  expect(guide.getByText("点击“创建新访问许可证”")).toBeVisible();
 });
 
 it("keeps edits across categories and saves all categories together", async () => {
@@ -192,13 +322,6 @@ it("returns to the invalid category when saving from another category", async ()
   expect(await screen.findByText("请输入有效的 Canvas Token。")).toBeVisible();
   expect(screen.getByRole("tab", { name: "账号与连接" })).toHaveAttribute("aria-selected", "true");
   expect(screen.getByLabelText("Canvas Token")).toHaveFocus();
-  expect(mocks.saveConfig).not.toHaveBeenCalled();
-  fireEvent.change(screen.getByLabelText("Canvas Token"), { target: { value: "fixed-token" } });
-  section("AI 与模型");
-  fireEvent.change(screen.getByLabelText("输出预留（tokens）"), { target: { value: "200000" } });
-  section("界面偏好"); save();
-  await waitFor(() => expect(screen.getByRole("tab", { name: "AI 与模型" })).toHaveAttribute("aria-selected", "true"));
-  expect(screen.getByRole("alert")).toBeVisible();
   expect(mocks.saveConfig).not.toHaveBeenCalled();
 });
 
@@ -307,15 +430,3 @@ it("can switch existing accounts and recover an unavailable extra login", async 
   await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("switch_account", { account: "Study" }));
   expect(mocks.changeAccount).toHaveBeenCalled();
 }, 15000);
-
-it("defaults recording topics off and saves the experiment setting", async () => {
-  await openSettings();
-  section("高级与实验");
-  const toggle = screen.getByRole("switch", { name: "生成课堂主题" });
-  expect(toggle).not.toBeChecked();
-  fireEvent.click(toggle);
-  save();
-  await waitFor(() => expect(mocks.saveConfig).toHaveBeenCalledWith(expect.objectContaining({
-    experimental_video_topics: true,
-  })));
-});

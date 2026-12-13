@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { GradeStatus } from "../lib/model";
-import ReactEcharts from "echarts-for-react";
+import ReactEcharts from "./bar_chart";
 
 // Grade Overview Component in Assignment Section
 // assignment id -> grade status

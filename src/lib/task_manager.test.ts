@@ -16,6 +16,27 @@ const flush = async () => { await Promise.resolve(); await Promise.resolve(); };
 const spec = (id: string, run: TaskSpec["run"], extra: Partial<TaskSpec> = {}): TaskSpec => ({ id, name: id, source: "files", kind: "file", run, ...extra });
 
 describe("application task executor", () => {
+  it("cancels individual queued tasks and batches by source while retaining active jobs", async () => {
+    const manager = new TaskManager(1);
+    const active = deferred();
+    const dispose = vi.fn();
+    const canceled = vi.fn(async () => {});
+    const otherSource = vi.fn(async () => {});
+    manager.enqueue(spec("running", () => active.promise));
+    manager.enqueue(spec("cancel-one", canceled, { dispose }));
+    manager.enqueue(spec("cancel-all-files", canceled, { dispose }));
+    manager.enqueue(spec("video", otherSource, { source: "video" }));
+    manager.cancel("running");
+    manager.cancel("cancel-one");
+    manager.cancelQueued("files");
+    expect(manager.getSnapshot().map((task) => task.id)).toEqual(["running", "video"]);
+    expect(dispose).toHaveBeenCalledTimes(2);
+    active.resolve();
+    await flush();
+    expect(canceled).not.toHaveBeenCalled();
+    expect(otherSource).toHaveBeenCalledOnce();
+  });
+
   it("records the failure stage and original error before retry clears the UI record", async () => {
     const manager = new TaskManager();
     const cause = new Error("offline");
@@ -90,6 +111,31 @@ describe("application task executor", () => {
     expect(manager.getSnapshot()[0].unreadCompletion).not.toBe(true);
     upload.resolve(); download.resolve();
     await flush();
+  });
+
+
+  it("re-enqueues a succeeded task with the new operation and fresh completion state", async () => {
+    const manager = new TaskManager(1);
+    const dispose = vi.fn();
+    manager.enqueue(spec("file", async () => {}, { dispose, open: vi.fn() }));
+    await flush();
+    expect(manager.getSnapshot()[0]).toMatchObject({ status: "succeeded", unreadCompletion: true });
+
+    const blocker = deferred();
+    manager.enqueue(spec("blocker", () => blocker.promise));
+    const next = vi.fn(async () => {});
+    manager.enqueue(spec("file", next, { outputPath: "updated.pdf" }));
+    manager.enqueue(spec("file", vi.fn()));
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(manager.getSnapshot()[0]).toMatchObject({ status: "queued", outputPath: "updated.pdf", canOpen: false });
+    expect(manager.getSnapshot()[0].finishedAt).toBeUndefined();
+    expect(manager.getSnapshot()[0].progress).toBeUndefined();
+    expect(manager.getSnapshot()[0].unreadCompletion).toBeUndefined();
+
+    blocker.resolve();
+    await flush();
+    expect(next).toHaveBeenCalledOnce();
+    expect(manager.getSnapshot()[0]).toMatchObject({ status: "succeeded", unreadCompletion: true });
   });
 
   it("continues without UI subscribers, deduplicates submissions and limits concurrency", async () => {
