@@ -202,12 +202,12 @@ export function FirstRunSetup({ initialConfig, onComplete, replay = false, onExi
   const optionalSteps = new Map([[2, extraReady], [3, aiSaved], [EXTERNAL_AGENTS_STEP, agentsConfirmed]]);
 
   return <Box component="main" aria-label="首次配置向导" sx={{ minHeight: "100dvh", display: "flex", flexDirection: { xs: "column", md: "row" } }}>
-    <Box component="aside" sx={{ width: { md: 280 }, flexShrink: 0, bgcolor: "action.hover", borderRight: { md: 1 }, borderBottom: { xs: 1, md: 0 }, borderColor: "divider", p: { xs: 2.5, md: 4 } }}>
-      <Stack direction="row" alignItems="center" spacing={1.5} sx={{ mb: { xs: 2, md: 7 } }}><SchoolRoundedIcon color="primary" /><Typography fontWeight={700}>Canvas Helper</Typography></Stack>
-      <Typography variant="overline" color="primary">欢迎使用</Typography>
-      <Typography variant="h4" sx={{ mt: 1, mb: 3 }}>首次配置</Typography>
+    <Box component="aside" sx={{ width: { md: 280 }, flexShrink: 0, bgcolor: "action.hover", borderRight: { md: 1 }, borderBottom: { xs: 1, md: 0 }, borderColor: "divider", p: { xs: 2.5, md: 4 },
+      display: "flex", flexDirection: { xs: "row", md: "column" }, alignItems: { xs: "center", md: "stretch" }, gap: 2, flexWrap: { xs: "wrap", md: "nowrap" } }}>
+      <Stack direction="row" alignItems="center" spacing={1.5} sx={{ mb: { md: 3 } }}><SchoolRoundedIcon color="primary" /><Typography fontWeight={700}>Canvas Helper</Typography></Stack>
+      <Typography variant="h4" sx={{ display: { xs: "none", md: "block" } }}>首次配置</Typography>
       {accounts && accounts.all_accounts.length > 1 && (
-        <TextField select fullWidth size="small" label="当前账号" sx={{ mb: 2 }} value={accounts.current_account}
+        <TextField select size="small" label="当前账号" sx={{ width: { xs: 160, md: "100%" }, ml: { xs: "auto", md: 0 } }} value={accounts.current_account}
           disabled={busy || loginSaving || importing}
           onChange={(event) => {
             const account = event.target.value;
@@ -222,11 +222,10 @@ export function FirstRunSetup({ initialConfig, onComplete, replay = false, onExi
           <StepLabel optional={optionalSteps.has(index) ? <Typography variant="caption">{step > index && !optionalSteps.get(index) ? "已跳过" : "可跳过"}</Typography> : undefined}>{label}</StepLabel>
         </Step>)}
       </Stepper>
-      <Typography variant="body2" color="text.secondary" sx={{ display: { md: "none" } }} aria-live="polite">第 {step + 1} / {steps.length} 步 · {steps[step]}</Typography>
     </Box>
     <Box sx={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column" }}>
       <Box sx={{ flex: 1, width: "100%", maxWidth: 920, mx: "auto", p: { xs: 2.5, sm: 4, lg: 6 } }}>
-        <Chip size="small" variant="outlined" color="primary" label={`第 ${step + 1} 步 / 共 ${steps.length} 步${optionalSteps.has(step) ? " · 可选" : ""}`} sx={{ mb: 2.5 }} />
+        <Chip size="small" variant="outlined" color="primary" aria-live="polite" label={`第 ${step + 1} 步 / 共 ${steps.length} 步${optionalSteps.has(step) ? " · 可选" : ""}`} sx={{ mb: 2.5 }} />
         <Typography component="h1" variant="h3" tabIndex={-1} ref={titleRef} sx={{ outline: "none", mb: 1.5 }}>{titles[step]}</Typography>
         <Typography color="text.secondary" sx={{ mb: 4 }}>{descriptions[step]}</Typography>
         <Stack spacing={3}>

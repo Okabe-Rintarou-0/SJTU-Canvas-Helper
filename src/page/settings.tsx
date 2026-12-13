@@ -431,20 +431,32 @@ export default function SettingsPage() {
     [updateField]
   );
 
+  const persistSettings = useCallback(async (draft: AppConfig, success?: string) => {
+    try {
+      // QR login saves independently while this form stays open.
+      const { ja_auth_cookie } = await getConfig();
+      await saveConfig({ ...draft, ja_auth_cookie });
+      if (session !== currentAccountSession()) return false;
+      setInitialSnapshot(settingsSnapshot(draft));
+      if (success) messageApi.success(success);
+      return true;
+    } catch (e) {
+      if (session === currentAccountSession()) messageApi.error(String(e));
+      return false;
+    }
+  }, [messageApi, session]);
+
   // Auto-save debug_mode immediately on toggle
   const prevDebugModeRef = useRef(formData?.debug_mode);
   useEffect(() => {
     if (!formData) return;
     if (prevDebugModeRef.current !== undefined && prevDebugModeRef.current !== formData.debug_mode) {
       prevDebugModeRef.current = formData.debug_mode;
-      saveConfig(formData).then(
-        () => messageApi.success(formData.debug_mode ? "Debug 模式已开启" : "Debug 模式已关闭"),
-        (e) => messageApi.error("保存失败：" + e)
-      );
+      void persistSettings(formData, formData.debug_mode ? "Debug 模式已开启" : "Debug 模式已关闭");
     } else {
       prevDebugModeRef.current = formData.debug_mode;
     }
-  }, [formData?.debug_mode, formData, messageApi]);
+  }, [formData, persistSettings]);
 
   const handleLlmTemperatureChange = useCallback(
     (rawValue: string) => {
@@ -615,12 +627,13 @@ export default function SettingsPage() {
     return valid;
   }, [formData]);
 
-  const handleSaveConfig = useCallback(async () => {
+  const handleSaveConfig = async () => {
     if (!formData) {
       return;
     }
 
     const valid = await validateForm();
+    if (session !== currentAccountSession()) return;
     if (!valid) {
       setActiveSection(!formData.token.trim() ? "account" : "storage");
       messageApi.error("请先修正表单中的错误，再保存设置。");
@@ -634,18 +647,8 @@ export default function SettingsPage() {
       return;
     }
 
-    try {
-      await saveConfig(formData);
-      if (session !== currentAccountSession()) return;
-      setInitialSnapshot(settingsSnapshot(formData));
-      messageApi.success("保存成功！");
-      if (rawConfig) {
-        await getRawConfig();
-      }
-    } catch (e) {
-      if (session === currentAccountSession()) messageApi.error(String(e));
-    }
-  }, [formData, messageApi, rawConfig, validateForm, proxyPortError, session]);
+    if (await persistSettings(formData, "保存成功！") && rawConfig) await getRawConfig();
+  };
 
   const handleTestToken = async () => {
     const token = formData?.token ?? "";
@@ -813,31 +816,12 @@ export default function SettingsPage() {
           color: "text.primary",
         }}
       >
-        <SettingsShell active={activeSection} onSectionChange={setActiveSection} dirty={dirty} onSave={() => void handleSaveConfig()}>
+        <SettingsShell active={activeSection} onSectionChange={setActiveSection} account={currentAccount} dirty={dirty} onSave={() => void handleSaveConfig()}>
             <SettingsPanel id="account" active={activeSection}>
               <Card sx={cardSx}>
                 <CardContent sx={{ p: { xs: 2.5, md: 3 } }}>
                   <Stack spacing={2.5}>
-                    <Stack
-                      direction={{ xs: "column", sm: "row" }}
-                      justifyContent="space-between"
-                      spacing={1.5}
-                      sx={{ width: "100%" }}
-                    >
-                      <Box>
-                        <Typography variant="h5">账号设置</Typography>
-                      </Box>
-                      <Chip
-                        color="primary"
-                        variant="outlined"
-                        label={`当前账号：${currentAccount || "未选择"}`}
-                        sx={{
-                          maxWidth: "100%",
-                          alignSelf: "flex-start",
-                          flexShrink: 0,
-                        }}
-                      />
-                    </Stack>
+                    <Typography variant="h5">账号设置</Typography>
 
                     {accountMode === "select" ? (
                       <Box
@@ -860,7 +844,7 @@ export default function SettingsPage() {
                           onChange={(event) =>
                             void handleSwitchAccount(event.target.value)
                           }
-                          helperText="切换后会自动加载该账号的完整配置。"
+                          helperText={dirty ? "切换账号会丢弃未保存的修改。" : undefined}
                         >
                           {accounts.map((account) => (
                             <MenuItem key={account} value={account}>
@@ -1257,11 +1241,7 @@ export default function SettingsPage() {
                             setEditingKey(null);
                             setEditingBaseUrl(null);
                             setEditingModel(null);
-                            try {
-                              await saveConfig(next);
-                            } catch (e) {
-                              messageApi.error(e as string);
-                            }
+                            await persistSettings(next);
                           }}
                         >
                           {(formData?.llm_api_keys ?? []).length === 0 ? (
@@ -1328,7 +1308,7 @@ export default function SettingsPage() {
                                       const newActive = formData.llm_active_api_key === entry.name ? editingName.trim() : formData.llm_active_api_key;
                                       const next = { ...formData, llm_api_keys: updated, llm_active_api_key: newActive };
                                       setFormData(next);
-                                      try { await saveConfig(next); } catch (e) { messageApi.error(e as string); }
+                                      await persistSettings(next);
                                     }}
                                     placeholder="Key 名称"
                                     autoComplete="off"
@@ -1349,7 +1329,7 @@ export default function SettingsPage() {
                                       );
                                       const next = { ...formData, llm_api_keys: updated, llm_api_key: keyVal };
                                       setFormData(next);
-                                      try { await saveConfig(next); } catch (e) { messageApi.error(e as string); }
+                                      await persistSettings(next);
                                     }}
                                     placeholder="sk-…"
                                     autoComplete="off"
@@ -1394,7 +1374,7 @@ export default function SettingsPage() {
                                         ...(val ? { llm_base_url: val } : {}),
                                       };
                                       setFormData(next);
-                                      try { await saveConfig(next); } catch (e) { messageApi.error(e as string); }
+                                      await persistSettings(next);
                                     }}
                                     placeholder={formData?.llm_base_url || DEFAULT_LLM_BASE_URL}
                                     autoComplete="off"
@@ -1424,7 +1404,7 @@ export default function SettingsPage() {
                                       );
                                       const next = { ...formData, llm_api_keys: updated, ...(val ? { llm_model: val } : {}) };
                                       setFormData(next);
-                                      try { await saveConfig(next); } catch (e) { messageApi.error(e as string); }
+                                      await persistSettings(next);
                                     }}
                                     renderInput={(params) => (
                                       <TextField
@@ -1644,12 +1624,7 @@ export default function SettingsPage() {
                             setNewKeyBaseUrl("");
                             setNewKeyModel("");
                             setShowAddKeyDialog(false);
-                            try {
-                              await saveConfig(next);
-                              messageApi.success(`已添加 API Key「${name}」。`);
-                            } catch (e) {
-                              messageApi.error(e as string);
-                            }
+                            await persistSettings(next, `已添加 API Key「${name}」。`);
                           }}
                         >
                           添加

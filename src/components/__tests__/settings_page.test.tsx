@@ -59,7 +59,7 @@ async function openSettings() {
   await screen.findByRole("tab", { name: "账号与连接" });
 }
 function section(name: string) { fireEvent.click(screen.getByRole("tab", { name })); }
-function save() { fireEvent.click(screen.getAllByRole("button", { name: "保存全部设置" })[0]); }
+function save() { fireEvent.click(screen.getByRole("button", { name: "保存全部设置" })); }
 
 it("saves external Agent availability independently for each provider", async () => {
   await openSettings();
@@ -180,6 +180,7 @@ it("keeps the footer save status across categories and failed saves, then clears
   fireEvent.change(screen.getByLabelText("Canvas Token"), { target: { value: "updated-token" } });
   const reminder = screen.getByText("修改尚未保存");
   section("高级与实验");
+  expect(screen.getByText("当前账号：Default")).toBeVisible();
   expect(reminder).toBeVisible();
   mocks.saveConfig.mockRejectedValueOnce("保存失败");
   save();
@@ -347,6 +348,16 @@ it("retains token visibility, token test, folder selection and account creation"
   await screen.findByRole("combobox", { name: "选择账号" });
 });
 
+it("keeps an extra login saved while the settings form was open", async () => {
+  await openSettings();
+  config.ja_auth_cookie = "new-login";
+  fireEvent.change(screen.getByLabelText("Canvas Token"), { target: { value: "edited-token" } });
+  save();
+  await waitFor(() => expect(mocks.saveConfig).toHaveBeenCalledWith(expect.objectContaining({
+    token: "edited-token", ja_auth_cookie: "new-login",
+  })));
+});
+
 it("retains API Key creation, editing and removal", async () => {
   await openSettings(); section("AI 与模型");
   fireEvent.click(screen.getByRole("button", { name: "添加 Key" }));
@@ -361,6 +372,7 @@ it("retains API Key creation, editing and removal", async () => {
   const name = screen.getByLabelText("名称");
   fireEvent.change(name, { target: { value: "Renamed" } }); fireEvent.blur(name);
   await waitFor(() => expect(mocks.saveConfig).toHaveBeenLastCalledWith(expect.objectContaining({ llm_active_api_key: "Renamed" })));
+  await screen.findByText("所有设置已同步");
   section("界面偏好"); section("AI 与模型");
   expect(screen.getByLabelText("名称")).toHaveValue("Renamed");
   fireEvent.click(screen.getByRole("button", { name: "删除此 Key" })); save();
