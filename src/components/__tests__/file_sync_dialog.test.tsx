@@ -28,7 +28,7 @@ const plan: SyncPlan = {
 it.each([
   ["local", "\\\\server\\share\\课程/课件", "\\\\server\\share \\ 课程 \\ 课件"],
   ["local", "/home/course/课件", "/home / course / 课件"],
-  ["cloud", "/Canvas//2024-2025 春/大学英语 (5)/", "交大云盘 / Canvas / 2024-2025 春 / 大学英语 (5)"],
+  ["cloud", "/Canvas//2024-2025 春/大学英语 (5)/课件/", "交大云盘 / Canvas / 2024-2025 春 / 大学英语 (5) / 课件"],
 ] as const)("shows the same %s path levels before and after scanning %s", async (target, path, formatted) => {
   vi.mocked(invoke).mockResolvedValueOnce({ ...plan, targetDir: path });
   const syncTargets = { ...targets, [target === "local" ? "localDir" : "cloudDir"]: path };

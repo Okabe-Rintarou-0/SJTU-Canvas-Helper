@@ -727,6 +727,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn text_summary_refreshes_rejected_tokens() {
+        for (status, body) in [(401, serde_json::Value::Null), (200, serde_json::json!({"status": 10013, "data": null}))] {
+            let server = MockServer::start();
+            let base = server.base_url();
+            let launch_url = server.url("/launch");
+            let expiry = chrono::Utc::now().timestamp() + 3600;
+            let old = jwt(expiry, "old");
+            let fresh = jwt(expiry, "fresh");
+            let mut launch = server.mock(|when, then| {
+                when.path("/launch");
+                then.status(302).header("Location", format!("/ui/#/?jwt_token={old}"));
+            });
+            let client = Client::new_without_proxy(base.as_str(), "", "", "", None);
+            client.video_auth.browser.lock().await.session = Some(
+                reqwest::Client::builder().no_proxy().redirect(Policy::none()).build().unwrap(),
+            );
+            client.with_video_launch(&launch_url, |_| async { Ok(()) }).await.unwrap();
+            launch.delete();
+            let refresh = server.mock(|when, then| {
+                when.path("/launch");
+                then.status(302).header("Location", format!("/ui/#/?jwt_token={fresh}"));
+            });
+            let rejected = server.mock(|when, then| {
+                when.path("/v1/course/ai/textSummary/123456").header("jwt-token", &old);
+                then.status(status).json_body(body);
+            });
+            let ready = server.mock(|when, then| {
+                when.path("/v1/course/ai/textSummary/123456").header("jwt-token", &fresh)
+                    .header("referer", "https://v.sjtu.edu.cn/jy-application-resourcemanage-ui/");
+                then.json_body(serde_json::json!({"data": null}));
+            });
+            assert!(client.get_video_text_summary_at(&base, &launch_url, 123456).await.unwrap().is_empty());
+            rejected.assert_hits(1);
+            refresh.assert_hits(1);
+            ready.assert_hits(1);
+        }
+    }
+
+    #[tokio::test]
+    async fn ppt_requests_refresh_rejected_tokens_and_bound_request_time() {
+        for (http_status, api_error) in [
+            (401, serde_json::Value::Null),
+            (403, serde_json::Value::Null),
+            (200, serde_json::json!({"status": 10013, "data": null})),
+            (200, serde_json::json!({"status": 200, "code": "10013", "data": null})),
+        ] {
+            let server = MockServer::start();
+            let base = server.base_url();
+            let launch_url = server.url("/launch");
+            let expiry = chrono::Utc::now().timestamp() + 3600;
+            let old_token = jwt(expiry, "old");
+            let new_token = jwt(expiry, "new");
+            let mut launch = server.mock(|when, then| {
+                when.path("/launch");
+                then.status(302).header("Location", format!("/ui/#/?jwt_token={old_token}"));
+            });
+            let client = Client::new_without_proxy(base.as_str(), "", "", "", None);
+            client.video_auth.browser.lock().await.session = Some(
+                reqwest::Client::builder().no_proxy().redirect(Policy::none()).build().unwrap(),
+            );
+            client.with_video_launch(&launch_url, |_| async { Ok(()) }).await.unwrap();
+            launch.assert_hits(1);
+            launch.delete();
+            let refresh = server.mock(|when, then| {
+                when.path("/launch");
+                then.status(302).header("Location", format!("/ui/#/?jwt_token={new_token}"));
+            });
+            let rejected = server.mock(|when, then| {
+                when.path("/v1/course/ai/ppt").query_param("courseId", "1").header("jwt-token", &old_token);
+                then.status(http_status).json_body(api_error);
+            });
+            let ready = server.mock(|when, then| {
+                when.path("/v1/course/ai/ppt").query_param("courseId", "1").header("jwt-token", &new_token);
+                then.json_body(serde_json::json!({"data": {"docList": [{"imageUrl": "https://example.test/slide.png"}]}}));
+            });
+            assert_eq!(client.get_ppt_at(&base, &launch_url, 1, Duration::from_secs(3)).await.unwrap().len(), 1);
+            rejected.assert_hits(1);
+            ready.assert_hits(1);
+            refresh.assert_hits(1);
+
+            if http_status == 401 {
+                let delayed = server.mock(|when, then| {
+                    when.path("/v1/course/ai/ppt").query_param("courseId", "2").header("jwt-token", &new_token);
+                    then.delay(Duration::from_secs(2)).json_body(serde_json::json!({"data": null}));
+                });
+                let error = client.get_ppt_at(&base, &launch_url, 2, Duration::from_millis(250)).await.unwrap_err();
+                assert!(matches!(error, AppError::Network(error) if error.is_timeout()));
+                delayed.assert_hits(1);
+                refresh.assert_hits(1);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn concurrent_video_token_rejections_share_a_refresh() {
         let server = MockServer::start();
         let url = server.url("/launch");

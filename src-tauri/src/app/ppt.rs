@@ -249,6 +249,20 @@ mod tests {
     }
 
     #[test]
+    fn pdf_export_distinguishes_empty_upstream_from_cleanup_exclusions() {
+        for cleanup in [false, true] {
+            let error = prepare_ppt_export(Vec::new(), cleanup).unwrap_err();
+            assert!(matches!(error, crate::error::AppError::VideoAssetUnavailable(_)));
+            assert_eq!(error.to_string(), PPT_PENDING);
+        }
+        let mut desktop = slide("3", &["Windows"]);
+        desktop.ocr_text = "回收站 此电脑 网络 在此键入进行搜索 2026/9/29".into();
+        assert_eq!(prepare_ppt_export(vec![desktop.clone()], false).unwrap().0.len(), 1);
+        let error = prepare_ppt_export(vec![desktop], true).unwrap_err();
+        assert_eq!(error.to_string(), "PPT 页面已全部被清理，可关闭“导出 PPT 时去除无用页面”后重试");
+    }
+
+    #[test]
     fn timestamps_use_seconds_and_reject_invalid_times() {
         assert_eq!(slide_seconds("356.9"), Some(356));
         assert_eq!(slide_seconds("00:05:56"), Some(356));
@@ -1105,6 +1119,25 @@ pub fn clean_up_slides(
     let (slides, filter_notes) = filter_export_slides(slides, enabled);
     notes.extend(filter_notes);
     (slides, notes)
+}
+
+pub(super) const PPT_PENDING: &str = "PPT 切片暂未生成（交大平台通常晚于回放生成）";
+
+pub(super) fn prepare_ppt_export(
+    slides: Vec<CanvasVideoPPT>,
+    cleanup: bool,
+) -> crate::error::Result<(Vec<CanvasVideoPPT>, Vec<String>)> {
+    use crate::error::AppError;
+    if slides.is_empty() {
+        return Err(AppError::VideoAssetUnavailable(PPT_PENDING.into()));
+    }
+    let (slides, notes) = clean_up_slides(slides, cleanup);
+    if slides.is_empty() {
+        return Err(AppError::VideoDownloadError(
+            "PPT 页面已全部被清理，可关闭“导出 PPT 时去除无用页面”后重试".into(),
+        ));
+    }
+    Ok((slides, notes))
 }
 
 /// Merge two independent timelines without assigning a whole slide to every subtitle line.

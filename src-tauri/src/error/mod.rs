@@ -58,9 +58,15 @@ pub enum AppError {
     OpenStdoutError,
     #[error("Failed to open stderr")]
     OpenStderrError,
-    #[error("Failed to download video {0}")]
+    #[error("{0}")]
     VideoDownloadError(String),
-    #[error("Failed to download video {0}")]
+    #[error("{0}")]
+    VideoMetadataError(String),
+    #[error("{0}")]
+    VideoAssetUnavailable(String),
+    #[error("视频同步已取消")]
+    VideoSyncCancelled,
+    #[error("课堂视频授权失败：{0}。请刷新后重试，或前往设置检查登录状态")]
     VideoAuthorizationError(String),
     #[error("Unsupported file extension {0}")]
     UnsupportedFileExtensionError(String),
@@ -84,3 +90,14 @@ impl serde::Serialize for AppError {
 }
 
 pub type Result<T> = std::result::Result<T, AppError>;
+
+pub(crate) async fn unless_cancelled<T>(
+    cancel: &tokio_util::sync::CancellationToken,
+    work: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(AppError::VideoSyncCancelled),
+        result = work => result,
+    }
+}

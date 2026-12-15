@@ -424,7 +424,7 @@ export default function FileSyncDialog({
                       suffix={selectedCourses.length === 0 && includePersonalFiles ? ["我的Canvas文件"] : [
                         sharedTerm ? safeFileSegment(sharedTerm) : { placeholder: "<学期>" },
                         { placeholder: "<课程名>" },
-                        ...(target === "local" ? ["课件"] : []),
+                        "课件",
                       ]} />
                   )}
                 </Typography>

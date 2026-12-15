@@ -1200,6 +1200,10 @@ pub struct CanvasVideo {
     /// Raw transcript/PPT readiness hint from the list; None means unknown.
     #[serde(default)]
     pub ai_available: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ppt_available: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_available: Option<bool>,
     pub availability: String,
     pub availability_label: String,
 }

@@ -248,12 +248,12 @@ fn edge_exclusions(
 ) -> Result<Vec<SummaryExclusion>> {
     let start = match leading_end {
         Some(id) if id < total => id + 1,
-        Some(_) => return Err(error("片头闲聊边界越界")),
+        Some(_) => return Err(error("课前片段边界越界")),
         None => 0,
     };
     let end = trailing_start.unwrap_or(total);
     if trailing_start.is_some_and(|id| id >= total) || start >= end {
-        return Err(error("闲聊边界无效或覆盖了全部授课"));
+        return Err(error("课前课后片段边界无效或覆盖了全部授课"));
     }
     Ok((0..start)
         .chain(end..total)
@@ -556,7 +556,7 @@ async fn lecture_plan(
             id == 0 || id >= source.len() || !(id - 1..source.len()).all(|i| shown.contains(&i))
         })
     {
-        return Err(error("闲聊边界缺少连续上下文证据"));
+        return Err(error("课前课后片段边界缺少连续上下文证据"));
     }
     let excluded = edge_exclusions(
         source.len(),

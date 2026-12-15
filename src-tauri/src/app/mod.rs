@@ -17,6 +17,8 @@ mod constants;
 pub mod jbox;
 pub mod video;
 pub mod video_library;
+pub mod video_sync;
+pub mod video_media;
 mod video_artifacts;
 pub(crate) mod ppt;
 #[cfg(test)]

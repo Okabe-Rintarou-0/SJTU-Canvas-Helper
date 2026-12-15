@@ -1,12 +1,13 @@
 use super::App;
 use crate::{
     client::{constants::JBOX_BASE_URL, jbox::normalize_jbox_path},
-    error::{AppError, Result},
+    error::{unless_cancelled, AppError, Result},
     model::{Account, JBoxEntry, JBoxLoginInfo},
 };
 use serde::Serialize;
 use std::future::Future;
 use tauri::Url;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -120,7 +121,16 @@ impl App {
         expected: Option<&str>,
         operation: impl Fn(JBoxLoginInfo) -> F + Send,
     ) -> Result<T> {
-        let (account, info, _) = self.jbox_session(expected).await?;
+        self.with_jbox_retry_cancelable(expected, &CancellationToken::new(), operation).await
+    }
+
+    pub(super) async fn with_jbox_retry_cancelable<T, F: Future<Output = Result<T>> + Send>(
+        &self,
+        expected: Option<&str>,
+        cancel: &CancellationToken,
+        operation: impl Fn(JBoxLoginInfo) -> F + Send,
+    ) -> Result<T> {
+        let (account, info, _) = unless_cancelled(cancel, self.jbox_session(expected)).await?;
         if !info.access_token.is_empty() {
             let attempt = operation(info.clone()).await;
             if !matches!(attempt, Err(AppError::JBoxAuthExpired)) {
@@ -128,15 +138,15 @@ impl App {
             }
         }
         let account_name = serde_json::to_value(account)?;
-        let refreshed = {
+        let refreshed = unless_cancelled(cancel, async {
             let _login = LOGIN.lock().await;
             let (_, current, _) = self.jbox_session(account_name.as_str()).await?;
             if current.access_token.is_empty() || current == info {
-                self.refresh_jbox_login(account_name.as_str()).await?
+                self.refresh_jbox_login(account_name.as_str()).await
             } else {
-                current
+                Ok(current)
             }
-        };
+        }).await?;
         operation(refreshed).await
     }
 
