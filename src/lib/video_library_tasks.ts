@@ -4,7 +4,9 @@ import type { CanvasVideo, VideoInfo, VideoPlayInfo } from "./model";
 import { enqueueTask } from "./task_runtime";
 import { taskManager } from "./task_manager";
 import { defaultDownloadPath, downloadDirectory, type DownloadCourse } from "./downloads";
-import { recordingKey, type VideoExportOptions, type VideoSession } from "./video_library";
+import { notifyVideoSync } from "./video_sync";
+import { recordingKey, recordingMaterialAvailability, videoMaterialMessages, type VideoExportOptions, type VideoSession } from "./video_library";
+import { videoErrorMessage } from "./video_errors";
 
 export function enqueueVideoTrack(video: CanvasVideo, track: VideoPlayInfo, index: number, course?: DownloadCourse) {
   const name = `${Array.from(video.videoName, (c) => c.charCodeAt(0) < 32 ? "_" : c).join("").replace(/[<>:"/\\|?*]/g, "_")}_机位${index + 1}.mp4`;
@@ -12,7 +14,10 @@ export function enqueueVideoTrack(video: CanvasVideo, track: VideoPlayInfo, inde
     id: `video:${course?.id ?? "other"}:${track.id}:${name}`, name, source: "video", kind: "video", context: course?.name,
     event: { channel: "video_download://progress", id: String(track.id) },
     locks: [`save:${name}`], stage: "正在下载",
-    run: () => invoke("download_video", { video: { ...track, name, key: track.id, index }, saveName: name, ...(course ? { course } : {}) }),
+    run: async () => {
+      await invoke("download_video", { video: { ...track, name, key: track.id, index }, saveName: name, trackNumber: index + 1, recording: recordingRequest(video), ...(course ? { course } : {}) });
+      notifyVideoSync();
+    },
     open: () => invoke("open_file", { name, kind: "video", ...(course ? { course } : {}) }),
   });
 }
@@ -23,26 +28,33 @@ export async function saveRecordingMaterial(video: CanvasVideo, kind: "ppt" | "s
   if (!outputPath) return false;
   const name = outputPath.split(/[/\\]/).pop()!;
   enqueueTask({
-    id: `${kind}:${outputPath}`, name, outputPath, kind, source: "video", locks: [`path:${outputPath.toLowerCase()}`],
+    id: `${kind}:${crypto.randomUUID()}`, name, outputPath, kind, source: "video", locks: [`path:${outputPath.toLowerCase()}`],
     event: kind === "ppt" ? { channel: "ppt_download://progress", id: `ppt_${name}` } : undefined,
     run: async ({ update }) => {
       if (kind === "subtitle") {
         const srt = await invoke<string>("get_video_subtitle_srt", { request: recordingRequest(video) });
-        if (!srt) throw new Error("该小节暂无可用字幕");
-        await invoke("save_path_file", { path: outputPath, content: Array.from(new TextEncoder().encode(srt)) });
+        if (!srt) throw new Error("暂无可用字幕（交大平台可能尚未生成字幕）");
+        await invoke("save_path_file", { path: outputPath, content: Array.from(new TextEncoder().encode(srt)), recording: recordingRequest(video) });
+        notifyVideoSync();
       } else {
-        const candidates = [video, ...(video.alternatives ?? [])].filter((v) => v.source !== "legacy");
-        if (!candidates.length) throw new Error("此来源不提供 PPT 切片");
-        let lastError: unknown;
-        for (const candidate of candidates) {
+        const availability = recordingMaterialAvailability(video, "ppt");
+        if (availability === "legacy") throw new Error(videoMaterialMessages.legacy);
+        if (availability === "pending") throw new Error(videoMaterialMessages.pptPending);
+        const ids = [...new Set([video, ...(video.alternatives ?? [])]
+          .filter((candidate) => candidate.source !== "legacy" && candidate.pptAvailable !== false)
+          .map((candidate) => Number(candidate.videoId))
+          .filter((id) => Number.isSafeInteger(id) && id > 0))];
+        if (!ids.length) throw new Error("录像来源缺少可用于获取 PPT 的小节编号");
+        const errors = new Set<string>();
+        for (const courseId of ids) {
           try {
-            const info = await invoke<VideoInfo>("get_video_play_info", { source: candidate.source, videoId: candidate.videoId });
-            const notes = await invoke<string[]>("download_ppt", { courseId: info.courId, savePath: outputPath });
+            const notes = await invoke<string[]>("download_ppt", { courseId, savePath: outputPath, recording: recordingRequest(video) });
+            notifyVideoSync();
             if (notes?.length) update({ log: notes.join("\n") });
             return;
-          } catch (e) { lastError = e; }
+          } catch (error) { errors.add(videoErrorMessage(error)); }
         }
-        throw lastError;
+        throw new Error([...errors].join("；"));
       }
     },
     open: () => invoke("open_local_path", { path: outputPath }),
@@ -62,7 +74,7 @@ export async function resolveRecording(video: CanvasVideo): Promise<{ info: Vide
       const info = await invoke<VideoInfo>("get_video_play_info", { source: candidate.source, videoId: candidate.videoId });
       if (info.videoPlayResponseVoList.length) return { info, source: candidate.source };
       errors.push("暂无可播放机位");
-    } catch (error) { errors.push(String(error)); }
+    } catch (error) { errors.push(videoErrorMessage(error)); }
   }
   throw new Error(errors.join("；"));
 }
@@ -96,11 +108,17 @@ export async function enqueueVideoExports(scopes: VideoSession[], options: Video
           const result = await invoke<{ paths: string[]; warnings: string[]; notes?: string[] }>("export_video_materials", {
             requests: items, kind, directory: folder, name, onProgress, allTracks: options.tracks === "all",
             ...(kind === "video" && Array.isArray(options.tracks) ? { trackNumbers: options.tracks } : {}),
+            ...(kind === "video" && options.dubSilentTracks ? { dubSilentTracks: true } : {}),
+            ...(kind === "video" && options.subtitleEmbed ? { subtitleEmbed: options.subtitleEmbed } : {}),
           });
-          setOpen(() => invoke("open_local_path", { path: result.paths.length === 1 ? result.paths[0] : folder }));
+          notifyVideoSync();
+          if (result.paths.length) setOpen(() => invoke("open_local_path", { path: result.paths.length === 1 ? result.paths[0] : folder }));
           if (result.warnings.length) {
-            update({ log: `已保存：\n${result.paths.join("\n")}\n${(result.notes ?? []).join("\n")}\n未完成：\n${result.warnings.join("\n")}` });
-            throw new Error(`部分资料未完成：已保存 ${result.paths.length} 个文件，${result.warnings.length} 项失败。请查看任务详情。`);
+            const saved = result.paths.length ? ["已保存：", ...result.paths] : [];
+            update({ log: [...saved, ...(result.notes ?? []), "未完成：", ...result.warnings].join("\n") });
+            throw new Error(result.paths.length
+              ? `部分资料未完成：已保存 ${result.paths.length} 个文件，${result.warnings.length} 项失败。请查看任务详情。`
+              : "资料导出未完成。请查看任务详情。");
           }
           update({ stage: "已完成", progress: 100, log: [...result.paths, ...(result.notes ?? [])].join("\n") });
         },
