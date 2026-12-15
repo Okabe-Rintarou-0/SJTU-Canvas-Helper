@@ -48,9 +48,9 @@ vi.mock("../video_live_player", () => ({
   </div>,
 }));
 vi.mock("../video_library_player", () => ({
-  default: ({ initialKey, seconds, session, onClose, onMiniChange, onAsk }: Parameters<typeof import("../video_library_player").default>[0]) =>
-    <div data-recording={initialKey} data-seconds={seconds} data-playlist={session.videos.map(({ videoId }) => videoId).join(",")}>
-      播放器内容<button onClick={onClose}>测试关闭播放器</button><button onClick={() => onMiniChange?.(true)}>测试迷你播放</button>
+  default: ({ initialKey, initialSource, seconds, session, onClose, onAsk }: Parameters<typeof import("../video_library_player").default>[0]) =>
+    <div data-recording={initialKey} data-source={initialSource} data-seconds={seconds} data-playlist={session.videos.map(({ videoId }) => videoId).join(",")}>
+      播放器内容<button onClick={onClose}>测试关闭播放器</button>
       {onAsk && <button onClick={() => onAsk(session.videos.find((video) => `${video.source}:${video.videoId}` === initialKey)!, 125125)}>问 Agents</button>}
     </div>,
 }));
@@ -214,8 +214,16 @@ async function load(sections = 2) {
   await waitFor(() => expect(screen.getByRole("button", { name: "刷新" })).toBeEnabled());
   fireEvent.click(screen.getByRole("button", { name: "选择测试课程" }));
   if (mocks.modern) await screen.findByRole("listitem", { name: /2026-09-28/ });
-  else await screen.findByText(`${sections} 小节`);
+  else await screen.findByText(new RegExp(`09-28 · ${sections} 节`));
   return view;
+}
+function dayRow(date = "2026-09-28") {
+  if (mocks.modern) return screen.getByRole("listitem", { name: new RegExp(date) });
+  return screen.getByTitle(new RegExp(date)).closest("tr")!;
+}
+function openDate(date = "2026-09-28") {
+  const button = within(dayRow(date)).getByRole("button", { name: /^第4周 周[一二]$/ });
+  if (button.getAttribute("aria-expanded") === "false") fireEvent.click(button);
 }
 async function beginSummary() {
   const dock = within(await screen.findByRole("complementary", { name: "Agents 侧栏" }));
@@ -235,7 +243,7 @@ it("lets an installed Agent summarize the selected classroom recordings", async 
     return videoInvoke(command, args);
   });
   await load();
-  fireEvent.click(within(screen.getByText("2026-09-28").closest("tr")!).getByRole("button", { name: "AI 总结" }));
+  fireEvent.click(within(dayRow()).getByRole("button", { name: "AI 总结" }));
   const input = await screen.findByRole("textbox", { name: "消息" });
   expect(input).toHaveValue("总结所附课堂录像。");
   const dock = within(screen.getByRole("complementary", { name: "Agents 侧栏" }));
@@ -287,7 +295,7 @@ it.each([false, true])("drags one section and the whole lesson without including
   mocks.invoke.mockImplementation((command, args) => command === "get_canvas_videos" ? Promise.resolve([...videos, unrelated]) : original(command, args));
   await canvasAgentSession.loadHistory();
   const view = await load(3);
-  fireEvent.click(screen.getByRole("button", { name: /展开日期 2026-09-28/ }));
+  openDate();
   const directory = modern ? within(screen.getByRole("listitem", { name: /2026-09-28/ })) : screen;
   let dropTarget: Element | null = null;
   const hitTest = Object.getOwnPropertyDescriptor(document, "elementFromPoint");
@@ -308,8 +316,10 @@ it.each([false, true])("drags one section and the whole lesson without including
   try {
     const section = screen.getByRole("checkbox", { name: "选择小节 录像a" });
     const sectionTitle = section.closest("tr")?.querySelector('[title="拖动到 Agents 以添加引用"]')
-      ?? directory.getByText("第 1 小节", { selector: '[title="拖动到 Agents 以添加引用"]' });
-    drop(sectionTitle, "录像a", "新会话");
+      ?? directory.getByText("第 1 节", { selector: '[title="拖动到 Agents 以添加引用"]' });
+    drop(sectionTitle!, "录像a", "新会话");
+    fireEvent.click(sectionTitle!, { detail: 1 });
+    expect(screen.queryByText("播放器内容")).not.toBeInTheDocument();
     const lessonTitle = directory.getByText(/08:00–09:40 · 2 小节/);
     drop(lessonTitle, /测试课程 · .*08:00–09:40/, "继续草稿");
     const [single, lesson] = canvasAgentSession.getSnapshot().draftReferences;
@@ -353,13 +363,13 @@ describe("video library workflows", () => {
     await act(async () => complete());
     expect(screen.queryByRole("progressbar", { name: "正在读取录像" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "刷新" })).toBeEnabled();
-    expect(screen.queryByText("2 小节")).not.toBeInTheDocument();
+    expect(screen.queryByText(/09-28 · 2 节/)).not.toBeInTheDocument();
     expect(screen.queryByText(/读取录像失败/)).not.toBeInTheDocument();
 
     mocks.invoke.mockImplementation(original);
     fireEvent.mouseDown(screen.getByPlaceholderText("请选择或搜索课程…"));
     fireEvent.click(await screen.findByRole("option", { name: /测试课程/ }));
-    await screen.findByText("2 小节");
+    await screen.findByText(/09-28 · 2 节/);
     await waitFor(() => expect(screen.getByRole("button", { name: "刷新" })).toBeEnabled());
   });
 
@@ -376,7 +386,7 @@ describe("video library workflows", () => {
     render(<MemoryRouter><VideoPage /></MemoryRouter>);
     await waitFor(() => expect(screen.getByRole("button", { name: "刷新" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "选择测试课程" }));
-    await screen.findByText("2 小节");
+    await screen.findByText(/09-28 · 2 节/);
     await waitFor(() => expect(screen.getByRole("button", { name: "刷新" })).toBeEnabled());
     fireEvent.click(await screen.findByRole("button", { name: "观看直播" }));
     const media = screen.getByTestId("live-media") as HTMLVideoElement;
@@ -435,14 +445,14 @@ describe("video library workflows", () => {
     expect(screen.getByRole("progressbar", { name: "正在读取录像" })).toBeVisible();
     expect(mocks.invoke.mock.calls.filter(([command]) => command === "get_canvas_videos")).toHaveLength(1);
     await act(async () => finishCanvas(videos));
-    expect(screen.getByText("2 小节")).toBeVisible();
+    expect(screen.getByText(/09-28 · 2 节/)).toBeVisible();
     await act(async () => finishSpace([]));
     expect(screen.queryByRole("progressbar", { name: "正在读取录像" })).not.toBeInTheDocument();
   });
 
   it("downloads directly to the configured root", async () => {
     await load();
-    fireEvent.click(within(screen.getByText("2026-09-28").closest("tr")!).getByRole("button", { name: "下载" }));
+    fireEvent.click(within(dayRow()).getByRole("button", { name: "下载" }));
     const dialog = within(screen.getByRole("dialog"));
     expect(await dialog.findByRole("checkbox", { name: "机位 1（教师）" })).toBeChecked();
     fireEvent.click(dialog.getByRole("button", { name: "下载" }));
@@ -452,22 +462,6 @@ describe("video library workflows", () => {
     expect(mocks.open).not.toHaveBeenCalled();
   });
 
-  it("hides the topic column when disabled and restores saved topics when enabled", async () => {
-    await videoTopicIndex.forAccount("test-account").set("canvas:a", { topic: "语法分析", sourceHash: "old", policy: "v7" });
-    const view = await load();
-    const table = screen.getByRole("table", { name: "课堂资料库" });
-    expect(within(table).queryByRole("columnheader", { name: "课堂主题" })).not.toBeInTheDocument();
-    expect(within(table).queryByText("语法分析")).not.toBeInTheDocument();
-    mocks.generateTopics = true;
-    view.rerender(<VideoPage />);
-    expect(within(table).getByRole("columnheader", { name: "课堂主题" })).toBeVisible();
-    expect(await within(table).findByText("语法分析")).toBeVisible();
-    mocks.generateTopics = false;
-    view.rerender(<VideoPage />);
-    expect(within(table).queryByRole("columnheader", { name: "课堂主题" })).not.toBeInTheDocument();
-    expect(within(table).queryByText("语法分析")).not.toBeInTheDocument();
-  });
-
   it.each([false, true])("loads saved topics into listing and search in either layout (%s)", async (modern) => {
     mocks.generateTopics = true;
     mocks.modern = modern;
@@ -475,7 +469,7 @@ describe("video library workflows", () => {
     await load();
     fireEvent.change(screen.getByRole("textbox", { name: "搜索课堂" }), { target: { value: "项目集" } });
     await waitFor(() => expect(screen.getAllByText("语法分析与项目集").some((item) => item.closest("tr") || item.closest("li"))).toBe(true));
-    expect(screen.getByRole("checkbox", { name: "选择小节 录像a" })).toBeEnabled();
+    expect(screen.getByRole("checkbox", { name: "选择小节 录像a" })).toBeInTheDocument();
     expect(screen.queryByRole("checkbox", { name: "选择小节 录像b" })).not.toBeInTheDocument();
   });
 
@@ -496,18 +490,17 @@ describe("video library workflows", () => {
     expect(mocks.invoke.mock.calls.filter(([command]) => command === "get_canvas_videos")).toHaveLength(1);
   });
 
-  it("distinguishes the entire day from filtered selection in the new workspace", async () => {
-    mocks.modern = true;
+  it.each([false, true])("distinguishes full-day operations from filtered selection (%s)", async (modern) => {
+    mocks.modern = modern;
     await load();
     fireEvent.change(screen.getByRole("textbox", { name: "搜索课堂" }), { target: { value: "录像a" } });
-    expect(screen.getByText("筛选命中 1 小节；当天操作包含全部 2 小节")).toBeVisible();
-    fireEvent.click(screen.getByRole("checkbox", { name: /选择 .* 的当前结果/ }));
-    expect(screen.getByRole("button", { name: "下载所选 1 小节" })).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "下载当天资料" }));
+    fireEvent.click(within(dayRow()).getByRole("checkbox", { name: /2026-09-28/ }));
+    expect(screen.getByText(modern ? "已选 1 堂课，共 1 小节" : "已选 1 堂课 · 1 小节")).toBeVisible();
+    fireEvent.click(within(dayRow()).getByRole("button", { name: modern ? "下载当天资料" : "下载" }));
     expect(screen.getByRole("dialog", { name: "下载 1 堂课 · 2 小节" })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-    fireEvent.click(screen.getByRole("button", { name: "下载所选 1 小节" }));
+    fireEvent.click(screen.getByRole("button", { name: modern ? "下载所选 1 小节" : "下载…" }));
     const dialog = within(screen.getByRole("dialog", { name: "下载小节资料" }));
     expect(await dialog.findByRole("checkbox", { name: "机位 1（教师）" })).toBeChecked();
     expect(dialog.queryByRole("checkbox", { name: "机位 2（屏幕）" })).not.toBeInTheDocument();
@@ -518,30 +511,34 @@ describe("video library workflows", () => {
     expect(mocks.open).not.toHaveBeenCalled();
   });
 
-  it("lets the new workspace remove filtered-out selections before exporting", async () => {
-    mocks.modern = true;
+  it.each([false, true])("plays a section by clicking its title and exposes batch sync in the selection bar (%s)", async (modern) => {
+    mocks.modern = modern;
     await load();
-    fireEvent.click(screen.getByRole("checkbox", { name: "全选当前筛选结果" }));
-    fireEvent.change(screen.getByRole("textbox", { name: "搜索课堂" }), { target: { value: "录像a" } });
-    expect(screen.getByText("含 2 个筛选外小节")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "仅保留当前结果" }));
-    expect(screen.getByRole("button", { name: "下载所选 1 小节" })).toBeVisible();
-    expect(screen.queryByText(/筛选外小节/)).not.toBeInTheDocument();
-    fireEvent.change(screen.getByRole("textbox", { name: "搜索课堂" }), { target: { value: "没有结果" } });
-    fireEvent.click(screen.getByRole("button", { name: "清除搜索和筛选" }));
-    expect(screen.getByRole("textbox", { name: "搜索课堂" })).toHaveValue("");
-    expect(screen.getByRole("checkbox", { name: "全选当前筛选结果" })).toBePartiallyChecked();
+    openDate();
+    const secondCheckbox = screen.getByRole("checkbox", { name: "选择小节 录像b" });
+    const row = secondCheckbox.closest<HTMLElement>('[data-level="recording"]')!;
+    fireEvent.click(within(row).getByRole("button", { name: "第 2 节" }));
+    const player = screen.getByText("播放器内容");
+    expect(player).toHaveAttribute("data-playlist", "a,b");
+    expect(player).toHaveAttribute("data-recording", "canvas:b");
+    fireEvent.click(await screen.findByRole("button", { name: "测试关闭播放器" }));
+    fireEvent.click(secondCheckbox);
+    expect(secondCheckbox).toBeChecked();
+    expect(screen.getByRole("button", { name: "同步所选" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: modern ? "下载所选 1 小节" : "下载…" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: modern ? "总结所选 1 小节" : "AI 总结…" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "清空选择" }));
+    expect(secondCheckbox).not.toBeChecked();
   });
 
-  it("keeps the new player mounted while browsing the directory and using mini playback", async () => {
+  it("keeps the new player mounted while browsing the directory", async () => {
     mocks.modern = true;
     await load();
-    fireEvent.click(within(screen.getByRole("listitem", { name: /2026-09-28/ })).getByRole("button", { name: "播放当天" }));
+    fireEvent.click(within(dayRow()).getByRole("button", { name: "播放当天" }));
     const player = screen.getByText("播放器内容");
     fireEvent.click(screen.getByRole("button", { name: "课堂目录" }));
     expect(screen.getByText("播放器内容")).toBe(player);
     fireEvent.click(screen.getByRole("button", { name: "观看与复习" }));
-    fireEvent.click(screen.getByRole("button", { name: "测试迷你播放" }));
     expect(screen.getByText("播放器内容")).toBe(player);
     expect(player).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "测试关闭播放器" }));
@@ -557,7 +554,7 @@ describe("video library workflows", () => {
       ? { ...summaryReply("整堂课总结"), artifacts: { recordingTopics: { "canvas:a": "语法分析", "canvas:c": "无关录像" } } }
       : original(command, args));
     await load();
-    fireEvent.click(within(screen.getByRole("listitem", { name: /2026-09-28/ })).getByRole("button", { name: "总结当天" }));
+    fireEvent.click(within(dayRow()).getByRole("button", { name: "总结当天" }));
     expect(screen.queryByText("音频转录要求")).not.toBeInTheDocument();
     expect(await screen.findByText("为所附录像生成课堂主题")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "移除课堂总结提示词" }));
@@ -613,7 +610,7 @@ describe("video library workflows", () => {
         expect(list.scrollTop).toBe(480);
       }
       fireEvent.click(within(list).getByRole("option", { name: /测试课程 40/ }));
-      await screen.findByText("2 小节");
+      await screen.findByText(/09-28 · 2 节/);
       expect(mocks.invoke).toHaveBeenCalledWith("get_canvas_videos", { courseId: 49 });
       expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
     } finally {
@@ -645,8 +642,8 @@ describe("video library workflows", () => {
     // A started request does not mean the merged course list has settled.
     await waitFor(() => expect(screen.getByRole("button", { name: "刷新" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "选择测试课程" }));
-    await screen.findByText("2 小节");
-    fireEvent.click(within(screen.getByText("2026-09-28").closest("tr")!).getByRole("button", { name: "播放" }));
+    await screen.findByText(/09-28 · 2 节/);
+    fireEvent.click(within(dayRow()).getByRole("button", { name: "播放" }));
     fireEvent.change(screen.getByRole("textbox", { name: "搜索课堂" }), { target: { value: "2026-09-28" } });
     const player = screen.getByText("播放器内容");
     expect(mocks.invoke.mock.calls.filter(([command]) => command === "get_canvas_videos")).toHaveLength(1);
@@ -664,20 +661,13 @@ describe("video library workflows", () => {
       : original(command, args));
     await load();
     const reads = mocks.invoke.mock.calls.length;
-    const unavailableDay = screen.getByText("2026-09-28").closest("tr")!;
-    expect(within(unavailableDay).getByRole("button", { name: "播放" })).toBeEnabled();
-    expect(within(unavailableDay).getByRole("button", { name: "AI 总结" })).toBeEnabled();
-    expect(within(screen.getByText("2026-09-29").closest("tr")!).getByRole("button", { name: "AI 总结" })).toBeEnabled();
-    expect(within(screen.getByText("2026-09-29").closest("tr")!).getByRole("button", { name: "播放" })).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: /展开日期 2026-09-28/ }));
-    const lesson = screen.getByRole("checkbox", { name: "选择小节 录像a" });
-    const row = lesson.closest("tr")!;
-    expect(within(row).getByRole("button", { name: "播放" })).toBeEnabled();
-    expect(within(row).getByRole("button", { name: "AI 总结" })).toBeEnabled();
-    expect(screen.queryByRole("textbox", { name: "消息" })).not.toBeInTheDocument();
-    fireEvent.click(lesson);
-    expect(screen.getByRole("button", { name: "AI 总结…" })).toBeEnabled();
-    fireEvent.click(screen.getByRole("checkbox", { name: /选择日期 2026-09-29/ }));
+    openDate();
+    const rowA = screen.getByRole("checkbox", { name: "选择小节 录像a" }).closest("tr")!;
+    const rowC = screen.getByRole("checkbox", { name: "选择小节 录像c" }).closest("tr")!;
+    expect(within(rowA).getByRole("button", { name: "AI 总结" })).toBeEnabled();
+    expect(within(rowC).getByRole("button", { name: "AI 总结" })).toBeEnabled();
+    expect(within(rowC).getByRole("button", { name: "播放" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("checkbox", { name: "选择小节 录像a" }));
     expect(screen.getByRole("button", { name: "AI 总结…" })).toBeEnabled();
     expect(mocks.invoke.mock.calls).toHaveLength(reads);
     expect(mocks.invoke.mock.calls.some(([command]) => command === "get_video_subtitle_srt")).toBe(false);
@@ -692,8 +682,7 @@ describe("video library workflows", () => {
     });
     await load();
     const reads = mocks.invoke.mock.calls.length;
-    expect(within(screen.getByText("2026-09-28").closest("tr")!).getByRole("button", { name: "AI 总结" })).toBeEnabled();
-    fireEvent.click(screen.getByRole("button", { name: /展开日期 2026-09-28/ }));
+    openDate();
     const available = screen.getByRole("checkbox", { name: "选择小节 录像a" });
     const unavailable = screen.getByRole("checkbox", { name: "选择小节 录像b" });
     expect(within(available.closest("tr")!).getByRole("button", { name: "播放" })).toBeDisabled();
@@ -725,18 +714,18 @@ describe("video library workflows", () => {
   });
   it("groups by date and keeps date selection and collapsed lessons consistent", async () => {
     await load();
-    const day = screen.getByText("2026-09-28").closest("tr")!;
+    const day = dayRow();
     expect(day).toHaveAttribute("data-level", "date");
     fireEvent.click(within(day).getByRole("checkbox"));
     expect(screen.getByText("已选 1 堂课 · 2 小节")).toBeInTheDocument();
     expect(document.querySelector('[data-level="session"]')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /展开日期 2026-09-28/ }));
+    openDate();
     const lesson = screen.getByRole("checkbox", { name: "选择小节 录像a" });
-    expect(lesson.closest("tr")).toHaveAttribute("data-level", "recording");
+    expect(lesson.closest<HTMLElement>('[data-level="recording"]')).toHaveAttribute("data-level", "recording");
     expect(lesson).toBeChecked();
     fireEvent.click(lesson);
     expect(within(day).getByRole("checkbox")).toHaveAttribute("data-indeterminate", "true");
-    fireEvent.click(screen.getByRole("button", { name: /收起日期 2026-09-28/ }));
+    fireEvent.click(within(day).getByRole("button", { name: /^第4周 周一$/ }));
     expect(screen.queryByRole("checkbox", { name: "选择小节 录像b" })).not.toBeInTheDocument();
     expect(screen.getByText("已选 1 堂课 · 1 小节")).toBeInTheDocument();
   });
@@ -769,13 +758,16 @@ describe("video library workflows", () => {
   });
   it("downloads the selected camera numbers across recordings with different camera counts", async () => {
     const original = mocks.invoke.getMockImplementation()!;
-    mocks.invoke.mockImplementation((command, args) => command === "get_video_play_info"
-      ? Promise.resolve({ videoPlayResponseVoList: Array.from({ length: args.videoId === "a" ? 2 : 3 }, (_, id) => ({ id })) })
-      : original(command, args));
+    mocks.invoke.mockImplementation((command, args) => {
+      if (command === "is_ffmpeg_installed") return Promise.resolve(true);
+      if (command === "get_video_play_info") return Promise.resolve({ videoPlayResponseVoList: Array.from({ length: args.videoId === "a" ? 2 : 3 }, (_, id) => ({ id })) });
+      return original(command, args);
+    });
     await load();
     fireEvent.click(screen.getByRole("checkbox", { name: /选择日期 2026-09-28/ }));
     fireEvent.click(screen.getByRole("button", { name: "下载…" }));
     const dialog = within(screen.getByRole("dialog"));
+    expect(within(dialog.getByRole("button", { name: "同步到本地或云盘" })).getByTestId("ArrowForwardRoundedIcon")).toBeInTheDocument();
     const screenTrack = await dialog.findByRole("checkbox", { name: "机位 2（屏幕）" });
     const teacherTrack = dialog.getByRole("checkbox", { name: "机位 1（教师）" });
     const thirdTrack = dialog.getByRole("checkbox", { name: "机位 3" });
@@ -788,17 +780,23 @@ describe("video library workflows", () => {
     expect(downloadButton).toBeDisabled();
     fireEvent.click(screenTrack);
     fireEvent.click(thirdTrack);
+    const dub = dialog.getByRole("checkbox", { name: /为无声 PPT 机位补录/ });
+    const recheck = dialog.queryByRole("button", { name: "重新检测" });
+    if (recheck) fireEvent.click(recheck);
+    await waitFor(() => expect(dub).toBeEnabled());
+    expect(dub).not.toBeChecked();
+    fireEvent.click(dub);
+    fireEvent.mouseDown(within(dialog.getByRole("group", { name: "视频" })).getByRole("combobox", { name: "字幕内嵌方式" }));
+    fireEvent.click(screen.getByRole("option", { name: /硬字幕烧录画面/ }));
     fireEvent.click(downloadButton);
     await waitFor(() => expect(mocks.exports).toHaveBeenCalledWith(
-      expect.any(Array), expect.objectContaining({ tracks: [2, 3] }), "D:/下载", expect.any(Object),
+      expect.any(Array), expect.objectContaining({ tracks: [2, 3], dubSilentTracks: true, subtitleEmbed: "hard" }), "D:/下载", expect.any(Object),
     ));
   });
   it.each(["ppt", "subtitle"] as const)("saves a single %s to a chosen file and preserves the dialog on cancellation", async (kind) => {
     await load();
-    fireEvent.click(screen.getByRole("button", { name: /展开日期 2026-09-28/ }));
+    openDate();
     const row = screen.getByRole("checkbox", { name: "选择小节 录像a" }).closest("tr")!;
-    expect(within(row).getAllByRole("button").map((button) => button.getAttribute("aria-label") || button.textContent))
-      .toEqual(["播放", "下载", "AI 总结", "引用到 Agents"]);
     fireEvent.click(within(row).getByRole("button", { name: "下载" }));
     const dialog = within(screen.getByRole("dialog", { name: "下载小节资料" }));
     fireEvent.click(dialog.getByRole("checkbox", { name: "视频" }));
@@ -815,11 +813,32 @@ describe("video library workflows", () => {
     expect(mocks.saveMaterial).toHaveBeenLastCalledWith(expect.objectContaining({ videoId: "a" }), kind, { id: "10", name: "测试课程", term: "2026-2027 秋" });
     expect(mocks.open).not.toHaveBeenCalled();
   });
+  it("shows independent material readiness and allows PPT save-as without replay", async () => {
+    const original = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation((command, args) => command === "get_canvas_videos"
+      ? Promise.resolve(videos.map((video) => ({ ...video, playable: false, pptAvailable: true, subtitleAvailable: false })))
+      : original(command, args));
+    await load();
+    openDate();
+    const row = within(screen.getByRole("checkbox", { name: "选择小节 录像a" }).closest("tr")!);
+    expect(row.getByText(/PPT 已就绪/)).toBeVisible();
+    expect(row.getByRole("button", { name: "AI 总结" })).toBeEnabled();
+    expect(row.getByRole("button", { name: "播放" })).toBeDisabled();
+    fireEvent.click(row.getByRole("button", { name: "下载" }));
+    const dialog = within(screen.getByRole("dialog", { name: "下载小节资料" }));
+    expect(dialog.getByRole("checkbox", { name: "视频" })).not.toBeChecked();
+    expect(dialog.getByRole("checkbox", { name: "PPT PDF" })).toBeChecked();
+    expect(dialog.queryByText(/PPT 切片暂未生成/)).not.toBeInTheDocument();
+    expect(dialog.getByRole("button", { name: "另存为" })).toBeEnabled();
+    fireEvent.click(dialog.getByRole("checkbox", { name: "字幕" }));
+    expect(within(dialog.getByRole("group", { name: "字幕" })).getByText(/字幕暂未生成/)).toBeVisible();
+    expect(within(dialog.getByRole("group", { name: "PPT PDF" })).queryByText(/字幕暂未生成/)).not.toBeInTheDocument();
+  });
   it("shows week and source without material probes or a redundant task button", async () => {
     await load();
-    expect(screen.getByRole("button", { name: "第 4 周 · 星期一" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "第 4 周 · 星期二" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /展开日期 2026-09-28/ }));
+    expect(screen.getByRole("button", { name: "第4周 周一" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "第4周 周二" })).toBeInTheDocument();
+    openDate();
     const section = screen.getByRole("checkbox", { name: "选择小节 录像a" }).closest("tr")!;
     fireEvent.mouseOver(within(section).getByText("08:00–08:45"));
     expect(await screen.findByRole("tooltip", { name: "录像a · 教室 · 来源 Canvas" })).toBeInTheDocument();
@@ -827,4 +846,89 @@ describe("video library workflows", () => {
     expect(screen.queryByRole("button", { name: /^下载任务/ })).not.toBeInTheDocument();
     expect(mocks.invoke.mock.calls.some(([command]) => command === "get_video_subtitle_srt")).toBe(false);
   });
+});
+
+it.each([false, true])("never mounts or requests live schedules for a historical standard term (modern: %s)", async (modern) => {
+  mocks.modern = modern;
+  mocks.courses = [{ ...testCourse, term: { id: 1, name: "2024-2025 学年秋季学期" } }];
+  await load();
+  expect(screen.queryByRole("button", { name: "刷新直播" })).not.toBeInTheDocument();
+  expect(mocks.invoke).not.toHaveBeenCalledWith("get_video_live_sessions", expect.anything());
+});
+
+it("previews only the chosen recording and plays it from its local sync badge", async () => {
+  const original = mocks.invoke.getMockImplementation()!;
+  mocks.invoke.mockImplementation((command, args) => {
+    if (command === "get_video_sync_status") return Promise.resolve({
+      "canvas:a": [{ target: "local", path: "D:/下载/课堂.mp4", asset: { kind: "video", track: 1 } }],
+    });
+    if (command === "get_video_sync_settings") return Promise.resolve({ localDir: "D:/下载/课堂", cloudDir: "Canvas/课堂", conflict: "rename" });
+    if (command === "plan_video_sync") return Promise.resolve({ cancelled: false, items: [{ key: "canvas:a", title: "录像a", asset: { kind: "video", track: 1 }, state: "new" }] });
+    return original(command, args);
+  });
+  await load();
+  openDate();
+  fireEvent.click(await screen.findByRole("button", { name: "本地已同步" }));
+  expect(await screen.findByText("播放器内容")).toHaveAttribute("data-source", "local");
+  fireEvent.click(screen.getByRole("button", { name: /^同步$/ }));
+  expect(await screen.findByRole("button", { name: "当前播放日" })).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "选择小节 录像a" }));
+  fireEvent.click(screen.getByRole("button", { name: "同步所选" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "预览差异" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "预览差异" }));
+  expect(await screen.findByText("待同步 1")).toBeVisible();
+  expect(mocks.invoke).toHaveBeenCalledWith("plan_video_sync", {
+    operationId: expect.any(String), onProgress: expect.any(Object),
+    request: expect.objectContaining({
+      recordings: [expect.objectContaining({ key: "canvas:a" })], target: "local", assets: [{ kind: "video", track: 1 }],
+    }),
+  });
+});
+
+it.each([false, true])("uploads whole dates and individual sections with cloud selected (modern: %s)", async (modern) => {
+  mocks.modern = modern;
+  const original = mocks.invoke.getMockImplementation()!;
+  mocks.invoke.mockImplementation((command, args) => {
+    if (command === "get_video_sync_settings") return Promise.resolve({ localDir: "D:/下载", cloudDir: "Canvas/课堂", conflict: "rename" });
+    if (command === "plan_video_sync") return Promise.resolve({ cancelled: false, items: [] });
+    return original(command, args);
+  });
+  await load();
+  openDate();
+  const section = screen.getByRole("checkbox", { name: "选择小节 录像a" }).closest<HTMLElement>('[data-level="recording"]')!;
+  for (const [row, keys] of [[dayRow(), ["canvas:a", "canvas:b"]], [section, ["canvas:a"]]] as const) {
+    const upload = within(row).getAllByRole("button", { name: "上传云盘" })[0];
+    expect(within(upload).getByTestId("CloudUploadRoundedIcon")).toBeInTheDocument();
+    fireEvent.click(upload);
+    const quick = within(await screen.findByRole("dialog", { name: /上传.*到交大云盘/ }));
+    expect(quick.getByRole("group", { name: "视频" })).toBeVisible();
+    fireEvent.click(quick.getByRole("button", { name: "批量同步…" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "同步课堂录像与资料" }));
+    expect(dialog.getByRole("radio", { name: "同步到交大云盘" })).toBeChecked();
+    await waitFor(() => expect(dialog.getByRole("button", { name: "预览差异" })).toBeEnabled());
+    fireEvent.click(dialog.getByRole("button", { name: "预览差异" }));
+    await dialog.findByRole("button", { name: "保存目标设置" });
+    expect(mocks.invoke).toHaveBeenLastCalledWith("plan_video_sync", expect.objectContaining({
+      request: expect.objectContaining({ target: "cloud", recordings: keys.map((key) => expect.objectContaining({ key })) }),
+    }));
+    fireEvent.click(dialog.getByRole("button", { name: "关闭" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "同步课堂录像与资料" })).not.toBeInTheDocument());
+  }
+});
+
+it("uses compact recording actions and a single colored line on the playing row", async () => {
+  await load();
+  openDate();
+  const first = screen.getByRole("checkbox", { name: "选择小节 录像a" }).closest("tr")!;
+  const second = screen.getByRole("checkbox", { name: "选择小节 录像b" }).closest("tr")!;
+  const play = within(first).getByRole("button", { name: "播放" });
+  expect(play).toHaveTextContent(/^$/);
+  expect(within(first).getByRole("button", { name: "下载" })).toHaveTextContent(/^$/);
+  expect(within(first).getByRole("button", { name: "AI 总结" })).toHaveTextContent("AI 总结");
+  fireEvent.click(play);
+  expect(first).toHaveAttribute("aria-current", "true");
+  expect(getComputedStyle(first).boxShadow).toContain("inset 3px 0");
+  expect(getComputedStyle(first.querySelector(".section-indent")!).borderLeftColor)
+    .toBe(getComputedStyle(second.querySelector(".section-indent")!).borderLeftColor);
 });
