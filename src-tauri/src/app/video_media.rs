@@ -359,4 +359,106 @@ mod tests {
         }
         task.abort();
     }
+
+    #[tokio::test]
+    async fn cloud_response_forwards_media_headers_and_strips_upstream_secrets() {
+        let server = httpmock::MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.path("/media");
+            then.status(206)
+                .header("content-length", "4")
+                .header("content-range", "bytes 0-3/10")
+                .header("etag", "\"v1\"")
+                .header("last-modified", "Wed, 21 Oct 2026 07:28:00 GMT")
+                .header("x-upstream-secret", "do-not-leak")
+                .body("abcd");
+        });
+        let upstream = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(server.url("/media"))
+            .send()
+            .await
+            .unwrap();
+        let response = cloud_response(upstream, "video/mp4");
+        mock.assert_hits(1);
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()["content-type"], "video/mp4");
+        assert_eq!(response.headers()["accept-ranges"], "bytes");
+        assert_eq!(response.headers()["content-range"], "bytes 0-3/10");
+        assert_eq!(response.headers()["etag"], "\"v1\"");
+        assert!(!response.headers().contains_key("x-upstream-secret"));
+        assert_eq!(to_bytes(response.into_body(), 16).await.unwrap(), "abcd");
+    }
+
+    #[tokio::test]
+    async fn media_routes_handle_preflight_target_checks_and_revocation() {
+        let token = Uuid::new_v4();
+        {
+            let mut media = MEDIA.lock().await;
+            media.insert(
+                token,
+                MediaGrant {
+                    account: "test-account".into(),
+                    file: serde_json::from_value(serde_json::json!({
+                        "asset": { "kind": "subtitle", "track": 0 },
+                        "target": "local",
+                        "path": "/nonexistent/sub.srt",
+                        "size": 10,
+                        "modifiedAt": "",
+                        "needsAudio": false,
+                        "source": "test"
+                    }))
+                    .unwrap(),
+                    used: Instant::now(),
+                },
+            );
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, routes()).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        for route in ["local-media", "jbox-media"] {
+            let preflight = client
+                .request(
+                    reqwest::Method::OPTIONS,
+                    format!("http://{address}/{route}/{token}"),
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(preflight.status(), reqwest::StatusCode::NO_CONTENT);
+            assert_eq!(preflight.headers()["access-control-allow-origin"], "*");
+        }
+
+        // Wrong route target is rejected before account lookup.
+        let wrong_target = client
+            .get(format!("http://{address}/jbox-media/{token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_target.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // Missing file on disk returns 404.
+        let missing = serve_local_media(
+            std::path::Path::new("/nonexistent/video.mp4"),
+            mime(VideoAsset::video(1)),
+            &HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            mime(VideoAsset { kind: AssetKind::Subtitle, track: 0 }),
+            "application/x-subrip; charset=utf-8"
+        );
+
+        clear_media_grants().await;
+        assert!(media_grant(&token.to_string(), VideoSyncTarget::Local)
+            .await
+            .is_none());
+        task.abort();
+    }
 }

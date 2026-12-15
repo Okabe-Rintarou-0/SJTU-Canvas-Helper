@@ -1266,6 +1266,111 @@ mod tests {
         assert_eq!(recording_material_ids(&request), vec![123, 789]);
     }
 
+    #[tokio::test]
+    async fn video_exports_validate_tracks_and_report_unavailable_assets() {
+        let empty = RecordingRequest {
+            key: "empty".into(),
+            title: "空小节".into(),
+            candidates: Vec::new(),
+        };
+        assert!(empty.asset_unavailable(AssetKind::Video).is_some());
+
+        let legacy = RecordingRequest {
+            key: "legacy:1".into(),
+            title: "旧版小节".into(),
+            candidates: vec![CanvasVideo {
+                source: VideoSource::Legacy,
+                playable: false,
+                ..Default::default()
+            }],
+        };
+        assert!(legacy.asset_unavailable(AssetKind::Video).is_some());
+        assert!(legacy.asset_unavailable(AssetKind::Ppt).is_some());
+        assert!(legacy.asset_unavailable(AssetKind::Subtitle).is_some());
+
+        let pending = RecordingRequest {
+            key: "canvas:9".into(),
+            title: "新课小节".into(),
+            candidates: vec![CanvasVideo {
+                source: VideoSource::Canvas,
+                video_id: "9".into(),
+                playable: false,
+                ppt_available: Some(false),
+                subtitle_available: Some(false),
+                ..Default::default()
+            }],
+        };
+        assert!(pending
+            .asset_unavailable(AssetKind::Ppt)
+            .unwrap()
+            .contains("暂未生成"));
+        assert!(pending
+            .asset_unavailable(AssetKind::Subtitle)
+            .unwrap()
+            .contains("暂未生成"));
+
+        let app = offline_app();
+        assert!(matches!(
+            app.get_video_subtitle_srt(legacy.clone()).await,
+            Err(AppError::VideoAssetUnavailable(_))
+        ));
+        assert!(matches!(
+            app.get_video_subtitle_srt(pending.clone()).await,
+            Err(AppError::VideoAssetUnavailable(_))
+        ));
+
+        let dir = StagingDirectory::new(&std::env::temp_dir()).unwrap();
+        let directory = dir.0.to_string_lossy().into_owned();
+        let cancel = CancellationToken::new();
+        for bad_tracks in [vec![], vec![0]] {
+            let err = app
+                .write_video_exports(
+                    vec![pending.clone()],
+                    "video".into(),
+                    "test".into(),
+                    ExportDestination {
+                        directory: directory.clone(),
+                        tracks: VideoExportTracks {
+                            numbers: Some(bad_tracks),
+                            dub_silent_tracks: false,
+                            subtitle_embed: SubtitleEmbedMode::None,
+                        },
+                        register: false,
+                        cache: None,
+                    },
+                    Arc::new(|_| {}),
+                    &cancel,
+                )
+                .await
+                .err()
+                .expect("invalid tracks should fail");
+            assert!(err.to_string().contains("有效的视频机位"));
+        }
+
+        let err = app
+            .write_video_exports(
+                vec![pending.clone()],
+                "video".into(),
+                "test".into(),
+                ExportDestination {
+                    directory,
+                    tracks: VideoExportTracks {
+                        numbers: Some(vec![1]),
+                        dub_silent_tracks: false,
+                        subtitle_embed: SubtitleEmbedMode::None,
+                    },
+                    register: false,
+                    cache: None,
+                },
+                Arc::new(|_| {}),
+                &cancel,
+            )
+            .await
+            .err()
+            .expect("unplayable video should fail");
+        assert!(matches!(err, AppError::VideoAssetUnavailable(_)));
+    }
+
     #[test]
     fn transcription_uses_only_the_first_nonempty_camera_url() {
         let info = VideoInfo {

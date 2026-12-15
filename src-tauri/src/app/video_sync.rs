@@ -1670,4 +1670,62 @@ mod tests {
         assert_eq!(replaced, existing);
         assert_eq!(std::fs::read(&existing).unwrap(), b"new recording");
     }
+
+    #[tokio::test]
+    async fn validates_sync_roots_operations_and_transfer_permits() {
+        let make_local = || {
+            let mut req = plan_request(VideoSyncTarget::Local);
+            req.settings.local_dir = std::env::temp_dir().to_string_lossy().into_owned();
+            req
+        };
+        let mut request = make_local();
+        request.settings.local_dir = "relative/path".into();
+        assert!(request.root().is_err());
+
+        assert!(make_local().root().is_ok());
+
+        let mut empty_assets = make_local();
+        empty_assets.assets.clear();
+        assert!(empty_assets.root().is_err());
+
+        let mut duplicate_assets = make_local();
+        duplicate_assets.assets = vec![VideoAsset::video(1), VideoAsset::video(1)];
+        assert!(duplicate_assets.root().is_err());
+
+        let mut invalid_track = make_local();
+        invalid_track.assets = vec![VideoAsset::video(0)];
+        assert!(invalid_track.root().is_err());
+
+        let mut duplicate_recordings = make_local();
+        duplicate_recordings.recordings = vec![
+            duplicate_recordings.recordings[0].clone(),
+            duplicate_recordings.recordings[0].clone(),
+        ];
+        assert!(duplicate_recordings.root().is_err());
+
+        let cancel = CancellationToken::new();
+        assert!(acquire_video_sync_transfer(
+            VideoAsset { kind: AssetKind::Ppt, track: 0 },
+            &cancel
+        )
+        .await
+        .unwrap()
+        .is_none());
+        let permit = acquire_video_sync_transfer(VideoAsset::video(1), &cancel)
+            .await
+            .unwrap();
+        assert!(permit.is_some());
+        drop(permit);
+        cancel.cancel();
+        assert!(matches!(
+            acquire_video_sync_transfer(VideoAsset::video(1), &cancel).await,
+            Err(AppError::VideoSyncCancelled)
+        ));
+
+        let op_id = Uuid::new_v4();
+        let active = VideoSyncOperation::start(op_id).unwrap();
+        assert!(VideoSyncOperation::start(op_id).is_err());
+        drop(active);
+        assert!(VideoSyncOperation::start(op_id).is_ok());
+    }
 }
