@@ -448,6 +448,8 @@ export interface CanvasVideo {
     playable: boolean;
     /** Raw transcript/PPT readiness hint; omitted/null means unknown. */
     aiAvailable?: boolean | null;
+    pptAvailable?: boolean;
+    subtitleAvailable?: boolean;
     availability: "ready" | "repairing" | "unavailable";
     availabilityLabel: string;
 }

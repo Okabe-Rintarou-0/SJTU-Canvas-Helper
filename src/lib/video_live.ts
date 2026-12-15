@@ -1,4 +1,5 @@
 import type { CanvasLiveSession } from "./model";
+import { videoErrorMessage } from "./video_errors";
 
 export function liveSessionStatus(session: CanvasLiveSession, now: number): "live" | "upcoming" | "ended" | "unavailable" {
   if (!session.enabled) return "unavailable";
@@ -49,4 +50,14 @@ export function liveRequest<T>(request: Promise<T>): Promise<T> {
     const timer = window.setTimeout(() => reject(new Error("直播请求超时，请重试")), 30_000);
     request.then((value) => { clearTimeout(timer); resolve(value); }, (error) => { clearTimeout(timer); reject(error); });
   });
+}
+
+export function formatLiveError(error: unknown) {
+  const raw = videoErrorMessage(error).replace(/[。.!！\s]+$/u, "");
+  const empty = /当前课程暂未安排直录播|Teaching class id is missing|当前课程没有可用的直播来源/i.test(raw);
+  const reason = /timed? ?out|timeout/i.test(raw) ? "请求直播服务超时"
+    : /^(?:Network error:).*\b(?:401|403)\b/i.test(raw) ? "直播服务拒绝访问，请检查登录状态"
+    : /^Network error:/i.test(raw) ? "无法连接直播服务，请检查网络连接"
+    : raw;
+  return { empty, reason: empty ? "当前课程暂未安排直录播。" : reason || "直播服务暂时不可用" };
 }

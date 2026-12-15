@@ -9,7 +9,7 @@ export function groupSessionsByDate<T extends { session: VideoSession }>(items: 
     const time = recordingTime(item.session.videos[0].courseBeginTime);
     const date = time === undefined ? undefined : new Date(time);
     const id = date ? `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}` : "unknown";
-    const group = dates.get(id) ?? { id, title: date ? `${id} · ${date.toLocaleDateString("zh-CN", { weekday: "long" })}` : "日期待确认", items: [] };
+    const group = dates.get(id) ?? { id, title: date ? `${id} 周${"日一二三四五六"[date.getDay()]}` : "日期待确认", items: [] };
     group.items.push(item);
     dates.set(id, group);
   }
@@ -111,20 +111,58 @@ export interface VideoSubtitleTrack {
   srt: string;
   fullSrt: string;
   chatterCount: number;
+  contentStartMs?: number;
+  contentEndMs?: number;
+  hasLeadingExcluded?: boolean;
+  hasTrailingExcluded?: boolean;
 }
 export interface VideoSubtitleVersions { tracks: VideoSubtitleTrack[]; warnings: string[] }
 
-// Any playable source can supply the shared audio; only modern sources expose
-// Canvas transcript/PPT readiness hints.
+export function recordingMaterialAvailability(video: CanvasVideo, kind: "ppt" | "subtitle") {
+  const sources = [video, ...(video.alternatives ?? [])].filter((candidate) => candidate.source !== "legacy");
+  if (!sources.length) return "legacy";
+  const key = kind === "ppt" ? "pptAvailable" : "subtitleAvailable";
+  if (sources.some((candidate) => candidate[key] === true)) return "ready";
+  return sources.every((candidate) => candidate[key] === false) ? "pending" : "unknown";
+}
+
+export const videoMaterialMessages = {
+  legacy: "旧版课堂视频来源不提供 PPT 或字幕",
+  pptPending: "PPT 切片暂未生成（交大平台通常晚于回放生成）",
+  subtitlePending: "字幕暂未生成，请稍后刷新录像列表",
+};
+
+export function readyRecordingMaterials(video: CanvasVideo): string {
+  return [
+    recordingMaterialAvailability(video, "ppt") === "ready" && "PPT 已就绪",
+    recordingMaterialAvailability(video, "subtitle") === "ready" && "字幕已就绪",
+  ].filter(Boolean).join(" · ");
+}
+
+// Playable recordings can also supply audio for transcription.
 export const canSummarizeRecording = (video: CanvasVideo) => [video, ...(video.alternatives ?? [])]
-  .some((candidate) => candidate.playable || (candidate.source !== "legacy" && candidate.aiAvailable !== false));
+  .some((candidate) => candidate.playable || (candidate.source !== "legacy" && (
+    candidate.pptAvailable === true || candidate.subtitleAvailable === true
+    || (candidate.aiAvailable !== false && (candidate.pptAvailable !== false || candidate.subtitleAvailable !== false))
+  )));
+
+export type SubtitleEmbedMode = "none" | "soft" | "hard";
 
 export interface VideoExportOptions {
+  dubSilentTracks?: boolean;
+  subtitleEmbed?: SubtitleEmbedMode;
   video: boolean;
   ppt: boolean;
   subtitle: boolean;
   pptPerSession: boolean;
   tracks: "all" | number[];
+}
+
+export interface VideoChapterSegment {
+  title: string;
+  overview?: string;
+  startSec: number;
+  endSec: number;
 }
 
 export function recordingTrackLabel(number: number): string {

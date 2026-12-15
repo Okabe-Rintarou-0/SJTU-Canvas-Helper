@@ -18,6 +18,33 @@ const tomorrow = {
 beforeEach(() => { vi.clearAllMocks(); mocks.invoke.mockResolvedValue(list); });
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 describe("live course panel", () => {
+  it("keeps the empty schedule mounted during silent polling and manual refresh", async () => {
+    vi.useFakeTimers();
+    const emptyList = { sessions: [], serverTime: now };
+    const message = "本课程今天暂无待播或正在进行的直播。";
+    const progress = { name: "正在读取直播" };
+    mocks.invoke.mockResolvedValueOnce(emptyList);
+    render(<VideoLivePanel canvasCourseId={10} refresh={0} playback="recording" onPlay={() => {}} />);
+    expect(screen.getByRole("progressbar", progress)).toHaveStyle({ position: "absolute", height: "2px" });
+    expect(screen.queryByText(message)).not.toBeInTheDocument();
+    await act(async () => {});
+    const empty = screen.getByText(message);
+
+    let finishPoll!: (value: CanvasLiveList) => void;
+    mocks.invoke.mockReturnValueOnce(new Promise<CanvasLiveList>((resolve) => { finishPoll = resolve; }));
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(mocks.invoke).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("progressbar", progress)).not.toBeInTheDocument();
+    expect(screen.getByText(message)).toBe(empty);
+    await act(async () => finishPoll(emptyList));
+
+    mocks.invoke.mockResolvedValueOnce(emptyList);
+    fireEvent.click(screen.getByRole("button", { name: "刷新直播" }));
+    expect(screen.getByRole("progressbar", progress)).toBeVisible();
+    expect(screen.getByText(message)).toBe(empty);
+    await act(async () => {});
+    expect(screen.queryByRole("progressbar", progress)).not.toBeInTheDocument();
+  });
   it("collapses an idle compact panel and expands the schedule on request", async () => {
     mocks.invoke.mockResolvedValue({ sessions: [tomorrow], serverTime: now });
     render(<VideoLivePanel compact canvasCourseId={10} refresh={0} playback="recording" onPlay={() => {}} />);
@@ -137,4 +164,17 @@ describe("live course panel", () => {
     finish({ sessions: [], serverTime: now });
     await waitFor(() => expect(screen.getByText("直播中")).toBeInTheDocument());
   });
+});
+
+it("treats an unconfigured course as empty and stops automatic polling until manually refreshed", async () => {
+  vi.useFakeTimers();
+  mocks.invoke.mockRejectedValueOnce("Error: Failed to download video 当前课程暂未安排直录播。。");
+  await act(async () => { render(<VideoLivePanel compact canvasCourseId={10} refresh={0} playback="recording" onPlay={() => {}} />); });
+  expect(screen.getByText("当前课程暂未安排直录播。")).toBeVisible();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  await act(async () => { await vi.advanceTimersByTimeAsync(180_000); });
+  expect(mocks.invoke).toHaveBeenCalledOnce();
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "刷新直播" })); });
+  expect(mocks.invoke).toHaveBeenCalledTimes(2);
+  expect(screen.queryByText("当前课程暂未安排直录播。")).not.toBeInTheDocument();
 });
