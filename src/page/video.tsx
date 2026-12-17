@@ -27,6 +27,7 @@ import CourseSelect from "../components/course_select";
 import { VideoLibraryTaskQueue } from "../components/video_library_tasks";
 import VideoAggregator from "../components/video_aggregator";
 import VideoLibraryPlayer from "../components/video_library_player";
+import { loadAcademicCalendar, type AcademicCalendar } from "../lib/academic_calendar";
 import { videoDateHeading, videoTermYear, videoWeekResolver } from "../lib/video_weeks";
 import VideoSyncDialog from "../components/video_sync_dialog";
 import VideoCloudUploadDialog from "../components/video_cloud_upload_dialog";
@@ -41,7 +42,7 @@ import { useAISession } from "../lib/ai_session_store";
 import { VIDEO_SUMMARY_REQUEST } from "../lib/agent_summaries";
 import { canvasAgentSession } from "../lib/canvas_agent_session";
 import { useAppMessage } from "../lib/message";
-import { compareVideoCourses, loadVideoCourse, mergeVideoCourses, shouldShowLivePanel, videoCourseKey } from "../lib/video_courses";
+import { compareVideoCourses, loadVideoCourse, mergeVideoCourses, shouldShowLivePanel, standardVideoTerm, videoCourseKey } from "../lib/video_courses";
 import { canSummarizeRecording, formatVideoTimestamp, groupVideoSessions, groupSessionsByDate, readyRecordingMaterials, recordingKey, recordingMaterialAvailability, recordingTime, recordingTrackLabel, selectedSessionScopes, toggleRecordings, type VideoExportOptions, type VideoSession } from "../lib/video_library";
 import { videoErrorMessage } from "../lib/video_errors";
 import { enqueueVideoExports, saveRecordingMaterial } from "../lib/video_library_tasks";
@@ -200,7 +201,19 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
   const [messageApi, contextHolder] = useAppMessage();
   const sessions = useMemo(() => groupVideoSessions(videos), [videos]);
   const dateGroups = useMemo(() => groupSessionsByDate(sessions.map((session) => ({ session }))), [sessions]);
-  const resolveWeek = useMemo(() => videoWeekResolver(videos, selectedCourse?.term.name), [videos, selectedCourse?.term.name]);
+  const termName = selectedCourse?.term.name;
+  const calendarYear = standardVideoTerm(termName ?? "")?.startYear;
+  const [loadedCalendar, setLoadedCalendar] = useState<AcademicCalendar | null>(null);
+  useEffect(() => {
+    if (!active || calendarYear === undefined) return;
+    let cancelled = false;
+    void loadAcademicCalendar(calendarYear).then((calendar) => {
+      if (!cancelled && calendar) setLoadedCalendar(calendar);
+    });
+    return () => { cancelled = true; };
+  }, [active, calendarYear, courseKey, refresh]);
+  const calendar = loadedCalendar?.startYear === calendarYear ? loadedCalendar : null;
+  const resolveWeek = useMemo(() => videoWeekResolver(videos, termName, calendar), [videos, termName, calendar]);
   const showLive = selectedCourse && shouldShowLivePanel(selectedCourse, courses);
   const scopes = useMemo(() => selectedSessionScopes(sessions, selected), [sessions, selected]);
   const visible = useMemo(() => sessions.flatMap((session) => {
@@ -531,6 +544,7 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
     {modernWorkspace ? <Stack spacing={2}>
       <VideoLearningWorkspace
         course={selectedCourse}
+        resolveWeek={resolveWeek}
         courseSelect={<CourseSelect courses={courses} value={courseId} onChange={changeCourse} compareCourses={compareVideoCourses} disabled={login !== "ready"} />}
         topics={topics} sessions={sessions} visible={visible} selected={selected} scopes={scopes} hiddenSelected={hiddenSelected} expanded={expanded}
         query={query} status={status} loading={loading} refreshing={refreshing}

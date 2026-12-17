@@ -10,7 +10,7 @@ import { alpha } from "@mui/material/styles";
 import { canPlayRecording, type VideoSyncStatus } from "../lib/video_sync";
 import type { CanvasVideo, Course } from "../lib/model";
 import { canSummarizeRecording, groupSessionsByDate, readyRecordingMaterials, recordingKey, recordingTime, type VideoSession } from "../lib/video_library";
-import { videoDateHeading, videoTermYear, videoWeekResolver } from "../lib/video_weeks";
+import { videoDateHeading, videoTermYear, type videoWeekResolver } from "../lib/video_weeks";
 import { surfaceCardSx } from "../lib/styles";
 import WorkspaceSelect from "./workspace_select";
 import { recordingTopic } from "../lib/video_topics";
@@ -19,6 +19,7 @@ import type { useCanvasAgentDock } from "../lib/use_canvas_agent_dock";
 
 interface VideoLearningWorkspaceProps {
   course?: Course;
+  resolveWeek: ReturnType<typeof videoWeekResolver>;
   courseSelect: ReactNode;
   sessions: VideoSession[];
   visible: { session: VideoSession; matching: CanvasVideo[] }[];
@@ -62,13 +63,12 @@ const timeLabel = (value: string) => value.split(/[ T]/)[1]?.slice(0, 5) || "时
 const sourceLabel = (video: CanvasVideo) => [...new Set([video, ...(video.alternatives ?? [])].map((item) => ({ canvas: "Canvas", videoSpace: "视频空间", legacy: "旧版" })[item.source]))].join(" / ");
 
 export default function VideoLearningWorkspace(props: VideoLearningWorkspaceProps) {
-  const { course, courseSelect, sessions, visible, selected, scopes, hiddenSelected, expanded, query, status, loading, refreshing,
+  const { course, resolveWeek, courseSelect, sessions, visible, selected, scopes, hiddenSelected, expanded, query, status, loading, refreshing,
     alerts, tools, live, workspace, workspaceOpen, activeKey, topics = {}, onQuery, onStatus, onRefresh, onToggle, onExpand, onClear, onKeepVisible,
     onPlay, onSync, onUploadCloud, onDownload, onSummarize, referenceDock, recordingReference, lessonReference, syncBadges, syncStatus, canSync } = props;
   const playable = (video: CanvasVideo) => canPlayRecording(video, syncStatus);
   const [directoryOpen, setDirectoryOpen] = useState(false);
   const allVideos = useMemo(() => sessions.flatMap((session) => session.videos), [sessions]);
-  const resolveWeek = useMemo(() => videoWeekResolver(allVideos, course?.term.name), [allVideos, course?.term.name]);
   const showTeacher = useMemo(() => new Set(allVideos.map((video) => video.userName?.trim()).filter(Boolean)).size > 1, [allVideos]);
   const termYear = videoTermYear(course?.term.name);
   const dates = groupSessionsByDate(visible);

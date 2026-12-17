@@ -12,6 +12,7 @@ import { referenceRoute } from "../../lib/agent_references";
 
 import { videoTopicIndex } from "../../lib/video_topics";
 import type { VideoSummaryCache } from "../../lib/video_summary_cache";
+import type { AcademicCalendar } from "../../lib/academic_calendar";
 
 const mocks = vi.hoisted(() => ({ invoke: vi.fn(), exports: vi.fn(), open: vi.fn(), saveMaterial: vi.fn(),
   centerOnly: undefined as boolean | undefined,
@@ -83,6 +84,7 @@ beforeEach(() => {
     if (command === "get_video_play_info") return { videoPlayResponseVoList: [{ id: 1 }] };
     if (command === "list_video_space_courses" || command === "get_legacy_videos") return [];
     if (command === "get_canvas_videos") return videos;
+    if (command === "get_academic_calendar") return null;
     if (command === "get_agent_reference_video") return videos.find((video) => `canvas:${video.videoId}` === args?.recordingKey);
     if (command === "get_video_live_sessions") return { sessions: [], serverTime: Date.now() };
     if (command === "get_video_subtitle_srt") return "字幕";
@@ -471,6 +473,34 @@ describe("video library workflows", () => {
     await waitFor(() => expect(screen.getAllByText("语法分析与项目集").some((item) => item.closest("tr") || item.closest("li"))).toBe(true));
     expect(screen.getByRole("checkbox", { name: "选择小节 录像a" })).toBeInTheDocument();
     expect(screen.queryByRole("checkbox", { name: "选择小节 录像b" })).not.toBeInTheDocument();
+  });
+
+  it("shows recordings before the calendar loads and applies its week headings in both layouts", async () => {
+    mocks.courses = [{ ...testCourse, term: { ...testCourse.term, name: "2020-2021 秋" } }];
+    let publishCalendar!: (value: AcademicCalendar) => void;
+    const deferredCalendar = new Promise<AcademicCalendar>((resolve) => { publishCalendar = resolve; });
+    const original = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation((command, args) => {
+      if (command === "get_academic_calendar") return deferredCalendar;
+      if (command === "get_canvas_videos") return Promise.resolve(videos.map((video) => ({
+        ...video, weekNumber: 0, courseBeginTime: video.courseBeginTime.replace("2026", "2020"),
+        courseEndTime: video.courseEndTime.replace("2026", "2020"),
+      })));
+      return original(command, args);
+    });
+    const view = render(<VideoPage />);
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("list_video_space_courses"));
+    fireEvent.click(screen.getByRole("button", { name: "选择测试课程" }));
+    expect(await screen.findByRole("button", { name: "09-28 周一" })).toBeVisible();
+    expect(mocks.invoke).toHaveBeenCalledWith("get_academic_calendar", { startYear: 2020 });
+
+    await act(async () => publishCalendar({
+      startYear: 2020, semesters: [{ slug: "2020-2021-1", name: "秋季学期", firstDay: "2020-09-14" }], teachingSwaps: [],
+    }));
+    expect(screen.getByRole("button", { name: "第3周 周一" })).toBeVisible();
+    mocks.modern = true;
+    view.rerender(<VideoPage />);
+    expect(screen.getByRole("button", { name: "第3周 周一" })).toBeVisible();
   });
 
   it("keeps the original UI by default and retains course, filters and selection across layout changes", async () => {

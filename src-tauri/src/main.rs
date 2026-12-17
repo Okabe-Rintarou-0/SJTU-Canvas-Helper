@@ -1112,6 +1112,11 @@ async fn get_canvas_videos(course_id: i64) -> Result<Vec<CanvasVideo>> {
 }
 
 #[tauri::command]
+async fn get_academic_calendar(start_year: i32) -> Result<Option<app::academic_calendar::AcademicCalendar>> {
+    Ok(app::academic_calendar::get(start_year).await)
+}
+
+#[tauri::command]
 async fn get_video_live_sessions(canvas_course_id: Option<i64>, teaching_class_id: Option<i64>) -> Result<CanvasLiveList> {
     APP.get_video_live_sessions(canvas_course_id, teaching_class_id).await
 }
@@ -1586,6 +1591,7 @@ async fn main() -> Result<()> {
             get_uuid,
             express_login,
             get_canvas_videos,
+            get_academic_calendar,
             get_video_live_sessions,
             get_video_live_info,
             list_video_space_courses,

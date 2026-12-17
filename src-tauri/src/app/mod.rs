@@ -6,6 +6,7 @@ use crate::{
     client::Client,
     model::{Account, AppConfig},
 };
+pub mod academic_calendar;
 pub mod annual;
 pub mod basic;
 pub mod data;
