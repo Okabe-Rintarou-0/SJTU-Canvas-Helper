@@ -82,10 +82,15 @@ fn login_error() -> AppError {
     )
 }
 
+const LEGACY_LOGIN_ERROR_MESSAGE: &str =
+    "旧版课堂视频登录态不可用，请前往设置扫码登录后刷新重试。";
+
 fn legacy_login_error() -> AppError {
-    AppError::VideoDownloadError(
-        "旧版课堂视频登录态不可用，请前往设置扫码登录后刷新重试。".into(),
-    )
+    AppError::VideoDownloadError(LEGACY_LOGIN_ERROR_MESSAGE.into())
+}
+
+pub(super) fn is_legacy_login_error(error: &AppError) -> bool {
+    matches!(error, AppError::VideoDownloadError(message) if message == LEGACY_LOGIN_ERROR_MESSAGE)
 }
 
 pub(super) fn video_auth_rejected(error: &AppError) -> bool {

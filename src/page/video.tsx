@@ -760,7 +760,22 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
                       })}
                     </Fragment>;
                   })}
-                  {!visible.length && <TableRow><TableCell colSpan={generateTopics ? 4 : 3} sx={{ textAlign: "center", py: 7, color: "text.secondary" }}>{loading ? "正在读取课堂录像…" : !selectedCourse ? "选择课程，查看课堂录像和资料" : videos.length ? "没有匹配的课堂，请调整搜索或筛选" : "本课程暂无课堂录像"}</TableCell></TableRow>}
+                  {!visible.length && <TableRow><TableCell colSpan={generateTopics ? 4 : 3}>
+                    <Stack alignItems="center" justifyContent="center" spacing={1.25} sx={{ py: 7, minHeight: 200, textAlign: "center" }}>
+                      <Box sx={{ width: 52, height: 52, borderRadius: "16px", display: "grid", placeItems: "center", color: "text.secondary", bgcolor: (theme) => alpha(theme.palette.primary.main, 0.06), "& svg": { fontSize: 26 } }}>
+                        <SmartDisplayRoundedIcon />
+                      </Box>
+                      <Typography variant="body2" color="text.secondary">
+                        {loading ? "正在读取课堂录像…" : !selectedCourse ? "选择课程，查看课堂录像和资料" : videos.length ? "没有匹配的课堂，请调整搜索或筛选" : "本课程暂无课堂录像"}
+                      </Typography>
+                      {!loading && <Typography variant="caption" color="text.disabled">
+                        {!selectedCourse ? "可在上方课程下拉框中按学期选择课程。" : videos.length ? "可尝试清空搜索词或切换录像状态筛选。" : "若老师关闭了课程点播或课程未安排直录播，此处会保持为空。"}
+                      </Typography>}
+                      {!loading && !!videos.length && (query || status !== "all") && (
+                        <Button size="small" onClick={() => { setQuery(""); setStatus("all"); }}>清除搜索和筛选</Button>
+                      )}
+                    </Stack>
+                  </TableCell></TableRow>}
                 </TableBody>
               </Table>
             </Box>

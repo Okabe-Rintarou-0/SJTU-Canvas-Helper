@@ -16,7 +16,7 @@ use super::{
         AUTH_URL, CANVAS_LOGIN_URL, EXPRESS_LOGIN_URL, MY_SJTU_ACCOUNT_URL, MY_SJTU_URL,
         VIDEO_APP_PATH, VIDEO_LOGIN_PATH, VIDEO_OAUTH_KEY_PATH, VIDEO_ORIGIN,
     },
-    video_auth::{video_auth_rejected, video_token_rejected},
+    video_auth::{is_legacy_login_error, video_auth_rejected, video_token_rejected},
     Client,
 };
 use crate::{
@@ -124,7 +124,7 @@ struct LegacyCanvasVideoResponse {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LegacyCanvasVideoResponseBody {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     list: Vec<LegacyCanvasVideo>,
 }
 
@@ -154,7 +154,7 @@ struct LegacyCanvasVideo {
     course_end_time: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LegacySubject {
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -190,6 +190,47 @@ impl From<LegacyCanvasVideo> for CanvasVideo {
             ..Default::default()
         }
     }
+}
+
+fn parse_legacy_item_page_value<T: Serialize + DeserializeOwned>(
+    value: &Value,
+) -> Result<ItemPage<T>> {
+    if value.get("success").and_then(Value::as_bool) == Some(false) {
+        let error = first_string(value, &["error", "code"]);
+        let description = first_string(value, &["error_description", "message", "msg", "desc"]);
+        let lower_error = error.to_ascii_lowercase();
+        let lower_desc = description.to_ascii_lowercase();
+        if matches!(
+            lower_error.as_str(),
+            "invalid_request" | "unauthorized" | "access_denied" | "invalid_token"
+        ) || lower_desc.contains("higher privileges")
+            || lower_desc.contains("unauthorized")
+            || description.contains("登录")
+            || description.contains("权限")
+        {
+            return Err(AppError::LoginError);
+        }
+        let message = if !description.is_empty() {
+            description
+        } else if !error.is_empty() {
+            error
+        } else {
+            "旧版课堂视频服务返回异常".to_string()
+        };
+        return Err(AppError::VideoDownloadError(message));
+    }
+    if value.get("list").is_some() || value.get("page").is_some() {
+        let page = match value.get("page") {
+            Some(page) if !page.is_null() => serde_json::from_value(page.clone())?,
+            _ => Default::default(),
+        };
+        let list = match value.get("list") {
+            Some(list) if !list.is_null() => serde_json::from_value(list.clone())?,
+            _ => Vec::new(),
+        };
+        return Ok(ItemPage { page, list });
+    }
+    Ok(serde_json::from_value(value.clone())?)
 }
 
 fn normalize_legacy_match(value: &str) -> String {
@@ -1104,9 +1145,10 @@ impl Client {
 
         loop {
             let paged_url = format!("{url}pageSize=100&pageIndex={page_index}");
-            let item_page = self
-                .get_json_with_cookie::<_, ItemPage<T>>(client, &paged_url, None::<&str>)
+            let value = self
+                .get_json_with_cookie::<_, Value>(client, &paged_url, None::<&str>)
                 .await?;
+            let item_page: ItemPage<T> = parse_legacy_item_page_value(&value)?;
             all_items.extend(item_page.list);
             let page = &item_page.page;
             if page.page_count == 0 || page.page_next == page_index {
@@ -1463,8 +1505,8 @@ impl Client {
             .send()
             .await?
             .error_for_status()?;
-        let page: ItemPage<LegacySubject> =
-            crate::utils::json::parse_json(&response.bytes().await?)?;
+        let value: Value = crate::utils::json::parse_json(&response.bytes().await?)?;
+        let page: ItemPage<LegacySubject> = parse_legacy_item_page_value(&value)?;
         Ok(page.list)
     }
 
@@ -1478,20 +1520,34 @@ impl Client {
     ) -> Result<Vec<CanvasVideo>> {
         let client = self.video_browser_client().await;
         let list_url = self.legacy_video_url(LEGACY_VIDEO_LIST_PATH);
-        match self.get_legacy_videos_from_lti(&client, course_id, list_url).await {
+        let lti_succeeded = match self.get_legacy_videos_from_lti(&client, course_id, list_url).await {
             Ok(videos) if !videos.is_empty() || course_name.trim().is_empty() => return Ok(videos),
-            Ok(_) => {}
+            Ok(_) => true,
             Err(error) if !video_auth_rejected(&error) || course_name.trim().is_empty() => {
                 return Err(error);
             }
-            Err(_) => tracing::info!("Legacy Canvas video session rejected; trying the legacy website"),
-        }
+            Err(_) => {
+                tracing::info!("Legacy Canvas video session rejected; trying the legacy website");
+                false
+            }
+        };
 
-        self.with_legacy_video_session(video_cookies, |client| async move {
-            self.search_legacy_videos(&client, course_name, term_name, teacher_names)
-                .await
-        })
-        .await
+        match self
+            .with_legacy_video_session(video_cookies, |client| async move {
+                self.search_legacy_videos(&client, course_name, term_name, teacher_names)
+                    .await
+            })
+            .await
+        {
+            Ok(videos) => Ok(videos),
+            Err(error) if lti_succeeded && is_legacy_login_error(&error) => {
+                tracing::info!(
+                    "Legacy website session unavailable after empty LTI result; treating course as having no legacy recordings"
+                );
+                Ok(Vec::new())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn search_legacy_videos(
@@ -2791,6 +2847,164 @@ mod tests {
         rejected_lti.assert_hits(2);
         rejected_cookie.assert_hits(2);
         login.assert_hits(1);
+    }
+
+    #[test]
+    fn test_parse_legacy_item_page_handles_privilege_and_error_envelopes() {
+        let privilege_denied = serde_json::json!({
+            "success": false,
+            "error_description": "The request requires higher privileges",
+            "error": "invalid_request"
+        });
+        assert!(matches!(
+            parse_legacy_item_page_value::<LegacySubject>(&privilege_denied),
+            Err(AppError::LoginError)
+        ));
+
+        let closed = serde_json::json!({
+            "success": false,
+            "message": "课程点播已关闭"
+        });
+        assert_eq!(
+            parse_legacy_item_page_value::<LegacySubject>(&closed)
+                .unwrap_err()
+                .to_string(),
+            "课程点播已关闭"
+        );
+
+        let code_only = serde_json::json!({ "success": false, "error": "vod_disabled" });
+        assert_eq!(
+            parse_legacy_item_page_value::<LegacySubject>(&code_only)
+                .unwrap_err()
+                .to_string(),
+            "vod_disabled"
+        );
+
+        let generic = serde_json::json!({ "success": false });
+        assert_eq!(
+            parse_legacy_item_page_value::<LegacySubject>(&generic)
+                .unwrap_err()
+                .to_string(),
+            "旧版课堂视频服务返回异常"
+        );
+
+        let null_fields = serde_json::json!({ "page": null, "list": null });
+        let parsed = parse_legacy_item_page_value::<LegacySubject>(&null_fields).unwrap();
+        assert!(parsed.list.is_empty());
+
+        let invalid = serde_json::json!({ "unexpected": 1 });
+        assert!(matches!(
+            parse_legacy_item_page_value::<LegacySubject>(&invalid),
+            Err(AppError::JsonParse(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_get_legacy_videos_handles_closed_vod_and_http_200_privilege_error() {
+        use crate::model::PageInfo;
+        use httpmock::prelude::*;
+
+        let canvas = MockServer::start();
+        let video = MockServer::start();
+        let tabs = canvas.mock(|when, then| {
+            when.method(GET).path("/api/v1/courses/456/tabs");
+            then.json_body(serde_json::json!([{
+                "id": "context_external_tool_9",
+                "html_url": "/courses/456/external_tools/9"
+            }]));
+        });
+        let form = canvas.mock(|when, then| {
+            when.method(GET).path("/courses/456/external_tools/9");
+            then.body(format!(
+                r#"<form action="{}/lti/launch"><input name="oauth" value="ok"></form>"#,
+                video.base_url()
+            ));
+        });
+        let launch = video.mock(|when, then| {
+            when.method(POST).path("/lti/launch");
+            then.status(302)
+                .header("Set-Cookie", "legacy_session=valid; Path=/")
+                .header("Location", "/lti/view?canvasCourseId=closed123");
+        });
+        let empty_lti = video.mock(|when, then| {
+            when.method(POST)
+                .path("/lti/vodVideo/findVodVideoList")
+                .body_contains("canvasCourseId=closed123");
+            then.json_body(serde_json::json!({"code": 200, "body": {"list": null}}));
+        });
+        let subject_path = "/app/system/course/subject/findSubjectVodList";
+        let mut unauthenticated_subjects = video.mock(|when, then| {
+            when.method(POST).path(subject_path);
+            then.status(200).json_body(serde_json::json!({
+                "success": false,
+                "error_description": "The request requires higher privileges",
+                "error": "invalid_request"
+            }));
+        });
+
+        let mut client = Client::new_without_proxy(canvas.base_url().as_str(), "", "", "", None);
+        client.legacy_video_origin = Some(Url::parse(&video.base_url()).unwrap());
+        client.cli = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .cookie_store(true)
+            .build()
+            .unwrap();
+        let recordings = client
+            .get_legacy_videos(456, "Closed Course", "2025-2026 秋", &[], "")
+            .await
+            .unwrap();
+        assert!(recordings.is_empty());
+        tabs.assert();
+        form.assert();
+        launch.assert();
+        empty_lti.assert();
+        unauthenticated_subjects.assert();
+        unauthenticated_subjects.delete();
+
+        // With an extra login cookie, an HTTP 200 privilege rejection triggers session refresh.
+        let expired_cookie = "legacy_app=stale";
+        let stale_subjects = video.mock(|when, then| {
+            when.method(POST)
+                .path(subject_path)
+                .header("Cookie", expired_cookie);
+            then.status(200).json_body(serde_json::json!({
+                "success": false,
+                "error_description": "The request requires higher privileges",
+                "error": "invalid_request"
+            }));
+        });
+        let login = video.mock(|when, then| {
+            when.method(GET)
+                .path("/app/oauth/2.0/login")
+                .query_param("login_type", "outer");
+            then.status(302)
+                .header("Set-Cookie", "legacy_app=fresh; Path=/app")
+                .header("Location", "/app/home");
+        });
+        let home = video.mock(|when, then| {
+            when.method(GET).path("/app/home").header("Cookie", "legacy_app=fresh");
+            then.status(200);
+        });
+        let refreshed_subjects = video.mock(|when, then| {
+            when.method(POST)
+                .path(subject_path)
+                .header("Cookie", "legacy_app=fresh");
+            then.json_body(serde_json::json!({
+                "page": PageInfo::default(),
+                "list": []
+            }));
+        });
+        client.configure_video_auth("", "test-jaccount", false).await;
+        let recordings = client
+            .get_legacy_videos(456, "Closed Course", "2025-2026 秋", &[], expired_cookie)
+            .await
+            .unwrap();
+        assert!(recordings.is_empty());
+        stale_subjects.assert_hits(1);
+        login.assert_hits(1);
+        home.assert_hits(1);
+        refreshed_subjects.assert_hits(1);
     }
 
     #[test]

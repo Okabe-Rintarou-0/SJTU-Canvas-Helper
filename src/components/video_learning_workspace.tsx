@@ -5,6 +5,7 @@ import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
 import PlayArrowRoundedIcon from "@mui/icons-material/PlayArrowRounded";
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
+import SmartDisplayRoundedIcon from "@mui/icons-material/SmartDisplayRounded";
 import CloudUploadRoundedIcon from "@mui/icons-material/CloudUploadRounded";
 import { alpha } from "@mui/material/styles";
 import { canPlayRecording, type VideoSyncStatus } from "../lib/video_sync";
@@ -236,10 +237,16 @@ export default function VideoLearningWorkspace(props: VideoLearningWorkspaceProp
                 </Box>;
               })}
             </Stack>
-            {!dates.length && <Box sx={{ py: 5, textAlign: "center" }}>
+            {!dates.length && <Stack alignItems="center" justifyContent="center" spacing={1.25} sx={{ py: 6, minHeight: 200, textAlign: "center" }}>
+              <Box sx={{ width: 52, height: 52, borderRadius: "16px", display: "grid", placeItems: "center", color: "text.secondary", bgcolor: (theme) => alpha(theme.palette.primary.main, 0.06), "& svg": { fontSize: 26 } }}>
+                <SmartDisplayRoundedIcon />
+              </Box>
               <Typography variant="body2" color="text.secondary">{loading ? "正在读取课堂录像…" : !course ? "先在上方选择一门课程" : filtering ? "没有匹配的课堂" : "本课程暂无课堂录像"}</Typography>
+              {!loading && <Typography variant="caption" color="text.disabled">
+                {!course ? "可在上方课程下拉框中按学期选择课程。" : filtering ? "可尝试清空搜索词或切换录像状态筛选。" : "若老师关闭了课程点播或课程未安排直录播，此处会保持为空。"}
+              </Typography>}
               {filtering && <Button size="small" onClick={() => { onQuery(""); onStatus("all"); }}>清除搜索和筛选</Button>}
-            </Box>}
+            </Stack>}
           </Stack>
         </CardContent>
       </Card>
