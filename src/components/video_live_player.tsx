@@ -4,7 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import Hls from "hls.js";
 import { Alert, Box, Button, LinearProgress, MenuItem, Stack, Typography } from "@mui/material";
 import { getConfig } from "../lib/config";
-import { livePlaybackURL, liveRequest } from "../lib/video_live";
+import { formatLiveError, livePlaybackURL, liveRequest } from "../lib/video_live";
 import { exitVideoPictureInPicture, isVideoInPictureInPicture, restoreVideoPictureInPicture } from "../lib/video_picture_in_picture";
 import type { CanvasLiveInfo, CanvasLiveSession } from "../lib/model";
 import { PlaybackProxyError, preparePlaybackProxy } from "../lib/playback_proxy";
@@ -104,9 +104,9 @@ export default function VideoLivePlayer({ session, nextSession, canvasCourseId, 
         if (cancelled) return;
         // The service may open the next stream a little after its scheduled start.
         if (continuing && attempts < 5 && !(e instanceof PlaybackProxyError)) {
-          setError("下一节直播暂未就绪，正在自动重试。"); setRetrying(true);
+          setError("下一节直播连接未成功，正在自动重试。"); setRetrying(true);
           timer = window.setTimeout(() => void load(), Math.min(30_000, 2000 * 2 ** attempts++));
-        } else { setError(String(e)); setProxyError(e instanceof PlaybackProxyError ? e : undefined); setRetrying(false); setLoading(false); }
+        } else { setError(formatLiveError(e).reason); setProxyError(e instanceof PlaybackProxyError ? e : undefined); setRetrying(false); setLoading(false); }
       }
     };
     void load();

@@ -8,7 +8,7 @@ use crate::{
     model::{
         ConfirmChunkUploadResult, Course, File, Folder, JBoxConflictStrategy, ProgressPayload,
     },
-    utils::download::{course_directory, course_file_path, display_path, relative_path, safe_name},
+    utils::download::{course_cloud_directory, course_directory, course_file_path, display_path, relative_path, safe_name},
 };
 use futures::{stream, StreamExt, TryStreamExt};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -386,11 +386,7 @@ impl SyncStore {
             None => self.save_dir.join(MY_FILES),
         });
         let cloud_dir = match course {
-            Some(course) => format!(
-                "Canvas/{}/{}",
-                safe_name(&crate::utils::download::term_name(&course.term.name)),
-                safe_name(&course.name)
-            ),
+            Some(course) => course_cloud_directory(&course.into(), "课件"),
             None => format!("Canvas/{MY_FILES}"),
         };
         SyncTargets {
@@ -1899,7 +1895,10 @@ mod tests {
         assert!(stored.get("cloudAutoConvertPdf").is_none());
         let resolved = store.targets(Some(&course), store.settings().await.unwrap());
         assert_eq!(resolved.local_dir, root_text);
-        assert_eq!(resolved.cloud_dir, "Canvas/秋季/材料_设计");
+        assert_eq!(resolved.cloud_dir, "Canvas/秋季/材料_设计/课件");
+        let video_dir = course_cloud_directory(&(&course).into(), "视频");
+        assert_eq!(video_dir, "Canvas/秋季/材料_设计/视频");
+        assert_ne!(format!("{}/视频", resolved.cloud_dir), video_dir);
         assert!(matches!(
             resolved.settings.cloud_conflict_strategy,
             JBoxConflictStrategy::Rename

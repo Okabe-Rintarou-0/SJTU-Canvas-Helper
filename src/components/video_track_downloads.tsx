@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { videoErrorMessage } from "../lib/video_errors";
 import { Alert, Button, CircularProgress, Dialog, DialogContent, DialogTitle, Stack, Typography } from "@mui/material";
 import { enqueueVideoTrack, resolveRecording } from "../lib/video_library_tasks";
 import type { CanvasVideo, VideoPlayInfo } from "../lib/model";
@@ -14,7 +15,7 @@ export default function VideoTrackDownloads({ video, course, onClose }: { video:
     let cancelled = false;
     setLoading(true); setError("");
     void resolveRecording(video).then(({ info }) => { if (!cancelled) setTracks(info.videoPlayResponseVoList); })
-      .catch((e) => { if (!cancelled) setError(String(e)); })
+      .catch((e) => { if (!cancelled) setError(videoErrorMessage(e)); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
   }, [video, retry]);

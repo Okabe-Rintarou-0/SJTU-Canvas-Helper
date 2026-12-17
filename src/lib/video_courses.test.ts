@@ -83,6 +83,7 @@ describe("video course fallback", () => {
     playable: true,
     availability: "ready",
     availabilityLabel: "可播放",
+    ...(source === "legacy" && { pptAvailable: false, subtitleAvailable: false }),
   });
   it("combines all video sources for a Canvas course", async () => {
     const canvas = vi.fn().mockResolvedValue([video("canvas", "new")]);
@@ -142,6 +143,15 @@ describe("video course fallback", () => {
       vi.fn().mockResolvedValue([]),
       vi.fn().mockResolvedValue([legacyVideo]),
     )).resolves.toEqual([{ ...canvasVideo, alternatives: [legacyVideo] }]);
+  });
+  it("combines each material's readiness while preserving unknown on alternate sources", async () => {
+    const start = "2098-09-01 08:00:00";
+    const primary = { ...video("canvas", "1", start), playable: false, pptAvailable: false, subtitleAvailable: true };
+    const secondary = { ...video("videoSpace", "2", start), playable: false, pptAvailable: true };
+    const result = await loadVideoCourse(merged, async () => [primary], async () => [secondary]);
+    expect(result).toEqual([{ ...primary, pptAvailable: true, alternatives: [secondary] }]);
+    const unknown = await loadVideoCourse(merged, async () => [primary], async () => [video("videoSpace", "2", start)]);
+    expect(unknown[0].pptAvailable).toBeUndefined();
   });
   it("loads space-only courses using their original teaching class ID", async () => {
     const canvas = vi.fn();

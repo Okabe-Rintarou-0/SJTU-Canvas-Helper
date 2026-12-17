@@ -155,6 +155,10 @@ pub fn course_directory(root: &Path, course: &DownloadCourse) -> PathBuf {
     ))
 }
 
+pub(crate) fn course_cloud_directory(course: &DownloadCourse, subdirectory: &str) -> String {
+    format!("Canvas/{}/{}/{subdirectory}", safe_name(&term_name(&course.term)), safe_name(&course.name))
+}
+
 pub fn course_file_path(
     root: &Path,
     course: &Course,

@@ -200,7 +200,7 @@ describe("live player lifecycle", () => {
     await act(async () => { view = render(<VideoLivePlayer {...props} />); });
     mocks.invoke.mockRejectedValue(new Error("直播未开始"));
     await act(async () => { view.rerender(<VideoLivePlayer {...props} session={{ ...session, id: "2" }} />); });
-    expect(screen.getByText(/下一节直播暂未就绪/)).toBeInTheDocument();
+    expect(screen.getByText(/下一节直播连接未成功，正在自动重试/)).toBeInTheDocument();
     const requests = () => mocks.invoke.mock.calls.filter(([name]) => name === "get_video_live_info").length;
     const before = requests();
     await act(async () => { vi.advanceTimersByTime(2000); });
@@ -217,7 +217,7 @@ describe("live player lifecycle", () => {
     mocks.invoke.mockRejectedValue(new Error("直播未开始"));
     await act(async () => { view.rerender(<VideoLivePlayer {...props} session={{ ...session, id: "2" }} />); });
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
-    expect(screen.getByText("Error: 直播未开始")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(/^直播未开始$/);
     const calls = mocks.invoke.mock.calls.length;
     await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
     expect(mocks.invoke).toHaveBeenCalledTimes(calls);

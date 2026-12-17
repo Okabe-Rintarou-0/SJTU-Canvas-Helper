@@ -19,6 +19,7 @@ use error::{AppError, Result};
 use futures::StreamExt;
 use rust_xlsxwriter::Workbook;
 use std::{
+    ffi::{OsStr, OsString},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -44,8 +45,133 @@ use crate::{
 
 use super::{
     constants::{COURSES_CACHE_KEY, ME_CACHE_KEY, RELATIONSHIP_CACHE_KEY},
+    video_library::SubtitleEmbedMode,
     App,
 };
+
+fn find_ffmpeg_binary(path: Option<&OsStr>, fallbacks: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    path.into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(name))
+        .chain(fallbacks)
+        .find_map(|candidate| {
+            let metadata = candidate.metadata().ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o111 == 0 {
+                    return None;
+                }
+            }
+            std::path::absolute(candidate).ok()
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn ffmpeg_fallbacks() -> Vec<PathBuf> {
+    let mut paths = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/local/bin/ffmpeg"]
+        .map(PathBuf::from).to_vec();
+    if let Some(home) = dirs::home_dir() {
+        paths.extend([home.join(".local/bin/ffmpeg"), home.join("bin/ffmpeg")]);
+    }
+    paths.push(PathBuf::from("/nix/var/nix/profiles/default/bin/ffmpeg"));
+    paths
+}
+
+#[cfg(target_os = "linux")]
+fn ffmpeg_fallbacks() -> Vec<PathBuf> {
+    let mut paths = ["/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg", "/snap/bin/ffmpeg"]
+        .map(PathBuf::from).to_vec();
+    paths.extend(dirs::home_dir().map(|home| home.join(".local/bin/ffmpeg")));
+    paths
+}
+
+#[cfg(windows)]
+fn ffmpeg_fallbacks() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for (variable, relative) in [
+        ("SCOOP", "shims/ffmpeg.exe"),
+        ("SCOOP_GLOBAL", "shims/ffmpeg.exe"),
+        ("ChocolateyInstall", "bin/ffmpeg.exe"),
+        ("ProgramData", "chocolatey/bin/ffmpeg.exe"),
+        ("ProgramData", "scoop/shims/ffmpeg.exe"),
+        ("ProgramFiles", "ffmpeg/bin/ffmpeg.exe"),
+        ("ProgramFiles(x86)", "ffmpeg/bin/ffmpeg.exe"),
+    ] {
+        paths.extend(std::env::var_os(variable).map(|root| PathBuf::from(root).join(relative)));
+    }
+    paths.extend(dirs::home_dir().map(|home| home.join("scoop/shims/ffmpeg.exe")));
+    if let Some(local) = dirs::data_local_dir() {
+        let winget = local.join("Microsoft/WinGet");
+        paths.push(winget.join("Links/ffmpeg.exe"));
+        if let Ok(packages) = fs::read_dir(winget.join("Packages")) {
+            for package in packages.flatten().filter(|entry| entry.file_name().to_string_lossy().contains(".FFmpeg")) {
+                paths.push(package.path().join("bin/ffmpeg.exe"));
+                if let Ok(versions) = fs::read_dir(package.path()) {
+                    paths.extend(versions.flatten().map(|version| version.path().join("bin/ffmpeg.exe")));
+                }
+            }
+        }
+    }
+    paths
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn ffmpeg_fallbacks() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+pub(crate) fn resolve_ffmpeg_binary() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH");
+    find_ffmpeg_binary(path.as_deref(), std::iter::empty())
+        .or_else(|| find_ffmpeg_binary(None, ffmpeg_fallbacks()))
+}
+
+pub(crate) fn ffmpeg_command() -> Option<TokioCommand> {
+    let mut command = TokioCommand::new(resolve_ffmpeg_binary()?);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    command.stdin(Stdio::null());
+    Some(command)
+}
+
+fn build_video_aggregate_args(params: &VideoAggregateParams) -> Vec<OsString> {
+    let scale = f64::from(params.sub_video_size_percentage.max(1)) / 100.0;
+    let opacity = if params.sub_video_alpha < 100 {
+        format!(",format=rgba,colorchannelmixer=aa={}", f64::from(params.sub_video_alpha) / 100.0)
+    } else {
+        String::new()
+    };
+    let filter = format!(
+        "[1:v]scale=trunc(iw*{scale}/2)*2:trunc(ih*{scale}/2)*2{opacity}[overlay];[0:v][overlay]overlay=W-w:H-h:format=auto,pad=ceil(iw/2)*2:ceil(ih/2)*2"
+    );
+    let output = PathBuf::from(&params.output_dir).join(&params.output_name);
+    [
+        "-nostdin", "-y", "-i", &params.main_video_path, "-i", &params.sub_video_path,
+        "-filter_complex", &filter, "-c:v", "libx264", "-c:a", "copy", "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+    ].into_iter().map(OsString::from).chain([output.into_os_string()]).collect()
+}
+
+async fn ffmpeg_stderr_tail(mut stderr: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    const LIMIT: usize = 8192;
+    let mut tail = Vec::with_capacity(LIMIT);
+    let mut chunk = [0; 2048];
+    loop {
+        let read = stderr.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(tail);
+        }
+        let discard = (tail.len() + read).saturating_sub(LIMIT);
+        tail.drain(..discard);
+        tail.extend_from_slice(&chunk[..read]);
+    }
+}
 
 const MY_CANVAS_FILES_FOLDER_NAME: &str = "我的Canvas文件";
 
@@ -442,6 +568,7 @@ impl App {
         account_info.current_account = account.clone();
         App::save_account_info(&account_info)?;
         *self.current_account.write().await = account.clone();
+        super::video_media::clear_media_grants().await;
         // Restart MCP server if enabled (token may have changed)
         if self.config.read().await.mcp_enabled {
             self.restart_mcp().await?;
@@ -572,7 +699,7 @@ impl App {
         let routes = video_proxy_routes(VideoProxy {
             client: reqwest::Client::builder().build()?,
             origin: format!("http://localhost:{proxy_port}"),
-        });
+        }).merge(super::video_media::routes());
         *proxy_handle = Some(tokio::spawn(async move {
             if let Err(error) = axum::serve(listener, routes).await {
                 tracing::warn!(%error, "Playback proxy stopped");
@@ -1741,7 +1868,13 @@ try {{
     }
 
     pub fn is_ffmpeg_installed() -> bool {
-        let output = Command::new("ffmpeg").arg("-version").output();
+        let Some(binary) = resolve_ffmpeg_binary() else {
+            return false;
+        };
+        let mut command = Command::new(binary);
+        #[cfg(target_os = "windows")]
+        command.creation_flags(CREATE_NO_WINDOW);
+        let output = command.arg("-version").stdin(Stdio::null()).output();
         match output {
             Ok(output) => {
                 let success = output.status.success();
@@ -1766,50 +1899,111 @@ try {{
         }
     }
 
+    pub(super) async fn process_video_with_ffmpeg(
+        video: &Path,
+        teacher: Option<&Path>,
+        subtitle_srt: Option<&str>,
+        subtitle_embed: SubtitleEmbedMode,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
+        use super::video_sync::StagingDirectory;
+
+        if cancel.is_cancelled() {
+            return Err(AppError::VideoSyncCancelled);
+        }
+        let subtitle = subtitle_srt.filter(|srt| subtitle_embed != SubtitleEmbedMode::None && !srt.trim().is_empty());
+        if teacher.is_none() && subtitle.is_none() {
+            return Ok(());
+        }
+        let video = std::path::absolute(video)?;
+        let parent = video.parent().ok_or_else(|| AppError::VideoDownloadError("找不到视频输出目录".into()))?;
+        let staging = StagingDirectory::new(parent)?;
+        let output = staging.0.join("processed.mp4");
+        let mut command = ffmpeg_command()
+            .ok_or_else(|| AppError::VideoDownloadError("未检测到 ffmpeg，请安装后重试".into()))?;
+        command.current_dir(&staging.0)
+            .args(["-nostdin", "-y", "-loglevel", "error", "-i"]).arg(&video);
+        if let Some(teacher) = teacher {
+            command.arg("-i").arg(std::path::absolute(teacher)?);
+        }
+        if let Some(srt) = subtitle {
+            tokio::fs::write(staging.0.join("sub.srt"), srt).await?;
+        }
+        let soft = subtitle.is_some() && subtitle_embed == SubtitleEmbedMode::Soft;
+        let hard = subtitle.is_some() && subtitle_embed == SubtitleEmbedMode::Hard;
+        if soft {
+            command.args(["-i", "sub.srt"]);
+        }
+        let audio_map = match (teacher.is_some(), subtitle.is_some()) {
+            (true, true) => "1:a:0?",
+            (true, false) => "1:a:0",
+            (false, _) => "0:a:0?",
+        };
+        command.args(["-map", "0:v:0", "-map", audio_map, "-c:a", "copy"]);
+        if soft {
+            let subtitle_map = if teacher.is_some() { "2:0" } else { "1:0" };
+            command.args(["-map", subtitle_map, "-c:s", "mov_text", "-metadata:s:s:0", "language=chi", "-disposition:s:0", "default"]);
+        }
+        if hard {
+            // The filter parses its own path syntax. Use a relative name independent of the staging path.
+            command.args(["-vf", "subtitles=sub.srt", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "22"]);
+        } else {
+            command.args(["-c:v", "copy"]);
+        }
+        if teacher.is_some() {
+            command.arg("-shortest");
+        }
+        let mut child = command.args(["-movflags", "+faststart"])
+            .arg(&output)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| AppError::VideoDownloadError("无法启动 ffmpeg，请检查安装后重试".into()))?;
+        let stderr = child.stderr.take().ok_or(AppError::OpenStderrError)?;
+        let (status, stderr) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                let _ = child.kill().await;
+                return Err(AppError::VideoSyncCancelled);
+            }
+            result = async { tokio::try_join!(child.wait(), ffmpeg_stderr_tail(stderr)) } => result?,
+        };
+        if !status.success() {
+            let details = String::from_utf8_lossy(&stderr);
+            let message = if hard && (details.contains("No such filter") || details.contains("Filter not found") || details.contains("libass")) {
+                "当前 ffmpeg 版本不支持 subtitles/libass 硬字幕烧录，请改用软字幕模式。".into()
+            } else if subtitle.is_none() {
+                "ffmpeg 无法无损合并视频与机位 1 的音轨，请检查机位 1 是否含有可用于 MP4 的音轨".into()
+            } else {
+                "ffmpeg 无法内嵌字幕，请检查视频和 ffmpeg 版本后重试".into()
+            };
+            return Err(AppError::VideoDownloadError(message));
+        }
+        if cancel.is_cancelled() {
+            return Err(AppError::VideoSyncCancelled);
+        }
+        tokio::fs::rename(output, video).await?;
+        Ok(())
+    }
+
     // return execute command, whether succeeded and exit code
     pub async fn run_video_aggregate<R: Runtime>(
         window: Window<R>,
         params: &VideoAggregateParams,
     ) -> Result<i32> {
-        let scale_percentage = params.sub_video_size_percentage as f64 / 100.0;
-        let scale_width = format!("iw*{scale_percentage}");
-        let scale_height = format!("ih*{scale_percentage}");
-
-        let alpha_value = params.sub_video_alpha as f64 / 100.0;
-        let output_path = format!("{}/{}", params.output_dir, params.output_name);
-
-        let mut command = TokioCommand::new("ffmpeg")
-            .args([
-                "-i",
-                &params.main_video_path,
-                "-i",
-                &params.sub_video_path,
-                "-filter_complex",
-                &format!(
-                    "[1:v]scale={scale_width}:{scale_height}[overlay];[0:v][overlay]overlay=W-w:H-h:format=auto:alpha={alpha_value}"
-                ),
-                "-c:a",
-                "copy",
-                &output_path,
-            ])
+        let mut command = ffmpeg_command()
+            .ok_or_else(|| AppError::VideoDownloadError("未检测到 ffmpeg，请安装后重试".into()))?;
+        command.args(build_video_aggregate_args(params))
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        let _ = window.emit("ffmpeg://output", format!("{:?}\n", command.as_std()));
+        let mut command = command.spawn()?;
 
         // catch stdout
         let mut stdout = command.stdout.take().ok_or(AppError::OpenStdoutError)?;
         let mut stderr = command.stderr.take().ok_or(AppError::OpenStderrError)?;
 
-        let command_str = format!(
-            "ffmpeg -i \"{}\" -i \"{}\" -filter_complex \"[1:v]scale={}:{}[overlay];[0:v][overlay]overlay=W-w:H-h:format=auto:alpha={}\" -c:a copy \"{}\"",
-            params.main_video_path,
-            params.sub_video_path,
-            scale_width,
-            scale_height,
-            alpha_value,
-            output_path
-        );
-        let _ = window.emit("ffmpeg://output", command_str + "\n");
         let window_cloned = window.clone();
 
         tokio::spawn(async move {
@@ -1835,11 +2029,63 @@ try {{
         });
 
         let status = command.wait().await?;
-        Ok(status.code().unwrap_or_default())
+        Ok(status.code().unwrap_or(1))
     }
 
     pub fn read_log_content() -> Result<String> {
         Ok(crate::diagnostics::read_log()?)
+    }
+}
+
+#[cfg(test)]
+mod ffmpeg_tests {
+    use super::*;
+    use crate::app::video_sync::StagingDirectory;
+
+    #[test]
+    fn ffmpeg_path_entries_take_priority_over_executable_fallbacks() {
+        let directory = StagingDirectory::new(&std::env::temp_dir()).unwrap();
+        let first = directory.0.join("first");
+        let second = directory.0.join("second");
+        let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+        fs::create_dir_all(first.join(name)).unwrap(); // A directory named ffmpeg cannot be run.
+        fs::create_dir(&second).unwrap();
+        let executable = second.join(name);
+        let fallback = directory.0.join(name);
+        for path in [&executable, &fallback] {
+            fs::write(path, b"ffmpeg").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        assert_eq!(find_ffmpeg_binary(Some(&path), [fallback.clone()]), Some(executable));
+        let missing = std::env::join_paths([first]).unwrap();
+        assert_eq!(find_ffmpeg_binary(Some(&missing), [fallback.clone()]), Some(fallback));
+        assert_eq!(find_ffmpeg_binary(Some(&missing), []), None);
+    }
+
+    #[test]
+    fn video_aggregate_rounds_overlay_and_sets_opacity_without_numeric_alpha() {
+        let params = VideoAggregateParams {
+            main_video_path: "教师.mp4".into(), sub_video_path: "屏幕.mp4".into(),
+            output_dir: "课程 01".into(), output_name: "课堂.mp4".into(),
+            sub_video_alpha: 80, sub_video_size_percentage: 25,
+        };
+        let args = build_video_aggregate_args(&params);
+        let args: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap()).collect();
+        let filter = args[args.iter().position(|arg| *arg == "-filter_complex").unwrap() + 1];
+        assert!(filter.contains("scale=trunc(iw*0.25/2)*2:trunc(ih*0.25/2)*2"));
+        assert!(filter.contains("format=rgba,colorchannelmixer=aa=0.8"));
+        assert!(!filter.contains("alpha="));
+        assert_eq!(&args[..2], &["-nostdin", "-y"]);
+        assert!(args.windows(2).any(|pair| pair == ["-pix_fmt", "yuv420p"]));
+        assert!(args.windows(2).any(|pair| pair == ["-movflags", "+faststart"]));
+        assert_eq!(Path::new(args.last().unwrap()), Path::new("课程 01").join("课堂.mp4"));
+        let opaque = build_video_aggregate_args(&VideoAggregateParams { sub_video_alpha: 100, ..params });
+        assert!(!opaque.iter().any(|arg| arg.to_string_lossy().contains("colorchannelmixer")));
     }
 }
 

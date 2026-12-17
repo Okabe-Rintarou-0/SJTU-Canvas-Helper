@@ -79,7 +79,7 @@ fn proofread_key(key: &str, lines: &[CanvasVideoSubTitle]) -> String {
 }
 
 impl App {
-    pub(super) async fn video_data_account(&self) -> Result<String> {
+    pub(crate) async fn video_data_account(&self) -> Result<String> {
         serde_json::to_value(&*self.current_account.read().await)
             .ok()
             .and_then(|v| v.as_str().map(str::to_owned))

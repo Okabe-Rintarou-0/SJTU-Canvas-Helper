@@ -5,6 +5,15 @@ import WorkspaceSelect from "../workspace_select";
 
 afterEach(cleanup);
 
+it.each([true, false])("defaults to leaving page scroll unlocked and permits an override (%s)", (unlocked) => {
+  render(<WorkspaceSelect label="来源" value="online" SelectProps={unlocked ? undefined : { MenuProps: { disableScrollLock: false } }}>
+    <MenuItem value="online">在线</MenuItem>
+  </WorkspaceSelect>);
+  fireEvent.mouseDown(screen.getByRole("combobox", { name: "来源" }));
+  expect(screen.getByRole("listbox")).toBeVisible();
+  expect(document.body.style.overflow).toBe(unlocked ? "" : "hidden");
+});
+
 it("keeps menu scroll and focus when a parent updates its callbacks and items", () => {
   const first = vi.fn();
   const latest = vi.fn();

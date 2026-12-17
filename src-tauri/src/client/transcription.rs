@@ -328,7 +328,8 @@ async fn extract_audio(
     on_status: &(dyn Fn(String) + Send + Sync),
 ) -> Result<()> {
     let url = media_url(url)?;
-    let mut command = tokio::process::Command::new("ffmpeg");
+    let mut command = crate::app::basic::ffmpeg_command()
+        .ok_or_else(|| failure("未检测到 FFmpeg，请安装后重试"))?;
     command
         .args([
             "-nostdin",
@@ -372,11 +373,8 @@ async fn extract_audio(
         ])
         .arg(path)
         .kill_on_drop(true)
-        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000);
     let mut child = command
         .spawn()
         .map_err(|_| failure("无法启动 FFmpeg，请先安装 FFmpeg 并加入 PATH，再重启助手"))?;

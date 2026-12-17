@@ -525,7 +525,10 @@ async fn connection(
             "--nocapture",
             "--quiet",
         ])
-        .env(FIXTURE, scenario);
+        .env(FIXTURE, scenario)
+        // Isolate helper subprocess coverage output so killing rpc_peer on drop
+        // cannot corrupt the parent test runner's shared llvm-cov .profraw file.
+        .env("LLVM_PROFILE_FILE", workspace.0.join("rpc-peer-%p.profraw"));
     let mcp = mcp::start_agent_mcp(session.closed.child_token())
         .await
         .unwrap();

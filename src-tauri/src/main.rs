@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, Rect, Runtime, Webview, Window};
 
 use crate::app::App;
+use app::video_sync::{cancel_video_sync_operation, export_fingerprint, AssetKind, SyncedAsset, VideoAsset, VideoSyncCache, VideoSyncItemResult, VideoSyncPlan, VideoSyncProgress, VideoSyncRequest, VideoSyncResult, VideoSyncSettings};
 use app::file_sync::{CloudSyncRecord, DownloadDestination, GlobalSyncPlan, GlobalSyncPlanRequest, LocalStatus, OutputFormat, RemovedFile, ScopedFile, SyncPlan, SyncPlanRequest, SyncTargetSettings, SyncTargets};
 
 mod app;
@@ -37,6 +38,9 @@ lazy_static! {
 
 #[tauri::command]
 async fn app_data(account: String, request: app::data::DataRequest) -> std::result::Result<serde_json::Value, String> {
+    if matches!(&request, app::data::DataRequest::Put { collection, .. } if collection == app::video_sync::MANIFEST) {
+        return Err("视频同步清单由后端维护".into());
+    }
     APP.application_data(account, request).await
 }
 
@@ -76,7 +80,7 @@ async fn open_log_directory() -> Result<()> {
 
 #[tauri::command]
 async fn is_ffmpeg_installed() -> bool {
-    App::is_ffmpeg_installed()
+    tokio::task::spawn_blocking(App::is_ffmpeg_installed).await.unwrap_or_default()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -807,10 +811,17 @@ async fn delete_path_file(path: String) -> Result<()> {
 }
 
 #[tauri::command]
-async fn save_path_file(path: String, content: Vec<u8>) -> Result<()> {
+async fn save_path_file(path: String, content: Vec<u8>, recording: Option<app::video_library::RecordingRequest>) -> Result<()> {
+    let account = APP.video_data_account().await?;
     let output = APP.download_output().await?;
     tokio::fs::write(&path, content).await?;
-    output.register(std::path::Path::new(&path)).await?;
+    let path = std::path::Path::new(&path);
+    output.register(path).await?;
+    if let Some(recording) = recording {
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("srt")) {
+            APP.record_local_video(&account, &recording.key, &export_fingerprint(&recording), VideoAsset { kind: AssetKind::Subtitle, track: 0 }, path, false).await?;
+        }
+    }
     Ok(())
 }
 
@@ -1101,6 +1112,11 @@ async fn get_canvas_videos(course_id: i64) -> Result<Vec<CanvasVideo>> {
 }
 
 #[tauri::command]
+async fn get_academic_calendar(start_year: i32) -> Result<Option<app::academic_calendar::AcademicCalendar>> {
+    Ok(app::academic_calendar::get(start_year).await)
+}
+
+#[tauri::command]
 async fn get_video_live_sessions(canvas_course_id: Option<i64>, teaching_class_id: Option<i64>) -> Result<CanvasLiveList> {
     APP.get_video_live_sessions(canvas_course_id, teaching_class_id).await
 }
@@ -1183,12 +1199,18 @@ async fn download_video<R: Runtime>(
     video: VideoPlayInfo,
     save_name: String,
     course: Option<utils::download::DownloadCourse>,
+    recording: Option<app::video_library::RecordingRequest>,
+    track_number: Option<usize>,
 ) -> Result<()> {
+    let account = APP.video_data_account().await?;
     let window = Arc::new(window);
-    APP.download_video(&video, &save_name, course.as_ref(), move |progress| {
+    let path = APP.download_video(&video, &save_name, course.as_ref(), move |progress| {
         let _ = window.clone().emit("video_download://progress", progress);
-    })
-    .await
+    }).await?;
+    if let (Some(recording), Some(number @ 1..=100)) = (recording, track_number) {
+        APP.record_local_video(&account, &recording.key, &export_fingerprint(&recording), VideoAsset::video(number), &path, number > 1 && app::video_sync::requires_audio(&video)).await?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1220,6 +1242,7 @@ async fn proofread_video_subtitles(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments, reason = "Keep the existing export IPC fields compatible")]
 async fn export_video_materials(
     requests: Vec<app::video_library::RecordingRequest>,
     kind: String,
@@ -1227,11 +1250,87 @@ async fn export_video_materials(
     name: String,
     all_tracks: bool,
     track_numbers: Option<Vec<usize>>,
+    dub_silent_tracks: Option<bool>,
+    subtitle_embed: Option<app::video_library::SubtitleEmbedMode>,
     on_progress: tauri::ipc::Channel<app::video_library::ExportProgress>,
 ) -> Result<app::video_library::ExportResult> {
-    let track_numbers = track_numbers.or_else(|| (!all_tracks).then(|| vec![1]));
-    APP.export_video_materials(requests, kind, directory, name, track_numbers, Arc::new(move |progress| { let _ = on_progress.send(progress); }))
+    let tracks = app::video_library::VideoExportTracks {
+        numbers: track_numbers.or_else(|| (!all_tracks).then(|| vec![1])),
+        dub_silent_tracks: dub_silent_tracks.unwrap_or_default(),
+        subtitle_embed: subtitle_embed.unwrap_or_default(),
+    };
+    APP.export_video_materials(requests, kind, directory, name, tracks, Arc::new(move |progress| { let _ = on_progress.send(progress); }))
         .await
+}
+
+#[tauri::command]
+async fn get_video_chapters(request: app::video_library::RecordingRequest) -> Result<Vec<client::video::VideoChapterSegment>> {
+    Ok(APP.get_video_chapters(request).await)
+}
+
+#[tauri::command]
+async fn get_video_sync_settings(account: String, course: utils::download::DownloadCourse) -> Result<VideoSyncSettings> {
+    APP.video_sync_settings(&account, &course).await
+}
+
+#[tauri::command]
+async fn get_video_sync_status(account: String, keys: Vec<String>) -> Result<std::collections::BTreeMap<String, Vec<SyncedAsset>>> {
+    APP.video_sync_status(&account, &keys).await
+}
+
+#[tauri::command]
+async fn plan_video_sync(request: VideoSyncRequest, operation_id: uuid::Uuid, on_progress: tauri::ipc::Channel<VideoSyncProgress>) -> Result<VideoSyncPlan> {
+    APP.plan_video_sync(&request, operation_id, &move |progress| { let _ = on_progress.send(progress); }).await
+}
+
+#[tauri::command]
+async fn run_video_sync(request: VideoSyncRequest, operation_id: uuid::Uuid, on_progress: tauri::ipc::Channel<VideoSyncProgress>) -> Result<VideoSyncResult> {
+    APP.run_video_sync(request, operation_id, Arc::new(move |progress| { let _ = on_progress.send(progress); })).await
+}
+
+#[tauri::command]
+async fn save_video_sync_settings(request: VideoSyncRequest) -> Result<()> {
+    APP.save_video_sync_settings(&request).await
+}
+
+#[tauri::command]
+fn create_video_sync_cache(webview: Webview, account: String, key: String) -> tauri::ResourceId {
+    webview
+        .resources_table()
+        .add(VideoSyncCache::new(account, key))
+}
+
+#[tauri::command]
+async fn run_video_sync_item(
+    webview: Webview,
+    request: VideoSyncRequest,
+    operation_id: uuid::Uuid,
+    cache_id: Option<tauri::ResourceId>,
+    on_progress: tauri::ipc::Channel<VideoSyncProgress>,
+) -> Result<VideoSyncItemResult> {
+    let cache = cache_id
+        .map(|id| webview.resources_table().get::<VideoSyncCache>(id))
+        .transpose()
+        .map_err(|_| AppError::VideoMetadataError("同步机位缓存已关闭".into()))?;
+    APP.run_video_sync_item(
+        request,
+        operation_id,
+        cache,
+        Arc::new(move |progress| {
+            let _ = on_progress.send(progress);
+        }),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn cancel_video_sync(operation_id: uuid::Uuid) {
+    cancel_video_sync_operation(operation_id).await;
+}
+
+#[tauri::command]
+async fn get_video_media(account: String, keys: Vec<String>) -> Result<Vec<app::video_media::VideoMediaUrl>> {
+    APP.video_media_urls(&account, &keys).await
 }
 
 #[tauri::command]
@@ -1244,12 +1343,17 @@ async fn download_ppt<R: Runtime>(
     window: Window<R>,
     course_id: i64,
     save_path: String,
+    recording: Option<app::video_library::RecordingRequest>,
 ) -> Result<Vec<String>> {
+    let account = APP.video_data_account().await?;
     let window = Arc::new(window);
-    APP.download_ppt(course_id, &save_path, move |progress| {
+    let notes = APP.download_ppt(course_id, &save_path, move |progress| {
         let _ = window.clone().emit("ppt_download://progress", progress);
-    })
-    .await
+    }).await?;
+    if let Some(recording) = recording {
+        APP.record_local_video(&account, &recording.key, &export_fingerprint(&recording), VideoAsset { kind: AssetKind::Ppt, track: 0 }, std::path::Path::new(&save_path), false).await?;
+    }
+    Ok(notes)
 }
 
 // Apis for jbox
@@ -1487,6 +1591,7 @@ async fn main() -> Result<()> {
             get_uuid,
             express_login,
             get_canvas_videos,
+            get_academic_calendar,
             get_video_live_sessions,
             get_video_live_info,
             list_video_space_courses,
@@ -1509,6 +1614,16 @@ async fn main() -> Result<()> {
             proofread_video_subtitles,
             reset_video_subtitle_proofread,
             export_video_materials,
+            get_video_chapters,
+            get_video_sync_settings,
+            get_video_sync_status,
+            plan_video_sync,
+            run_video_sync,
+            save_video_sync_settings,
+            create_video_sync_cache,
+            run_video_sync_item,
+            cancel_video_sync,
+            get_video_media,
             create_video_export_directory,
             download_ppt,
             list_external_module_items,

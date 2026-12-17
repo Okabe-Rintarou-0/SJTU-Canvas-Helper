@@ -3,8 +3,11 @@ use std::{
     fs::File,
     future::Future,
     io::Write,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex as StdMutex,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use super::{
@@ -13,7 +16,7 @@ use super::{
         AUTH_URL, CANVAS_LOGIN_URL, EXPRESS_LOGIN_URL, MY_SJTU_ACCOUNT_URL, MY_SJTU_URL,
         VIDEO_APP_PATH, VIDEO_LOGIN_PATH, VIDEO_OAUTH_KEY_PATH, VIDEO_ORIGIN,
     },
-    video_auth::{video_auth_rejected, video_token_rejected},
+    video_auth::{is_legacy_login_error, video_auth_rejected, video_token_rejected},
     Client,
 };
 use crate::{
@@ -21,33 +24,35 @@ use crate::{
         OAUTH_PATH, OAUTH_RANDOM, OAUTH_RANDOM_P1, OAUTH_RANDOM_P1_VAL, OAUTH_RANDOM_P2,
         OAUTH_RANDOM_P2_VAL, VIDEO_CHUNK_SIZE, VIDEO_INFO_PATH,
     },
-    error::{AppError, Result},
+    error::{unless_cancelled, AppError, Result},
     model::{
         CanvasVideo, CanvasVideoPPT, CanvasVideoPPTOcr, CanvasVideoSubTitle, CanvasVideoSubTitleResponseBody, Course,
         ItemPage, ProgressPayload, Teacher, Term, VideoCourse, VideoInfo, VideoPlayInfo,
         VideoSource, CanvasLiveSession, CanvasLiveList, CanvasLiveInfo, CanvasLiveTrack,
     },
-    utils::{self, file::get_file_name, file::write_file_at_offset, time::format_time},
+    utils::{self, file::get_file_name, time::format_time},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::{Local, TimeZone};
+use futures::{stream, TryStreamExt};
 use md5::{Digest, Md5};
 use printpdf::*;
 use regex::Regex;
 use reqwest::{
     cookie::{CookieStore, Jar},
     header::{
-        HeaderMap, HeaderValue, ACCEPT, ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
+        HeaderMap, ACCEPT, ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
         RANGE, REFERER,
     },
     redirect::Policy,
-    Response, StatusCode,
+    RequestBuilder, Response, StatusCode,
 };
 use select::{document::Document, node::Node, predicate::Name};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use tauri::Url;
-use tokio::{sync::Mutex, task::JoinSet};
+use tokio::{io::{AsyncSeekExt, AsyncWriteExt}, sync::Mutex};
+use tokio_util::sync::CancellationToken;
 
 const RESOURCE_MANAGE_BASE_URL: &str = "https://v.sjtu.edu.cn/jy-application-resourcemanage";
 const RESOURCE_MANAGE_UI_URL: &str = "https://v.sjtu.edu.cn/jy-application-resourcemanage-ui/";
@@ -119,7 +124,7 @@ struct LegacyCanvasVideoResponse {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LegacyCanvasVideoResponseBody {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     list: Vec<LegacyCanvasVideo>,
 }
 
@@ -149,7 +154,7 @@ struct LegacyCanvasVideo {
     course_end_time: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LegacySubject {
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -180,9 +185,52 @@ impl From<LegacyCanvasVideo> for CanvasVideo {
             course_end_time: video.course_end_time,
             playable: true,
             ai_available: Some(false),
+            ppt_available: Some(false),
+            subtitle_available: Some(false),
             ..Default::default()
         }
     }
+}
+
+fn parse_legacy_item_page_value<T: Serialize + DeserializeOwned>(
+    value: &Value,
+) -> Result<ItemPage<T>> {
+    if value.get("success").and_then(Value::as_bool) == Some(false) {
+        let error = first_string(value, &["error", "code"]);
+        let description = first_string(value, &["error_description", "message", "msg", "desc"]);
+        let lower_error = error.to_ascii_lowercase();
+        let lower_desc = description.to_ascii_lowercase();
+        if matches!(
+            lower_error.as_str(),
+            "invalid_request" | "unauthorized" | "access_denied" | "invalid_token"
+        ) || lower_desc.contains("higher privileges")
+            || lower_desc.contains("unauthorized")
+            || description.contains("登录")
+            || description.contains("权限")
+        {
+            return Err(AppError::LoginError);
+        }
+        let message = if !description.is_empty() {
+            description
+        } else if !error.is_empty() {
+            error
+        } else {
+            "旧版课堂视频服务返回异常".to_string()
+        };
+        return Err(AppError::VideoDownloadError(message));
+    }
+    if value.get("list").is_some() || value.get("page").is_some() {
+        let page = match value.get("page") {
+            Some(page) if !page.is_null() => serde_json::from_value(page.clone())?,
+            _ => Default::default(),
+        };
+        let list = match value.get("list") {
+            Some(list) if !list.is_null() => serde_json::from_value(list.clone())?,
+            _ => Vec::new(),
+        };
+        return Ok(ItemPage { page, list });
+    }
+    Ok(serde_json::from_value(value.clone())?)
 }
 
 fn normalize_legacy_match(value: &str) -> String {
@@ -264,6 +312,8 @@ fn legacy_videos_from_course(course: VideoCourse) -> Vec<CanvasVideo> {
             availability: "ready".to_string(),
             availability_label: "可播放".to_string(),
             ai_available: Some(false),
+            ppt_available: Some(false),
+            subtitle_available: Some(false),
             ..Default::default()
         })
         .collect()
@@ -361,11 +411,24 @@ fn canvas_video_availability(record: &Value) -> (bool, String, String) {
     }
 }
 
+fn canvas_video_subtitle_available(record: &Value) -> Option<bool> {
+    let flag = record.get("courTransferFlag");
+    flag.and_then(Value::as_bool)
+        .or_else(|| value_as_i64(flag).map(|flag| flag != 0))
+}
+
+fn canvas_video_ppt_available(record: &Value) -> Option<bool> {
+    let status = record.get("coursePptSliceStatus");
+    match status {
+        Some(Value::Null) => Some(false),
+        _ => value_as_i64(status).map(|status| status == 5),
+    }
+}
+
 fn canvas_video_ai_available(record: &Value) -> Option<bool> {
     // Summaries consume raw transcripts or PPT OCR, independently of video
     // playback and optimized transcripts. Use existing list hints without probing text.
-    let transferred = record.get("courTransferFlag").and_then(Value::as_bool)
-        .or_else(|| value_as_i64(record.get("courTransferFlag")).map(|flag| flag != 0));
+    let transferred = canvas_video_subtitle_available(record);
     let ppt_status = value_as_i64(record.get("coursePptSliceStatus"));
     if transferred == Some(true) || ppt_status == Some(5) {
         return Some(true);
@@ -405,7 +468,11 @@ fn daily_lesson_numbers(records: &[Value]) -> HashMap<usize, i64> {
 }
 
 fn optional_api_data(value: &Value) -> Result<Option<&Value>> {
-    let status = value_as_i64(value.get("status")).unwrap_or(200);
+    let status = if value_as_i64(value.get("code")) == Some(VIDEO_JWT_REJECTED_STATUS) {
+        VIDEO_JWT_REJECTED_STATUS
+    } else {
+        value_as_i64(value.get("status")).unwrap_or(200)
+    };
     if status != 200 {
         let message = first_string(value, &["message", "msg", "code"]);
         let message = if message.is_empty() {
@@ -435,6 +502,13 @@ fn live_server_time(value: &Value) -> i64 {
     value_as_i64(value.get("timestamp"))
         .filter(|time| *time > 0)
         .unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
+}
+
+fn live_metadata_error(error: AppError) -> AppError {
+    match error {
+        AppError::VideoDownloadError(message) | AppError::VideoAuthorizationError(message) => AppError::VideoMetadataError(message),
+        other => other,
+    }
 }
 
 fn live_sessions_from_response(value: &Value) -> Result<CanvasLiveList> {
@@ -548,6 +622,8 @@ fn canvas_videos_from_response(value: &Value, source: VideoSource) -> Result<Vec
                 daily_lesson_number,
                 playable,
                 ai_available: canvas_video_ai_available(record),
+                ppt_available: canvas_video_ppt_available(record),
+                subtitle_available: canvas_video_subtitle_available(record),
                 availability,
                 availability_label,
             })
@@ -614,6 +690,53 @@ fn subtitles_from_response(value: &Value) -> Result<CanvasVideoSubTitleResponseB
         None if value.get("data").is_some() || value.get("result").is_some() => Ok(Default::default()),
         None => Err(AppError::VideoDownloadError("Subtitle response has no data field".into())),
     }
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoChapterSegment {
+    title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overview: Option<String>,
+    start_sec: f64,
+    end_sec: f64,
+}
+
+fn chapter_ranges(entry: &Value) -> impl Iterator<Item = (f64, f64)> + '_ {
+    entry["timeRanges"].as_array().into_iter().flatten().filter_map(|range| {
+        let start = range["start"].as_f64()?;
+        let end = range["end"].as_f64()?;
+        (start.is_finite() && end.is_finite() && start >= 0.0 && end > start).then_some((start, end))
+    })
+}
+
+fn chapter_text(entry: &Value, key: &str) -> Option<String> {
+    entry[key].as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned)
+}
+
+fn chapters_from_response(value: &Value) -> Result<Vec<VideoChapterSegment>> {
+    let Some(data) = optional_api_data(value)? else { return Ok(Vec::new()); };
+    let skims: Vec<_> = data["summary"]["documentSkims"].as_array().into_iter().flatten()
+        .flat_map(|entry| chapter_ranges(entry).map(move |range| (range, entry))).collect();
+    let mut chapters = Vec::new();
+    for node in data["mindmap"]["nodes"][0]["children"].as_array().into_iter().flatten() {
+        let Some(title) = chapter_text(node, "label") else { continue; };
+        for (start_sec, end_sec) in chapter_ranges(node) {
+            let overview = skims.iter().filter(|(range, _)| *range == (start_sec, end_sec))
+                .find_map(|(_, entry)| chapter_text(entry, "overview").or_else(|| chapter_text(entry, "content")));
+            chapters.push(VideoChapterSegment { title: title.clone(), overview, start_sec, end_sec });
+        }
+    }
+    if chapters.is_empty() {
+        chapters.extend(skims.into_iter().filter_map(|((start_sec, end_sec), entry)| {
+            let title = chapter_text(entry, "overview").or_else(|| chapter_text(entry, "content"))?;
+            let overview = chapter_text(entry, "content").filter(|text| *text != title);
+            Some(VideoChapterSegment { title, overview, start_sec, end_sec })
+        }));
+    }
+    chapters.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec).then(a.end_sec.total_cmp(&b.end_sec)));
+    chapters.dedup_by(|a, b| a.start_sec == b.start_sec && a.end_sec == b.end_sec);
+    Ok(chapters)
 }
 
 fn ppts_from_response(value: &Value) -> Result<Vec<CanvasVideoPPT>> {
@@ -718,6 +841,158 @@ fn parse_download_probe(status: StatusCode, headers: &HeaderMap) -> (u64, bool) 
     }
 
     (0, supports_range)
+}
+
+const VIDEO_RANGE_MIN_SIZE: u64 = 8 << 20;
+const VIDEO_RANGE_WORKERS: usize = 4;
+const VIDEO_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const VIDEO_PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
+
+fn valid_video_response(response: &Response, status: StatusCode) -> bool {
+    response.status() == status
+        && !response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value.starts_with("text/") || value.starts_with("application/json")
+            })
+}
+
+fn video_range_matches(response: &Response, start: u64, end: u64, size: u64) -> bool {
+    response
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == format!("bytes {start}-{end}/{size}"))
+}
+
+async fn video_read<T>(
+    cancel: &CancellationToken,
+    read: impl Future<Output = reqwest::Result<T>>,
+) -> Result<T> {
+    unless_cancelled(cancel, async {
+        let result = tokio::time::timeout(VIDEO_READ_TIMEOUT, read)
+            .await
+            .map_err(|_| AppError::VideoDownloadError("读取录播超时".into()))?;
+        Ok(result.map_err(reqwest::Error::without_url)?)
+    })
+    .await
+}
+
+struct VideoDownloadProgress<F> {
+    id: String,
+    downloaded: AtomicU64,
+    report: StdMutex<(Instant, F)>,
+}
+
+impl<F: Fn(ProgressPayload)> VideoDownloadProgress<F> {
+    fn new(id: String, report: F) -> Self {
+        Self {
+            id,
+            downloaded: AtomicU64::new(0),
+            report: StdMutex::new((Instant::now(), report)),
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.downloaded.load(Ordering::Relaxed)
+    }
+
+    fn emit(&self, total: u64) {
+        let mut report = self.report.lock().unwrap();
+        self.send(&mut report, total);
+    }
+
+    fn add(&self, bytes: u64, total: u64) {
+        let processed = self.downloaded.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        if total > 0 && processed == total {
+            return;
+        }
+        let mut report = self.report.lock().unwrap();
+        if report.0.elapsed() >= VIDEO_PROGRESS_INTERVAL {
+            self.send(&mut report, total);
+        }
+    }
+
+    fn send(&self, report: &mut (Instant, F), total: u64) {
+        (report.1)(ProgressPayload {
+            uuid: self.id.clone(),
+            processed: self.bytes(),
+            total,
+        });
+        report.0 = Instant::now();
+    }
+}
+
+struct VideoRangeDownload<'a, F> {
+    request: RequestBuilder,
+    output: &'a Mutex<tokio::fs::File>,
+    progress: &'a VideoDownloadProgress<F>,
+    cancel: &'a CancellationToken,
+    size: u64,
+}
+
+impl<F: Fn(ProgressPayload)> VideoRangeDownload<'_, F> {
+    async fn download(&self, mut start: u64) -> Result<()> {
+        let end = start
+            .saturating_add(VIDEO_CHUNK_SIZE - 1)
+            .min(self.size - 1);
+        for attempt in 0..3 {
+            match self.read(&mut start, end).await {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if attempt == 2
+                        || !matches!(
+                            error,
+                            AppError::VideoDownloadError(_) | AppError::Network(_)
+                        ) =>
+                {
+                    return Err(error)
+                }
+                Err(_) => {
+                    unless_cancelled(self.cancel, async {
+                        tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
+                        Ok(())
+                    })
+                    .await?
+                }
+            }
+        }
+        unreachable!("last range attempt returns its result")
+    }
+
+    async fn read(&self, start: &mut u64, end: u64) -> Result<()> {
+        let request = self
+            .request
+            .try_clone()
+            .expect("video GET is cloneable")
+            .header(RANGE, format!("bytes={start}-{end}"));
+        let mut response = video_read(self.cancel, request.send()).await?;
+        if !valid_video_response(&response, StatusCode::PARTIAL_CONTENT)
+            || !video_range_matches(&response, *start, end, self.size)
+        {
+            return Err(AppError::VideoDownloadError(format!(
+                "录播服务器返回了错误的分段（HTTP {}）",
+                response.status()
+            )));
+        }
+        while *start <= end {
+            let Some(chunk) = video_read(self.cancel, response.chunk()).await? else {
+                return Err(AppError::VideoDownloadError("录播分段下载提前中断".into()));
+            };
+            if chunk.len() as u64 > end - *start + 1 {
+                return Err(AppError::VideoDownloadError("录播分段超出请求范围".into()));
+            }
+            let mut output = self.output.lock().await;
+            unless_cancelled(self.cancel, async { Ok(()) }).await?;
+            output.seek(std::io::SeekFrom::Start(*start)).await?;
+            output.write_all(&chunk).await?;
+            *start += chunk.len() as u64;
+            self.progress.add(chunk.len() as u64, self.size);
+        }
+        Ok(())
+    }
 }
 
 fn get_cookie_value(cookies: &str, name: &str) -> Option<String> {
@@ -870,9 +1145,10 @@ impl Client {
 
         loop {
             let paged_url = format!("{url}pageSize=100&pageIndex={page_index}");
-            let item_page = self
-                .get_json_with_cookie::<_, ItemPage<T>>(client, &paged_url, None::<&str>)
+            let value = self
+                .get_json_with_cookie::<_, Value>(client, &paged_url, None::<&str>)
                 .await?;
+            let item_page: ItemPage<T> = parse_legacy_item_page_value(&value)?;
             all_items.extend(item_page.list);
             let page = &item_page.page;
             if page.page_count == 0 || page.page_next == page_index {
@@ -1125,7 +1401,7 @@ impl Client {
                     ("liveDay", "0".to_string()), ("teclId", id.to_string())])
                 .send().await?.error_for_status()?;
             live_sessions_from_response(&serde_json::from_slice(&response.bytes().await?)?)
-        }).await
+        }).await.map_err(live_metadata_error)
     }
 
     pub async fn get_video_live_info(&self, course_id: &str, canvas_course_id: Option<i64>, teaching_class_id: Option<i64>) -> Result<CanvasLiveInfo> {
@@ -1135,7 +1411,7 @@ impl Client {
                 .query(&[("courseId", course_id), ("playType", "3")])
                 .send().await?.error_for_status()?;
             live_info_from_response(&serde_json::from_slice(&response.bytes().await?)?)
-        }).await
+        }).await.map_err(live_metadata_error)
     }
 
     async fn get_legacy_canvas_course_id(
@@ -1229,8 +1505,8 @@ impl Client {
             .send()
             .await?
             .error_for_status()?;
-        let page: ItemPage<LegacySubject> =
-            crate::utils::json::parse_json(&response.bytes().await?)?;
+        let value: Value = crate::utils::json::parse_json(&response.bytes().await?)?;
+        let page: ItemPage<LegacySubject> = parse_legacy_item_page_value(&value)?;
         Ok(page.list)
     }
 
@@ -1244,20 +1520,34 @@ impl Client {
     ) -> Result<Vec<CanvasVideo>> {
         let client = self.video_browser_client().await;
         let list_url = self.legacy_video_url(LEGACY_VIDEO_LIST_PATH);
-        match self.get_legacy_videos_from_lti(&client, course_id, list_url).await {
+        let lti_succeeded = match self.get_legacy_videos_from_lti(&client, course_id, list_url).await {
             Ok(videos) if !videos.is_empty() || course_name.trim().is_empty() => return Ok(videos),
-            Ok(_) => {}
+            Ok(_) => true,
             Err(error) if !video_auth_rejected(&error) || course_name.trim().is_empty() => {
                 return Err(error);
             }
-            Err(_) => tracing::info!("Legacy Canvas video session rejected; trying the legacy website"),
-        }
+            Err(_) => {
+                tracing::info!("Legacy Canvas video session rejected; trying the legacy website");
+                false
+            }
+        };
 
-        self.with_legacy_video_session(video_cookies, |client| async move {
-            self.search_legacy_videos(&client, course_name, term_name, teacher_names)
-                .await
-        })
-        .await
+        match self
+            .with_legacy_video_session(video_cookies, |client| async move {
+                self.search_legacy_videos(&client, course_name, term_name, teacher_names)
+                    .await
+            })
+            .await
+        {
+            Ok(videos) => Ok(videos),
+            Err(error) if lti_succeeded && is_legacy_login_error(&error) => {
+                tracing::info!(
+                    "Legacy website session unavailable after empty LTI result; treating course as having no legacy recordings"
+                );
+                Ok(Vec::new())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn search_legacy_videos(
@@ -1443,138 +1733,109 @@ impl Client {
         (since_the_epoch.as_nanos() / 1_000_000).to_string()
     }
 
-    async fn download_video_partial(&self, url: &str, begin: u64, end: u64) -> Result<Response> {
-        let range_value = HeaderValue::from_str(&format!("bytes={begin}-{end}")).unwrap();
-        let response = self
-            .cli
-            .get(url)
-            .header(RANGE, range_value)
-            .header(REFERER, RESOURCE_MANAGE_UI_URL)
-            .send()
-            .await?;
-        Ok(response)
-    }
-
-    async fn get_download_video_metadata(&self, url: &str) -> Result<(u64, bool)> {
-        let resp = self.download_video_partial(url, 0, 0).await?;
-        tracing::info!(status = resp.status().as_u16(), "Video download metadata received");
-        Ok(parse_download_probe(resp.status(), resp.headers()))
-    }
-
-    pub async fn download_video<F: Fn(ProgressPayload) + Send + 'static>(
-        self: Arc<Self>,
+    pub(crate) async fn download_video_stream(
+        &self,
         video: &VideoPlayInfo,
-        save_path: &str,
-        progress_handler: F,
+        path: &std::path::Path,
+        report: impl Fn(ProgressPayload) + Send,
+        cancel: &CancellationToken,
     ) -> Result<()> {
-        let output_file = Arc::new(Mutex::new(File::create(save_path)?));
-        let url = &video.rtmp_url_hdv;
-        let (size, supports_range) = self.get_download_video_metadata(url).await?;
-        let payload = ProgressPayload {
-            uuid: video.id.to_string(),
-            processed: 0,
-            total: size,
-        };
-        progress_handler(payload.clone());
-        if size == 0 {
-            tracing::warn!(
-                "try to download video as {}, but size is 0, can't download",
-                save_path
-            );
-            return Err(AppError::VideoDownloadError(save_path.to_owned()));
-        }
+        let request = self
+            .cli
+            .get(&video.rtmp_url_hdv)
+            .header(REFERER, RESOURCE_MANAGE_UI_URL)
+            .header(ACCEPT_ENCODING, "identity");
+        let probe = video_read(
+            cancel,
+            request
+                .try_clone()
+                .expect("video GET is cloneable")
+                .header(RANGE, "bytes=0-0")
+                .send(),
+        )
+        .await?;
+        let (size, supports_range) = parse_download_probe(probe.status(), probe.headers());
+        let parallel = supports_range
+            && size >= VIDEO_RANGE_MIN_SIZE
+            && valid_video_response(&probe, StatusCode::PARTIAL_CONTENT)
+            && video_range_matches(&probe, 0, 0, size);
+        let progress = VideoDownloadProgress::new(video.id.to_string(), report);
 
-        if !supports_range {
-            tracing::info!(
-                "video source does not support range requests, fallback to single stream"
-            );
-            let mut response = self
-                .cli
-                .get(url)
-                .header(REFERER, RESOURCE_MANAGE_UI_URL)
-                .send()
-                .await?;
-            let status = response.status();
-            if status != StatusCode::OK {
-                tracing::error!("status not ok: {}", status);
-                return Err(AppError::VideoDownloadError(save_path.to_owned()));
-            }
-
-            let progress_handler = Arc::new(Mutex::new(progress_handler));
-            let payload = Arc::new(Mutex::new(payload));
-            let mut current_offset = 0;
-            while let Some(chunk) = response.chunk().await? {
-                {
-                    let mut file = output_file.lock().await;
-                    write_file_at_offset(file.by_ref(), &chunk, current_offset)?;
-                }
-                current_offset += chunk.len() as u64;
-                let mut payload_guard = payload.lock().await;
-                payload_guard.processed = current_offset;
-                progress_handler.lock().await(payload_guard.clone());
-            }
-            tracing::info!("Video download completed");
-            return Ok(());
-        }
-
-        let progress_handler = Arc::new(Mutex::new(progress_handler));
-        let payload = Arc::new(Mutex::new(payload));
-
-        let nproc = num_cpus::get();
-        tracing::info!("nproc: {}", nproc);
-        let chunk_size = size / nproc as u64;
-        let mut tasks = JoinSet::new();
-        for i in 0..nproc {
-            let begin = i as u64 * chunk_size;
-            let end = if i == nproc - 1 {
-                size - 1
-            } else {
-                (i + 1) as u64 * chunk_size - 1
+        if parallel {
+            drop(probe);
+            let output = tokio::fs::File::create(path).await?;
+            output.set_len(size).await?;
+            let output = Mutex::new(output);
+            progress.emit(size);
+            let transfer = VideoRangeDownload {
+                request,
+                output: &output,
+                progress: &progress,
+                cancel,
+                size,
             };
-            let self_clone = self.clone();
-            let save_path = save_path.to_owned();
-            let output_file = output_file.clone();
-            let url = url.clone();
-            let payload = payload.clone();
-            let progress_handler = progress_handler.clone();
-            tasks.spawn(async move {
-                let mut current_begin = begin;
-                while current_begin < end {
-                    let response = self_clone
-                        .download_video_partial(
-                            &url,
-                            current_begin,
-                            current_begin + VIDEO_CHUNK_SIZE,
-                        )
-                        .await?;
-                    let status = response.status();
-                    if !(status == StatusCode::OK || status == StatusCode::PARTIAL_CONTENT) {
-                        tracing::error!("status not ok: {}", status);
-                        return Err(AppError::VideoDownloadError(save_path));
-                    }
-                    let bytes = response.bytes().await?;
-                    let read_bytes = bytes.len() as u64;
-                    tracing::info!("read_bytes: {:?}", read_bytes);
-                    {
-                        let mut file = output_file.lock().await;
-                        write_file_at_offset(file.by_ref(), &bytes, current_begin)?;
-                        // release lock automatically after scope release
-                    }
-
-                    current_begin += read_bytes;
-
-                    let mut payload_guard = payload.lock().await;
-                    payload_guard.processed += read_bytes;
-                    progress_handler.lock().await(payload_guard.clone());
+            let download = stream::iter((0..size).step_by(VIDEO_CHUNK_SIZE as usize).map(Ok))
+                .try_for_each_concurrent(VIDEO_RANGE_WORKERS, |start| transfer.download(start))
+                .await;
+            // Drain any outstanding file writes before cleanup, including on Windows.
+            let flush = output.into_inner().flush().await;
+            download?;
+            flush?;
+        } else {
+            let mut response = if probe.status() == StatusCode::OK {
+                probe
+            } else {
+                drop(probe);
+                video_read(cancel, request.send()).await?
+            };
+            if !valid_video_response(&response, StatusCode::OK) {
+                return Err(AppError::VideoDownloadError(format!(
+                    "录播服务器未返回可下载的视频（HTTP {}）",
+                    response.status()
+                )));
+            }
+            let size = response.content_length().unwrap_or_default();
+            progress.emit(size);
+            let mut output = tokio::fs::File::create(path).await?;
+            let download: Result<()> = async {
+                while let Some(chunk) = video_read(cancel, response.chunk()).await? {
+                    output.write_all(&chunk).await?;
+                    progress.add(chunk.len() as u64, size);
                 }
                 Ok(())
-            });
+            }
+            .await;
+            let flush = output.flush().await;
+            download?;
+            flush?;
+            if size != 0 && progress.bytes() != size {
+                return Err(AppError::VideoDownloadError("录播下载提前中断".into()));
+            }
         }
-        while let Some(result) = tasks.join_next().await {
-            result??;
+        unless_cancelled(cancel, async { Ok(()) }).await?;
+        let bytes = progress.bytes();
+        if bytes == 0 {
+            return Err(AppError::VideoDownloadError(
+                "录播服务器返回了空视频".into(),
+            ));
         }
-        tracing::info!("Video download completed");
+        progress.emit(bytes);
         Ok(())
+    }
+
+    pub async fn download_video(
+        &self,
+        video: &VideoPlayInfo,
+        save_path: &std::path::Path,
+        progress_handler: impl Fn(ProgressPayload) + Send,
+    ) -> Result<()> {
+        self.download_video_stream(
+            video,
+            save_path,
+            progress_handler,
+            &CancellationToken::new(),
+        )
+        .await
     }
 
     pub async fn get_canvas_video_info(&self, video_id: &str) -> Result<VideoInfo> {
@@ -1747,14 +2008,53 @@ impl Client {
         Ok(srt)
     }
 
+    pub async fn get_video_text_summary(&self, course_id: i64) -> Result<Vec<VideoChapterSegment>> {
+        self.get_video_text_summary_at(RESOURCE_MANAGE_BASE_URL, VIDEO_SPACE_LAUNCH_URL, course_id).await
+    }
+
+    pub(super) async fn get_video_text_summary_at(
+        &self, base: &str, launch_url: &str, course_id: i64,
+    ) -> Result<Vec<VideoChapterSegment>> {
+        self.with_video_launch(launch_url, |token| async move {
+            let request = self.cli.get(format!("{base}/v1/course/ai/textSummary/{course_id}"))
+                .header("jwt-token", token.as_ref())
+                .header(REFERER, RESOURCE_MANAGE_UI_URL)
+                .timeout(Duration::from_secs(15))
+                .build()?;
+            let response = self.execute_request(request).await?;
+            let value: Value = self.parse_response_json(response).await?;
+            chapters_from_response(&value)
+        }).await
+    }
+
     pub async fn get_ppt(&self, canvas_course_id: i64) -> Result<Vec<CanvasVideoPPT>> {
-        let url = format!("{RESOURCE_MANAGE_BASE_URL}/v1/course/ai/ppt");
+        self.get_ppt_at(
+            RESOURCE_MANAGE_BASE_URL,
+            VIDEO_SPACE_LAUNCH_URL,
+            canvas_course_id,
+            Duration::from_secs(15),
+        ).await
+    }
+
+    pub(super) async fn get_ppt_at(
+        &self, base: &str, launch_url: &str, course_id: i64, timeout: Duration,
+    ) -> Result<Vec<CanvasVideoPPT>> {
+        self.with_video_launch(launch_url, |token| async move {
+            self.request_ppt(base, course_id, &token, timeout).await
+        }).await
+    }
+
+    async fn request_ppt(
+        &self, base: &str, course_id: i64, token: &str, timeout: Duration,
+    ) -> Result<Vec<CanvasVideoPPT>> {
+        let url = format!("{base}/v1/course/ai/ppt");
         let request = self
             .cli
             .get(url)
-            .query(&[("courseId", canvas_course_id)])
-            .header("jwt-token", self.token.read().await.as_str())
+            .query(&[("courseId", course_id)])
+            .header("jwt-token", token)
             .header(REFERER, RESOURCE_MANAGE_UI_URL)
+            .timeout(timeout)
             .build()
             .inspect_err(|_| {
                 log_ppt_failure("ppt_list", "request", None, None, "unknown", None);
@@ -1798,18 +2098,17 @@ impl Client {
 
         let mut images: Vec<RawImage> = Vec::new();
         // Process each PPT slide
-        for (total_processed, (index, ppt)) in ppts.iter().enumerate().enumerate() {
-            if ppt.ppt_img_url.is_none() {
+        for (index, ppt) in ppts.iter().enumerate() {
+            let Some(ppt_img_url) = &ppt.ppt_img_url else {
                 continue;
-            }
-            let ppt_img_url = ppt.ppt_img_url.clone().unwrap();
-            let request = self.cli.get(&ppt_img_url).build().inspect_err(|_| {
+            };
+            let request = self.cli.get(ppt_img_url).timeout(Duration::from_secs(30)).build().inspect_err(|_| {
                 log_ppt_failure("ppt_image", "request", Some(index), None, "unknown", None);
             })?;
             let response = self.execute_request(request).await.map_err(|error| {
                 log_ppt_failure("ppt_image", "request", Some(index), None, "unknown", None);
                 AppError::VideoDownloadError(format!(
-                    "Failed to download PPT image {index}: {error}"
+                    "第 {} 张 PPT 切片下载失败：{}", index + 1, error.without_url()
                 ))
             })?;
             let status = Some(response.status().as_u16());
@@ -1868,12 +2167,12 @@ impl Client {
                     )));
                 }
             };
-            images.push(image.clone());
+            images.push(image);
 
             // Report progress
             progress_handler(ProgressPayload {
                 uuid: format!("ppt_{save_name}"),
-                processed: total_processed as u64,
+                processed: index as u64,
                 total,
             });
         }
@@ -1916,6 +2215,48 @@ mod tests {
 
     use super::*;
     use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE};
+
+    #[test]
+    fn text_summary_combines_labels_and_skims_in_playback_seconds() {
+        let response = serde_json::json!({"data": {
+            "courId": 123456,
+            "mindmap": {"nodes": [{"label": "课程导论", "children": [
+                {"label": "例题讲解", "timeRanges": [{"start": 1029, "end": 1500}, {"start": 1029, "end": 1500}]},
+                {"label": "核心概念", "timeRanges": [{"start": 60, "end": 1029}, {"start": -1, "end": 60}, {"start": 4, "end": 4}]}
+            ]}]},
+            "summary": {"documentSkims": [
+                {"overview": "讲解核心概念的定义", "content": "本段主要介绍核心概念", "timeRanges": [{"start": 60, "end": 1029}]}
+            ]}
+        }});
+        assert_eq!(chapters_from_response(&response).unwrap(), vec![
+            VideoChapterSegment { title: "核心概念".into(), overview: Some("讲解核心概念的定义".into()), start_sec: 60.0, end_sec: 1029.0 },
+            VideoChapterSegment { title: "例题讲解".into(), overview: None, start_sec: 1029.0, end_sec: 1500.0 },
+        ]);
+    }
+
+    #[test]
+    fn text_summary_accepts_skim_only_and_empty_payloads() {
+        let response = serde_json::json!({"data": {"summary": {"documentSkims": [
+            {"overview": "课程导入", "content": "背景介绍", "timeRanges": [{"start": 0.5, "end": 10}]},
+            {"timeRanges": [{"start": 10, "end": 20}]}
+        ]}}});
+        assert_eq!(chapters_from_response(&response).unwrap(), vec![
+            VideoChapterSegment { title: "课程导入".into(), overview: Some("背景介绍".into()), start_sec: 0.5, end_sec: 10.0 },
+        ]);
+        for data in [Value::Null, serde_json::json!({}), serde_json::json!([])] {
+            assert!(chapters_from_response(&serde_json::json!({"data": data})).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn live_command_errors_display_service_messages_without_download_prefix() {
+        let error = live_sessions_from_response(&serde_json::json!({
+            "status": 404, "message": "当前课程暂未安排直录播",
+        })).unwrap_err();
+        assert_eq!(live_metadata_error(error).to_string(), "当前课程暂未安排直录播");
+        let error = AppError::VideoAuthorizationError("请重新登录".into());
+        assert_eq!(live_metadata_error(error).to_string(), "请重新登录");
+    }
 
     #[test]
     fn video_service_reports_a_rejected_jwt_inside_a_successful_http_response() {
@@ -2055,6 +2396,27 @@ mod tests {
         assert!(live_info_from_response(&closed).unwrap_err().to_string().contains("未开始"));
         closed = value; closed["data"]["errorMsg"] = "直播未开放".into();
         assert!(live_info_from_response(&closed).unwrap_err().to_string().contains("直播未开放"));
+    }
+
+    #[tokio::test]
+    async fn ppt_export_embeds_png_slides_in_pdf() {
+        let server = httpmock::MockServer::start();
+        let mut png = std::io::Cursor::new(Vec::new());
+        ::image::DynamicImage::new_rgb8(20, 10).write_to(&mut png, ::image::ImageOutputFormat::Png).unwrap();
+        let slide = server.mock(|when, then| {
+            when.path("/slide.png");
+            then.header("content-type", "image/png").body(png.into_inner());
+        });
+        let client = Arc::new(Client::new_without_proxy(server.base_url().as_str(), "", "", "", None));
+        let output = std::env::temp_dir().join(format!("ppt-{}.pdf", uuid::Uuid::new_v4()));
+        client.download_ppt_pdf(&[CanvasVideoPPT {
+            ppt_img_url: Some(server.url("/slide.png")), ..Default::default()
+        }], output.to_str().unwrap(), |_| {}).await.unwrap();
+        let pdf = fs::read(&output).unwrap();
+        fs::remove_file(&output).unwrap();
+        slide.assert_hits(1);
+        assert!(pdf.starts_with(b"%PDF-"));
+        assert!(pdf.windows(b"/Subtype/Image".len()).any(|bytes| bytes == b"/Subtype/Image"));
     }
 
     #[tokio::test]
@@ -2214,7 +2576,7 @@ mod tests {
         let records = serde_json::json!({"data": {"records": [
             {"id": 1, "vodStatus": 5, "courTransferFlag": 0, "coursePptSliceStatus": 0, "transcriptOptimizeTaskStatus": 0},
             {"id": 2, "vodStatus": 6, "courTransferFlag": 1, "coursePptSliceStatus": 0},
-            {"id": 3, "vodStatus": 5, "courTransferFlag": false, "coursePptSliceStatus": 5},
+            {"id": 3, "vodStatus": 7, "courTransferFlag": false, "coursePptSliceStatus": 5},
             {"id": 4, "transcriptOptimizeTaskStatus": 3},
             {"id": 5, "courTransferFlag": "0", "coursePptSliceStatus": "4", "transcriptOptimizeTaskStatus": "1"},
             {"id": 6, "courTransferFlag": true},
@@ -2229,10 +2591,17 @@ mod tests {
             vec![Some(false), Some(true), Some(true), None, Some(false), Some(true), None, None, Some(false), None, None]);
         assert!(videos[0].playable);
         assert!(!videos[1].playable);
+        assert!(!videos[2].playable);
+        assert_eq!((videos[1].ppt_available, videos[1].subtitle_available), (Some(false), Some(true)));
+        assert_eq!((videos[2].ppt_available, videos[2].subtitle_available), (Some(true), Some(false)));
+        assert_eq!((videos[6].ppt_available, videos[6].subtitle_available), (None, None));
+        assert_eq!(videos[7].ppt_available, Some(false));
         let space = canvas_videos_from_response(&records, VideoSource::VideoSpace).unwrap();
         assert_eq!(space[2].ai_available, Some(true));
         let mut serialized = serde_json::to_value(&videos[0]).unwrap();
         assert_eq!(serialized["aiAvailable"], false);
+        assert_eq!(serialized["pptAvailable"], false);
+        assert_eq!(serialized["subtitleAvailable"], false);
         serialized.as_object_mut().unwrap().remove("aiAvailable");
         assert_eq!(serde_json::from_value::<CanvasVideo>(serialized).unwrap().ai_available, None);
     }
@@ -2481,6 +2850,164 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_legacy_item_page_handles_privilege_and_error_envelopes() {
+        let privilege_denied = serde_json::json!({
+            "success": false,
+            "error_description": "The request requires higher privileges",
+            "error": "invalid_request"
+        });
+        assert!(matches!(
+            parse_legacy_item_page_value::<LegacySubject>(&privilege_denied),
+            Err(AppError::LoginError)
+        ));
+
+        let closed = serde_json::json!({
+            "success": false,
+            "message": "课程点播已关闭"
+        });
+        assert_eq!(
+            parse_legacy_item_page_value::<LegacySubject>(&closed)
+                .unwrap_err()
+                .to_string(),
+            "课程点播已关闭"
+        );
+
+        let code_only = serde_json::json!({ "success": false, "error": "vod_disabled" });
+        assert_eq!(
+            parse_legacy_item_page_value::<LegacySubject>(&code_only)
+                .unwrap_err()
+                .to_string(),
+            "vod_disabled"
+        );
+
+        let generic = serde_json::json!({ "success": false });
+        assert_eq!(
+            parse_legacy_item_page_value::<LegacySubject>(&generic)
+                .unwrap_err()
+                .to_string(),
+            "旧版课堂视频服务返回异常"
+        );
+
+        let null_fields = serde_json::json!({ "page": null, "list": null });
+        let parsed = parse_legacy_item_page_value::<LegacySubject>(&null_fields).unwrap();
+        assert!(parsed.list.is_empty());
+
+        let invalid = serde_json::json!({ "unexpected": 1 });
+        assert!(matches!(
+            parse_legacy_item_page_value::<LegacySubject>(&invalid),
+            Err(AppError::JsonParse(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_get_legacy_videos_handles_closed_vod_and_http_200_privilege_error() {
+        use crate::model::PageInfo;
+        use httpmock::prelude::*;
+
+        let canvas = MockServer::start();
+        let video = MockServer::start();
+        let tabs = canvas.mock(|when, then| {
+            when.method(GET).path("/api/v1/courses/456/tabs");
+            then.json_body(serde_json::json!([{
+                "id": "context_external_tool_9",
+                "html_url": "/courses/456/external_tools/9"
+            }]));
+        });
+        let form = canvas.mock(|when, then| {
+            when.method(GET).path("/courses/456/external_tools/9");
+            then.body(format!(
+                r#"<form action="{}/lti/launch"><input name="oauth" value="ok"></form>"#,
+                video.base_url()
+            ));
+        });
+        let launch = video.mock(|when, then| {
+            when.method(POST).path("/lti/launch");
+            then.status(302)
+                .header("Set-Cookie", "legacy_session=valid; Path=/")
+                .header("Location", "/lti/view?canvasCourseId=closed123");
+        });
+        let empty_lti = video.mock(|when, then| {
+            when.method(POST)
+                .path("/lti/vodVideo/findVodVideoList")
+                .body_contains("canvasCourseId=closed123");
+            then.json_body(serde_json::json!({"code": 200, "body": {"list": null}}));
+        });
+        let subject_path = "/app/system/course/subject/findSubjectVodList";
+        let mut unauthenticated_subjects = video.mock(|when, then| {
+            when.method(POST).path(subject_path);
+            then.status(200).json_body(serde_json::json!({
+                "success": false,
+                "error_description": "The request requires higher privileges",
+                "error": "invalid_request"
+            }));
+        });
+
+        let mut client = Client::new_without_proxy(canvas.base_url().as_str(), "", "", "", None);
+        client.legacy_video_origin = Some(Url::parse(&video.base_url()).unwrap());
+        client.cli = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .cookie_store(true)
+            .build()
+            .unwrap();
+        let recordings = client
+            .get_legacy_videos(456, "Closed Course", "2025-2026 秋", &[], "")
+            .await
+            .unwrap();
+        assert!(recordings.is_empty());
+        tabs.assert();
+        form.assert();
+        launch.assert();
+        empty_lti.assert();
+        unauthenticated_subjects.assert();
+        unauthenticated_subjects.delete();
+
+        // With an extra login cookie, an HTTP 200 privilege rejection triggers session refresh.
+        let expired_cookie = "legacy_app=stale";
+        let stale_subjects = video.mock(|when, then| {
+            when.method(POST)
+                .path(subject_path)
+                .header("Cookie", expired_cookie);
+            then.status(200).json_body(serde_json::json!({
+                "success": false,
+                "error_description": "The request requires higher privileges",
+                "error": "invalid_request"
+            }));
+        });
+        let login = video.mock(|when, then| {
+            when.method(GET)
+                .path("/app/oauth/2.0/login")
+                .query_param("login_type", "outer");
+            then.status(302)
+                .header("Set-Cookie", "legacy_app=fresh; Path=/app")
+                .header("Location", "/app/home");
+        });
+        let home = video.mock(|when, then| {
+            when.method(GET).path("/app/home").header("Cookie", "legacy_app=fresh");
+            then.status(200);
+        });
+        let refreshed_subjects = video.mock(|when, then| {
+            when.method(POST)
+                .path(subject_path)
+                .header("Cookie", "legacy_app=fresh");
+            then.json_body(serde_json::json!({
+                "page": PageInfo::default(),
+                "list": []
+            }));
+        });
+        client.configure_video_auth("", "test-jaccount", false).await;
+        let recordings = client
+            .get_legacy_videos(456, "Closed Course", "2025-2026 秋", &[], expired_cookie)
+            .await
+            .unwrap();
+        assert!(recordings.is_empty());
+        stale_subjects.assert_hits(1);
+        login.assert_hits(1);
+        home.assert_hits(1);
+        refreshed_subjects.assert_hits(1);
+    }
+
+    #[test]
     fn test_external_tool_urls_from_tabs_uses_only_tool_tabs() {
         let base_url = Url::parse("https://canvas.example/").unwrap();
         let tabs = serde_json::json!([
@@ -2542,47 +3069,206 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_download_video() -> Result<()> {
+    async fn download_streams_clamped_ranges_and_finishes_at_total() -> Result<()> {
+        use axum::{body::Body, http::Response, routing::get, Router};
+        let size = 4 * VIDEO_CHUNK_SIZE + 13;
+        let requests = Arc::new(StdMutex::new(Vec::new()));
+        let server_requests = requests.clone();
+        let router = Router::new().route(
+            "/video",
+            get(move |headers: axum::http::HeaderMap| {
+                let requests = server_requests.clone();
+                async move {
+                    let range = headers["range"]
+                        .to_str()
+                        .unwrap()
+                        .strip_prefix("bytes=")
+                        .unwrap();
+                    let (start, end) = range.split_once('-').unwrap();
+                    let (start, end): (u64, u64) = (start.parse().unwrap(), end.parse().unwrap());
+                    requests.lock().unwrap().push((start, end));
+                    let body = stream::unfold(start, move |offset| async move {
+                        if offset > end {
+                            return None;
+                        }
+                        if end != 0 && offset - start < 256 * 1024 {
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                        }
+                        let next = (offset + 64 * 1024).min(end + 1);
+                        let bytes: Vec<_> = (offset..next)
+                            .map(|position| (position % 251) as u8)
+                            .collect();
+                        Some((Ok::<_, std::convert::Infallible>(bytes), next))
+                    });
+                    Response::builder()
+                        .status(206)
+                        .header("accept-ranges", "bytes")
+                        .header("content-range", format!("bytes {start}-{end}/{size}"))
+                        .header("content-length", end - start + 1)
+                        .body(Body::from_stream(body))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/video", listener.local_addr()?);
+        let server = tokio::spawn(async { axum::serve(listener, router).await.unwrap() });
+
+        let output = crate::utils::file::TempFile::with_extension(
+            std::env::temp_dir().to_string_lossy(),
+            "mp4",
+        )?;
+        let client = Client::new_without_proxy(url.as_str(), "", "", "", None);
+        let video = VideoPlayInfo {
+            rtmp_url_hdv: url,
+            ..Default::default()
+        };
+        let events = StdMutex::new(Vec::new());
+        client
+            .download_video(&video, std::path::Path::new(output.path()), |event| {
+                events.lock().unwrap().push(event)
+            })
+            .await?;
+
+        let mut ranges = requests.lock().unwrap().clone();
+        ranges.sort_unstable();
+        let expected: Vec<_> = std::iter::once((0, 0))
+            .chain(
+                (0..size)
+                    .step_by(VIDEO_CHUNK_SIZE as usize)
+                    .map(|start| (start, (start + VIDEO_CHUNK_SIZE - 1).min(size - 1))),
+            )
+            .collect();
+        assert_eq!(ranges, expected);
+        let bytes = fs::read(output.path())?;
+        assert_eq!(bytes.len() as u64, size);
+        assert!(bytes
+            .iter()
+            .enumerate()
+            .all(|(offset, byte)| *byte == (offset % 251) as u8));
+        let events = events.into_inner().unwrap();
+        assert!(events
+            .iter()
+            .any(|event| (0..VIDEO_CHUNK_SIZE).contains(&event.processed) && event.processed > 0));
+        assert!(events
+            .windows(2)
+            .all(|pair| pair[0].processed <= pair[1].processed));
+        let final_event = events.last().unwrap();
+        assert_eq!((final_event.processed, final_event.total), (size, size));
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_falls_back_when_ranges_are_ignored_or_the_video_is_small() -> Result<()> {
         use httpmock::prelude::*;
-        // Exercise both range and single-stream downloads without external media.
-        let original = vec![0x5a; num_cpus::get() * 8 + 1];
         for supports_range in [false, true] {
-            let server = MockServer::start();
-            let probe = server.mock(|when, then| {
-                when.method(GET).path("/video.mp4").header("Range", "bytes=0-0");
-                if supports_range {
-                    then.status(206).header("Content-Range", format!("bytes 0-0/{}", original.len())).body(&original[..1]);
-                } else {
-                    then.status(200).body(&original);
-                }
-            });
-            let mut chunks = Vec::new();
-            if supports_range {
-                let size = original.len() as u64;
-                let chunk_size = size / num_cpus::get() as u64;
-                for index in 0..num_cpus::get() {
-                    let begin = index as u64 * chunk_size;
-                    let end = (begin + VIDEO_CHUNK_SIZE).min(size - 1);
-                    chunks.push(server.mock(|when, then| {
-                        when.method(GET).path("/video.mp4").header("Range", format!("bytes={begin}-{}", begin + VIDEO_CHUNK_SIZE));
-                        then.status(206).header("Content-Range", format!("bytes {begin}-{end}/{size}"))
-                            .body(&original[begin as usize..=end as usize]);
-                    }));
-                }
-            } else {
-                chunks.push(server.mock(|when, then| {
-                    when.method(GET).path("/video.mp4");
-                    then.status(200).body(&original);
-                }));
-            }
-            let output = crate::utils::file::TempFile::with_extension(std::env::temp_dir().to_string_lossy().into_owned(), "mp4")?;
-            let cli = Arc::new(Client::new_without_proxy(server.base_url().as_str(), "", "", "", None));
-            let info = VideoPlayInfo { rtmp_url_hdv: server.url("/video.mp4"), ..Default::default() };
-            cli.download_video(&info, output.path(), |_| {}).await?;
-            assert_eq!(fs::read(output.path())?, original);
-            probe.assert_hits(1);
-            for chunk in chunks { chunk.assert_hits(1); }
+            let server = MockServer::start_async().await;
+            let original = b"video bytes";
+            let probe = server
+                .mock_async(|when, then| {
+                    when.method(GET).path("/video").header("Range", "bytes=0-0");
+                    if supports_range {
+                        then.status(206)
+                            .header("Content-Range", "bytes 0-0/11")
+                            .body(&original[..1]);
+                    } else {
+                        // Some origins advertise ranges and still ignore the request.
+                        then.status(200)
+                            .header("Accept-Ranges", "bytes")
+                            .body(original);
+                    }
+                })
+                .await;
+            let full = server
+                .mock_async(|when, then| {
+                    when.method(GET).path("/video").matches(|request| {
+                        request.headers.as_ref().is_none_or(|headers| {
+                            !headers
+                                .iter()
+                                .any(|(name, _)| name.eq_ignore_ascii_case("range"))
+                        })
+                    });
+                    then.status(200).body(original);
+                })
+                .await;
+            let url = server.url("/video");
+            let client = Client::new_without_proxy(url.as_str(), "", "", "", None);
+            let video = VideoPlayInfo {
+                rtmp_url_hdv: url,
+                ..Default::default()
+            };
+            let output = crate::utils::file::TempFile::with_extension(
+                std::env::temp_dir().to_string_lossy(),
+                "mp4",
+            )?;
+            let events = StdMutex::new(Vec::new());
+            client
+                .download_video(&video, std::path::Path::new(output.path()), |event| {
+                    events.lock().unwrap().push(event)
+                })
+                .await?;
+            assert_eq!(fs::read(output.path())?.as_slice(), original);
+            probe.assert_hits_async(1).await;
+            full.assert_hits_async(usize::from(supports_range)).await;
+            let events = events.into_inner().unwrap();
+            let final_event = events.last().unwrap();
+            assert_eq!((final_event.processed, final_event.total), (11, 11));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_cancels_while_waiting_for_stream_bytes() -> Result<()> {
+        use axum::{body::Body, http::Response, routing::get, Router};
+        use futures::StreamExt;
+        let router = Router::new().route(
+            "/video",
+            get(|| async {
+                let body =
+                    stream::once(async { Ok::<_, std::convert::Infallible>(b"video".as_slice()) })
+                        .chain(stream::pending());
+                Response::builder()
+                    .header("content-length", 10)
+                    .body(Body::from_stream(body))
+                    .unwrap()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/video", listener.local_addr()?);
+        let server = tokio::spawn(async { axum::serve(listener, router).await.unwrap() });
+        let client = Client::new_without_proxy(url.as_str(), "", "", "", None);
+        let video = VideoPlayInfo {
+            rtmp_url_hdv: url,
+            ..Default::default()
+        };
+        let output = crate::utils::file::TempFile::with_extension(
+            std::env::temp_dir().to_string_lossy(),
+            "mp4",
+        )?;
+        let started = tokio::sync::Notify::new();
+        let cancel = CancellationToken::new();
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                client.download_video_stream(
+                    &video,
+                    std::path::Path::new(output.path()),
+                    |event| {
+                        assert_eq!(event.processed, 0);
+                        started.notify_one();
+                    },
+                    &cancel
+                ),
+                async {
+                    started.notified().await;
+                    cancel.cancel();
+                }
+            )
+        })
+        .await
+        .expect("cancellation interrupts the waiting response");
+        assert!(matches!(result, Err(AppError::VideoSyncCancelled)));
+        server.abort();
         Ok(())
     }
 
