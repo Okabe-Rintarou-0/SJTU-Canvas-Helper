@@ -335,9 +335,47 @@ fn file_preview_label(preview_id: uuid::Uuid) -> String {
 
 const PREVIEW_SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 const PREVIEW_PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+const PREVIEW_LINK_SCRIPT: &str = include_str!("canvas_preview_links.js");
+const PREVIEW_FULLSCREEN_SCRIPT: &str = include_str!("canvas_preview_fullscreen.js");
+const PREVIEW_EXPAND_URL: &str = "about:blank#canvas-preview-expand";
 
 fn allow_preview_navigation(url: &tauri::Url, app_url: &tauri::Url) -> bool {
     matches!(url.scheme(), "https" | "http") && url.origin() != app_url.origin()
+}
+
+fn canvas_preview_links_plugin<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    tauri::plugin::Builder::<R, ()>::new("canvas-preview-links")
+        .js_init_script_on_all_frames(format!("({PREVIEW_LINK_SCRIPT})(false);"))
+        .build()
+}
+
+fn open_preview_url<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    url: &str,
+) -> std::result::Result<(), tauri_plugin_shell::Error> {
+    use tauri_plugin_shell::ShellExt;
+
+    #[allow(deprecated)]
+    app.shell().open(url, None)
+}
+
+fn handle_preview_popup<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    url: &tauri::Url,
+    app_url: &tauri::Url,
+    inline: Option<(&tauri::EventTarget, uuid::Uuid)>,
+    open_url: impl FnOnce(&str) -> std::result::Result<(), tauri_plugin_shell::Error>,
+) -> tauri::webview::NewWindowResponse<R> {
+    if let Some((owner, preview_id)) = inline.filter(|_| url.as_str() == PREVIEW_EXPAND_URL) {
+        if let Err(error) = app.emit_to(owner.clone(), "canvas-preview-expand", preview_id) {
+            tracing::warn!("Could not expand Canvas preview: {error}");
+        }
+    } else if allow_preview_navigation(url, app_url) {
+        if let Err(error) = open_url(url.as_str()) {
+            tracing::warn!("Could not open Canvas preview link: {error}");
+        }
+    }
+    tauri::webview::NewWindowResponse::Deny
 }
 
 fn is_loaded_preview_page(event: tauri::webview::PageLoadEvent, url: &tauri::Url) -> bool {
@@ -353,24 +391,42 @@ async fn get_file_preview_url(file_id: i64) -> Result<String> {
 
 #[tauri::command]
 async fn open_file_preview_window(
-    app: tauri::AppHandle,
+    webview: Webview,
     file_id: i64,
     title: String,
 ) -> Result<()> {
     let session_url = APP.get_file_preview_session_url(file_id).await?;
+    create_file_preview_window(&webview, &session_url, title).map(|_| ())
+}
+
+fn create_file_preview_window<R: Runtime>(
+    webview: &Webview<R>,
+    session_url: &str,
+    title: String,
+) -> Result<tauri::WebviewWindow<R>> {
     let url = session_url
         .parse()
         .map_err(|error| AppError::FilePreview(format!("Invalid preview URL: {error}")))?;
     let label = format!("file-preview-{}", uuid::Uuid::new_v4());
+    let app_url = webview
+        .url()
+        .map_err(|error| AppError::FilePreview(error.to_string()))?;
+    let app = webview.app_handle();
+    let browser = app.clone();
 
-    tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::External(url))
+    tauri::WebviewWindowBuilder::new(app, label, tauri::WebviewUrl::External(url))
         .title(title)
         .inner_size(1280.0, 820.0)
         .min_inner_size(720.0, 480.0)
         .center()
+        .initialization_script_for_all_frames(format!("({PREVIEW_LINK_SCRIPT})(true);"))
+        .on_new_window(move |url, _| {
+            handle_preview_popup(&browser, &url, &app_url, None, |url| {
+                open_preview_url(&browser, url)
+            })
+        })
         .build()
-        .map_err(|error| AppError::FilePreview(error.to_string()))?;
-    Ok(())
+        .map_err(|error| AppError::FilePreview(error.to_string()))
 }
 
 #[tauri::command]
@@ -403,6 +459,9 @@ async fn mount_embedded_file_preview<R: Runtime>(
     let app_url = webview
         .url()
         .map_err(|error| AppError::FilePreview(error.to_string()))?;
+    let navigation_app_url = app_url.clone();
+    let browser = webview.app_handle().clone();
+    let owner = tauri::EventTarget::labeled(webview.label());
     let (page_loaded, finished) = tokio::sync::oneshot::channel();
     let page_loaded = std::sync::Mutex::new(Some(page_loaded));
     let builder = tauri::webview::WebviewBuilder::new(
@@ -410,7 +469,20 @@ async fn mount_embedded_file_preview<R: Runtime>(
         tauri::WebviewUrl::External(url),
     )
     .focused(false)
-    .on_navigation(move |url| allow_preview_navigation(url, &app_url))
+    .initialization_script_for_all_frames(format!("({PREVIEW_LINK_SCRIPT})(true);"))
+    .initialization_script_for_all_frames(format!(
+        "({PREVIEW_FULLSCREEN_SCRIPT})({PREVIEW_EXPAND_URL:?});"
+    ))
+    .on_navigation(move |url| allow_preview_navigation(url, &navigation_app_url))
+    .on_new_window(move |url, _| {
+        handle_preview_popup(
+            &browser,
+            &url,
+            &app_url,
+            Some((&owner, preview_id)),
+            |url| open_preview_url(&browser, url),
+        )
+    })
     .on_page_load(move |_, payload| {
         if is_loaded_preview_page(payload.event(), payload.url()) {
             if let Some(sender) = page_loaded.lock().ok().and_then(|mut sender| sender.take()) {
@@ -478,7 +550,115 @@ fn close_embedded_file_preview<R: Runtime>(webview: Webview<R>, preview_id: uuid
 #[cfg(test)]
 mod embedded_preview_tests {
     use super::*;
-    use tauri::{test, webview::PageLoadEvent, WebviewUrl, WebviewWindowBuilder};
+    use tauri::{
+        Listener, WebviewUrl, WebviewWindowBuilder,
+        plugin::Plugin,
+        test,
+        webview::{NewWindowResponse, PageLoadEvent},
+    };
+
+    #[test]
+    fn standalone_preview_uses_the_canvas_session_in_a_separate_window() {
+        let plugin = canvas_preview_links_plugin::<test::MockRuntime>();
+        let script = plugin.initialization_script_2().unwrap();
+        assert!(!script.for_main_frame_only);
+
+        let app = test::mock_builder()
+            .plugin(plugin)
+            .build(test::mock_context(test::noop_assets()))
+            .unwrap();
+        let owner = WebviewWindowBuilder::new(&app, "main", WebviewUrl::default())
+            .build()
+            .unwrap();
+        let session = "https://canvas.example.test/login/session_token";
+        let preview =
+            create_file_preview_window(owner.as_ref(), session, "Slides".to_owned()).unwrap();
+
+        assert!(preview.label().starts_with("file-preview-"));
+        assert_ne!(preview.label(), owner.label());
+        assert_eq!(preview.url().unwrap().as_str(), session);
+        assert!(matches!(
+            create_file_preview_window(owner.as_ref(), "invalid URL", "Slides".to_owned()),
+            Err(AppError::FilePreview(message)) if message.starts_with("Invalid preview URL")
+        ));
+    }
+
+    #[test]
+    fn preview_popups_open_only_external_http_links_and_deny_webview_windows() {
+        let app = test::mock_app();
+        let app_url = "https://tauri.localhost/files".parse().unwrap();
+
+        for address in ["https://example.test/slides", "http://example.test/slides"] {
+            let url = address.parse().unwrap();
+            let mut opened = None;
+            let response = handle_preview_popup(app.handle(), &url, &app_url, None, |url| {
+                opened = Some(url.to_owned());
+                Ok(())
+            });
+            assert!(matches!(response, NewWindowResponse::Deny));
+            assert_eq!(opened.as_deref(), Some(address));
+        }
+
+        for address in [
+            "https://tauri.localhost/settings",
+            "mailto:example@example.test",
+            PREVIEW_EXPAND_URL,
+        ] {
+            let url = address.parse().unwrap();
+            let response = handle_preview_popup(app.handle(), &url, &app_url, None, |_| {
+                panic!("unexpected browser request for {address}")
+            });
+            assert!(matches!(response, NewWindowResponse::Deny));
+        }
+
+        let external = "https://example.test/slides".parse().unwrap();
+        let response = handle_preview_popup(app.handle(), &external, &app_url, None, |_| {
+            Err(std::io::Error::other("browser unavailable").into())
+        });
+        assert!(matches!(response, NewWindowResponse::Deny));
+    }
+
+    #[test]
+    fn inline_fullscreen_popup_targets_only_the_owner_with_the_preview_id() {
+        let app = test::mock_app();
+        let owner = WebviewWindowBuilder::new(&app, "owner", WebviewUrl::default())
+            .build()
+            .unwrap();
+        let other = WebviewWindowBuilder::new(&app, "other", WebviewUrl::default())
+            .build()
+            .unwrap();
+        let (events, received) = std::sync::mpsc::channel();
+        let other_events = events.clone();
+        owner.listen("canvas-preview-expand", move |event| {
+            events.send(event.payload().to_owned()).unwrap();
+        });
+        other.listen("canvas-preview-expand", move |event| {
+            other_events.send(event.payload().to_owned()).unwrap();
+        });
+
+        let owner_target = tauri::EventTarget::labeled(owner.label());
+        let preview_id = uuid::Uuid::new_v4();
+        let app_url = owner.url().unwrap();
+        let expand_url = PREVIEW_EXPAND_URL.parse().unwrap();
+        let response = handle_preview_popup(
+            app.handle(),
+            &expand_url,
+            &app_url,
+            Some((&owner_target, preview_id)),
+            |_| panic!("fullscreen must not open a browser"),
+        );
+
+        assert!(matches!(response, NewWindowResponse::Deny));
+        let payload = received.try_recv().unwrap();
+        assert_eq!(
+            serde_json::from_str::<uuid::Uuid>(&payload).unwrap(),
+            preview_id
+        );
+        assert!(matches!(
+            received.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+    }
 
     #[test]
     fn only_external_http_navigation_can_continue_and_only_loaded_documents_are_ready() {
@@ -1488,6 +1668,7 @@ async fn main() -> Result<()> {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_process::init())
+        .plugin(canvas_preview_links_plugin())
         .invoke_handler(tauri::generate_handler![
             app_data,
             read_log_content,
