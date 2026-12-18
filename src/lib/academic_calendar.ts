@@ -15,12 +15,28 @@ export interface AcademicCalendarTeachingSwap {
   followsSemester?: string | null;
   followsWeek?: number | null;
   followsWeekday?: number | null;
+  followsDate?: string | null;
+}
+
+export interface AcademicCalendarDateRange {
+  name: string;
+  start: string;
+  end: string;
+}
+
+export interface AcademicCalendarMakeupWorkday {
+  date: string;
+  name: string;
+  compensates?: string | null;
 }
 
 export interface AcademicCalendar {
   startYear: number;
   semesters: AcademicCalendarSemester[];
   teachingSwaps: AcademicCalendarTeachingSwap[];
+  holidays?: AcademicCalendarDateRange[];
+  makeupWorkdays?: AcademicCalendarMakeupWorkday[];
+  specialDates?: AcademicCalendarDateRange[];
 }
 
 // Reuse recent results across course changes and let the backend handle longer cache lifetimes.

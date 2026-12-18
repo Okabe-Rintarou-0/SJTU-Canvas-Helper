@@ -1105,9 +1105,20 @@ async fn list_calendar_events(
     context_codes: Vec<String>,
     start_date: String,
     end_date: String,
+    include_submission: Option<bool>,
 ) -> Result<Vec<CalendarEvent>> {
-    APP.list_calendar_events(&context_codes, &start_date, &end_date)
-        .await
+    APP.list_calendar_events(
+        &context_codes,
+        &start_date,
+        &end_date,
+        include_submission.unwrap_or_default(),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn get_campus_schedule(start_date: String, end_date: String) -> app::campus_schedule::CampusSchedule {
+    APP.get_campus_schedule(&start_date, &end_date).await
 }
 
 #[tauri::command]
@@ -1712,6 +1723,7 @@ async fn main() -> Result<()> {
             list_folder_folders,
             list_calendar_events,
             list_calendar_assignments_with_only_lock_dates,
+            get_campus_schedule,
             test_token,
             upload_submission_file,
             submit_assignment,

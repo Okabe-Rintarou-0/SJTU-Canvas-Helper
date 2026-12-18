@@ -9968,6 +9968,7 @@ dependencies = [
  "dirs 5.0.1",
  "docx-rs",
  "futures",
+ "http 0.2.12",
  "httpmock",
  "image 0.24.9",
  "injectorpp",

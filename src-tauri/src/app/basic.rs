@@ -554,12 +554,12 @@ impl App {
         crate::external_agent::close_all().await;
         crate::diagnostics::protect_config(&config);
         let base_url = Self::get_base_url(&config.account_type);
-        self.client.set_base_url(base_url).await;
         self.client.configure_video_auth(&config.token, &config.ja_auth_cookie, true).await;
         Self::apply_llm_config(&config, &self.client).await?;
         self.client.set_debug_mode(config.debug_mode);
         {
             let mut current = self.config.write().await;
+            self.client.set_base_url(base_url).await;
             self.invalidate_cache()?;
             *current = config;
         }
@@ -771,7 +771,10 @@ impl App {
         let mut proxy_handle = self.handle.write().await;
         let mut current = self.config.write().await;
         let port_changed = current.proxy_port != config.proxy_port;
-        if current.token != config.token || current.account_type != config.account_type {
+        if current.token != config.token || current.account_type != config.account_type
+            || current.ja_auth_cookie != config.ja_auth_cookie
+            || current.experimental_campus_schedule != config.experimental_campus_schedule
+        {
             self.invalidate_cache()?;
         }
         let previous = std::mem::replace(&mut *current, config);
@@ -794,14 +797,12 @@ impl App {
     }
 
     pub async fn list_courses(&self) -> Result<Vec<Course>> {
-        if let Some(cached_courses) = self.cache.get(COURSES_CACHE_KEY)? {
+        let config = self.config.read().await;
+        if let Some(cached_courses) = self.cache.get_recent(COURSES_CACHE_KEY, 300)? {
             return Ok(cached_courses);
         }
-        let courses = self
-            .client
-            .list_courses(&self.config.read().await.token)
-            .await?;
-        self.cache.set(COURSES_CACHE_KEY, courses.clone())?;
+        let courses = self.client.list_courses(&config.token).await?;
+        self.cache.set_recent(COURSES_CACHE_KEY, &courses)?;
         Ok(courses)
     }
 
@@ -1274,9 +1275,14 @@ impl App {
     }
 
     pub async fn get_colors(&self) -> Result<Colors> {
-        self.client
-            .get_colors(&self.config.read().await.token)
-            .await
+        let config = self.config.read().await;
+        const KEY: &str = "course_colors";
+        if let Some(colors) = self.cache.get_recent(KEY, 300)? {
+            return Ok(colors);
+        }
+        let colors = self.client.get_colors(&config.token).await?;
+        self.cache.set_recent(KEY, &colors)?;
+        Ok(colors)
     }
 
     pub async fn list_calendar_events(
@@ -1284,15 +1290,25 @@ impl App {
         context_codes: &[String],
         start_date: &str,
         end_date: &str,
+        include_submission: bool,
     ) -> Result<Vec<CalendarEvent>> {
-        self.client
-            .list_calendar_events(
-                &self.config.read().await.token,
-                context_codes,
-                start_date,
-                end_date,
-            )
-            .await
+        let config = self.config.read().await;
+        let mut codes = context_codes.to_vec();
+        codes.sort_unstable();
+        codes.dedup();
+        let key = format!("calendar_events:{start_date}:{end_date}:{}", codes.join(","));
+        if include_submission {
+            if let Some(events) = self.cache.get_recent(&key, 60)? {
+                return Ok(events);
+            }
+        }
+        let events = self.client.list_calendar_events(
+            &config.token, context_codes, start_date, end_date, include_submission,
+        ).await?;
+        if include_submission {
+            self.cache.set_recent(&key, &events)?;
+        }
+        Ok(events)
     }
 
     pub async fn list_calendar_assignments_with_only_lock_dates(
@@ -1300,19 +1316,45 @@ impl App {
         context_codes: &[String],
         student_course_ids: Vec<i64>,
     ) -> CalendarLockDates {
-        let token = self.config.read().await.token.clone();
-        let calendar_events = self
-            .client
-            .list_calendar_assignments_with_only_lock_dates(&token, context_codes);
+        let config = self.config.read().await;
+        let token = &config.token;
+        let calendar_events = async {
+            let mut result = CalendarLockDates::default();
+            let mut missing = Vec::new();
+            for code in context_codes {
+                let key = format!("calendar_lock_other:{code}");
+                match self.cache.get_recent::<Vec<CalendarEvent>>(&key, 120) {
+                    Ok(Some(events)) => result.events.extend(events),
+                    _ => missing.push(code.clone()),
+                }
+            }
+            if !missing.is_empty() {
+                match self.client.list_calendar_assignments_with_only_lock_dates(token, &missing).await {
+                    Ok(events) => {
+                        for code in &missing {
+                            let matching: Vec<_> = events.iter().filter(|event| &event.context_code == code).cloned().collect();
+                            let _ = self.cache.set_recent(&format!("calendar_lock_other:{code}"), &matching);
+                        }
+                        result.events.extend(events);
+                    }
+                    Err(_) => result.incomplete = true,
+                }
+            }
+            result
+        };
         let assignments = futures::stream::iter(student_course_ids)
-            .map(|id| self.client.list_student_calendar_lock_dates(&token, id))
+            .map(|id| async move {
+                let key = format!("calendar_lock_student:{id}");
+                if let Ok(Some(assignments)) = self.cache.get_recent::<Vec<Assignment>>(&key, 120) {
+                    return Ok(assignments);
+                }
+                let assignments = self.client.list_student_calendar_lock_dates(token, id).await?;
+                let _ = self.cache.set_recent(&key, &assignments);
+                Ok::<_, AppError>(assignments)
+            })
             .buffer_unordered(6)
             .collect::<Vec<_>>();
-        let (calendar_events, student_results) = tokio::join!(calendar_events, assignments);
-        let mut result = match calendar_events {
-            Ok(events) => CalendarLockDates { events, incomplete: false },
-            Err(_) => CalendarLockDates { events: Vec::new(), incomplete: true },
-        };
+        let (mut result, student_results) = tokio::join!(calendar_events, assignments);
         for student_result in student_results {
             match student_result {
                 Ok(assignments) => result.events.extend(assignments.into_iter().map(|assignment| {
@@ -1419,6 +1461,10 @@ impl App {
         self.client
             .submit_assignment(course_id, assignment_id, file_paths, comment, &token)
             .await?;
+        let lock_key = format!("calendar_lock_student:{course_id}");
+        let _ = self.cache.remove_matching(|key| {
+            key.starts_with("calendar_events:") || key == lock_key
+        });
         Ok(())
     }
 
@@ -2090,7 +2136,7 @@ mod ffmpeg_tests {
 }
 
 #[cfg(test)]
-mod live_proxy_tests {
+pub(super) mod live_proxy_tests {
     use super::*;
     use reqwest::StatusCode;
 
@@ -2103,7 +2149,7 @@ mod live_proxy_tests {
         }
     }
 
-    fn app_with_base_url(base_url: &str, token: &str) -> App {
+    pub(in crate::app) fn app_with_base_url(base_url: &str, token: &str) -> App {
         App {
             client: Arc::new(Client::new_without_proxy(base_url, "", "", "", None)),
             current_account: Default::default(),
@@ -2396,6 +2442,234 @@ mod live_proxy_tests {
         app.update_runtime_config(updated).await.unwrap();
         assert_eq!(app.get_me().await.unwrap().id, 2);
         second_user.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn calendar_cache_reuses_queries_and_invalidates_when_login_changes() {
+        use httpmock::prelude::*;
+        use serde_json::json;
+
+        let server = MockServer::start();
+        let courses = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses")
+                .query_param("page", "1")
+                .query_param("include[]", "term");
+            then.status(200)
+                .json_body(json!([{"id":1,"name":"课程 A"}]));
+        });
+        let course_end = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses")
+                .query_param("page", "2");
+            then.status(200).json_body(json!([]));
+        });
+        let colors = server.mock(|when, then| {
+            when.method(GET).path("/api/v1/users/self/colors");
+            then.status(200)
+                .json_body(json!({"custom_colors":{"course_1":"#123456"}}));
+        });
+        let event = CalendarEvent {
+            context_code: "course_1".into(),
+            assignment: Assignment {
+                id: 1,
+                course_id: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let first_batch = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/calendar_events")
+                .query_param("page", "1")
+                .query_param("context_codes[]", "course_1")
+                .query_param("start_date", "2026-10-01")
+                .query_param("end_date", "2026-11-07")
+                .query_param("include[]", "submission");
+            then.status(200).json_body_obj(&[&event]);
+        });
+        let second_batch = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/calendar_events")
+                .query_param("page", "1")
+                .query_param("context_codes[]", "course_11")
+                .query_param("start_date", "2026-10-01")
+                .query_param("end_date", "2026-11-07");
+            then.status(200).json_body(json!([]));
+        });
+        let event_end = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/calendar_events")
+                .query_param("page", "2");
+            then.status(200).json_body(json!([]));
+        });
+
+        let app = app_with_base_url(&server.base_url(), "synthetic-token");
+        for _ in 0..2 {
+            assert_eq!(app.list_courses().await.unwrap()[0].id, 1);
+            assert_eq!(
+                app.get_colors().await.unwrap().custom_colors["course_1"],
+                "#123456"
+            );
+        }
+        courses.assert_hits(1);
+        course_end.assert_hits(1);
+        colors.assert_hits(1);
+
+        let mut codes: Vec<_> = (1..=11).map(|id| format!("course_{id}")).collect();
+        let events = app
+            .list_calendar_events(&codes, "2026-10-01", "2026-11-07", true)
+            .await
+            .unwrap();
+        assert_eq!(events, vec![event]);
+        codes.reverse();
+        codes.push("course_1".into());
+        assert_eq!(
+            app.list_calendar_events(&codes, "2026-10-01", "2026-11-07", true)
+                .await
+                .unwrap(),
+            events
+        );
+        first_batch.assert_hits(1);
+        second_batch.assert_hits(1);
+        event_end.assert_hits(1);
+
+        app.list_calendar_events(&["course_11".into()], "2026-10-01", "2026-11-07", false)
+            .await
+            .unwrap();
+        second_batch.assert_hits(2);
+
+        app.cache.set_recent("campus_courses:sample", 1).unwrap();
+        let mut config = app.get_config().await;
+        config.ja_auth_cookie = "synthetic-cookie".into();
+        app.update_runtime_config(config).await.unwrap();
+        assert!(app
+            .cache
+            .get_recent::<i32>("campus_courses:sample", 300)
+            .unwrap()
+            .is_none());
+        app.list_courses().await.unwrap();
+        app.get_colors().await.unwrap();
+        courses.assert_hits(2);
+        colors.assert_hits(2);
+    }
+
+    #[tokio::test]
+    async fn lock_only_calendar_caches_each_course_and_retries_failed_courses() {
+        use httpmock::prelude::*;
+        use serde_json::json;
+
+        let server = MockServer::start();
+        let lock_at = Some("2026-10-05T10:00:00Z".to_owned());
+        let teacher_event = CalendarEvent {
+            context_code: "course_30".into(),
+            assignment: Assignment {
+                id: 30,
+                lock_at: lock_at.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let student_assignment = Assignment {
+            id: 20,
+            course_id: 20,
+            published: true,
+            lock_at,
+            name: "示例作业".into(),
+            ..Default::default()
+        };
+        let teacher = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/calendar_events")
+                .query_param("page", "1")
+                .query_param("undated", "true")
+                .query_param("context_codes[]", "course_30");
+            then.status(200).json_body_obj(&[&teacher_event]);
+        });
+        let teacher_end = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/calendar_events")
+                .query_param("page", "2");
+            then.status(200).json_body(json!([]));
+        });
+        let student = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses/20/assignments")
+                .query_param("page", "1")
+                .query_param("bucket", "undated")
+                .query_param("include[]", "submission");
+            then.status(200).json_body_obj(&[&student_assignment]);
+        });
+        let student_end = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses/20/assignments")
+                .query_param("page", "2");
+            then.status(200).json_body(json!([]));
+        });
+        let mut failed = server.mock(|when, then| {
+            when.method(GET).path("/api/v1/courses/21/assignments");
+            then.status(403);
+        });
+        let app = app_with_base_url(&server.base_url(), "synthetic-token");
+        let result = app
+            .list_calendar_assignments_with_only_lock_dates(&["course_30".into()], vec![20, 21])
+            .await;
+        assert!(result.incomplete);
+        assert_eq!(result.events.len(), 2);
+        assert!(result.events.iter().any(|e| e == &teacher_event));
+        assert!(result
+            .events
+            .iter()
+            .any(|e| e.assignment == student_assignment && e.context_code == "course_20"));
+
+        failed.delete();
+        let recovered = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses/21/assignments")
+                .query_param("page", "1");
+            then.status(200).json_body(json!([]));
+        });
+        let result = app
+            .list_calendar_assignments_with_only_lock_dates(&["course_30".into()], vec![20, 21])
+            .await;
+        assert!(!result.incomplete);
+        assert_eq!(result.events.len(), 2);
+        teacher.assert_hits(1);
+        teacher_end.assert_hits(1);
+        student.assert_hits(1);
+        student_end.assert_hits(1);
+        recovered.assert_hits(1);
+
+        let submit = server.mock(|when, then| {
+            when.method(POST)
+                .path("/api/v1/courses/20/assignments/20/submissions");
+            then.status(200).json_body(json!({}));
+        });
+        app.cache.set_recent("calendar_events:sample", 1).unwrap();
+        app.submit_assignment(20, 20, &[], Some("sample"))
+            .await
+            .unwrap();
+        submit.assert_hits(1);
+        assert!(app
+            .cache
+            .get_recent::<i32>("calendar_events:sample", 60)
+            .unwrap()
+            .is_none());
+        assert!(app
+            .cache
+            .get_recent::<Vec<Assignment>>("calendar_lock_student:20", 120)
+            .unwrap()
+            .is_none());
+        assert!(app
+            .cache
+            .get_recent::<Vec<Assignment>>("calendar_lock_student:21", 120)
+            .unwrap()
+            .is_some());
+        assert!(app
+            .cache
+            .get_recent::<Vec<CalendarEvent>>("calendar_lock_other:course_30", 120)
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]

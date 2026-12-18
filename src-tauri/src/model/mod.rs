@@ -233,6 +233,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub experimental_video_topics: bool,
     #[serde(default)]
+    pub experimental_campus_schedule: bool,
+    #[serde(default)]
     pub color_primary: Option<String>,
     #[serde(default)]
     pub mcp_enabled: bool,
@@ -283,6 +285,7 @@ impl Default for AppConfig {
             experimental_task_center_only: false,
             experimental_ppt_cleanup: false,
             experimental_video_topics: false,
+            experimental_campus_schedule: false,
             color_primary: Default::default(),
             mcp_enabled: Default::default(),
             mcp_port: 3100,
@@ -481,6 +484,10 @@ pub struct Assignment {
     pub allowed_extensions: Vec<String>,
     pub has_submitted_submissions: bool,
     pub published: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_for_user: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_submitted: Option<bool>,
     #[serde(default)]
     pub submissions_download_url: String,
     pub submission: Option<Submission>,
@@ -558,6 +565,10 @@ pub struct Submission {
     pub assignment_id: i64,
     pub user_id: i64,
     pub late: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<bool>,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
     #[serde(default)]

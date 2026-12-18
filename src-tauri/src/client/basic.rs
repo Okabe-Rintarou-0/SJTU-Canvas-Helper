@@ -1,4 +1,5 @@
 use super::{constants::BASE_URL, file_parser, llm, Client};
+use futures::{StreamExt, TryStreamExt};
 use reqwest::{cookie, multipart};
 use serde::de::DeserializeOwned;
 use std::{cmp::min, collections::HashSet, fs, io::Write, ops::Deref, path::Path, sync::Arc};
@@ -663,10 +664,15 @@ impl Client {
         token: &str,
         context_codes: &[String],
         date_range: Option<(&str, &str)>,
+        include_submission: bool,
     ) -> Result<Vec<CalendarEvent>> {
+        let submission_query = if include_submission {
+            "&include[]=submission"
+        } else {
+            ""
+        };
         let base_url = self.base_url.read().await.clone();
-        let mut events = Vec::new();
-        for context_batch in context_codes.chunks(10) {
+        let urls: Vec<_> = context_codes.chunks(10).map(|context_batch| {
             let context_query = context_batch
                 .iter()
                 .map(|code| format!("context_codes[]={}", urlencoding::encode(code)))
@@ -680,12 +686,14 @@ impl Client {
                 ),
                 None => "undated=true".to_owned(),
             };
-            let url = format!(
-                "{base_url}/api/v1/calendar_events?type=assignment&{context_query}&{date_query}"
-            );
-            events.extend(self.list_items::<CalendarEvent>(&url, token).await?);
-        }
-        Ok(events)
+            format!(
+                "{base_url}/api/v1/calendar_events?type=assignment&{context_query}&{date_query}{submission_query}"
+            )
+        }).collect();
+        let batches: Vec<Vec<CalendarEvent>> = futures::stream::iter(urls)
+            .map(|url| async move { self.list_items::<CalendarEvent>(&url, token).await })
+            .buffered(3).try_collect().await?;
+        Ok(batches.into_iter().flatten().collect())
     }
 
     pub async fn list_calendar_events(
@@ -694,9 +702,15 @@ impl Client {
         context_codes: &[String],
         start_date: &str,
         end_date: &str,
+        include_submission: bool,
     ) -> Result<Vec<CalendarEvent>> {
-        self.list_assignment_calendar_events(token, context_codes, Some((start_date, end_date)))
-            .await
+        self.list_assignment_calendar_events(
+            token,
+            context_codes,
+            Some((start_date, end_date)),
+            include_submission,
+        )
+        .await
     }
 
     pub async fn list_calendar_assignments_with_only_lock_dates(
@@ -704,7 +718,7 @@ impl Client {
         token: &str,
         context_codes: &[String],
     ) -> Result<Vec<CalendarEvent>> {
-        let mut events = self.list_assignment_calendar_events(token, context_codes, None).await?;
+        let mut events = self.list_assignment_calendar_events(token, context_codes, None, false).await?;
         events.retain(|event| event.assignment.due_at.is_none() && event.assignment.lock_at.is_some());
         Ok(events)
     }
@@ -717,7 +731,7 @@ impl Client {
         // The undated bucket uses the student's effective due date. The calendar
         // endpoint's undated filter checks the default due date before overrides.
         let url = format!(
-            "{}/api/v1/courses/{course_id}/assignments?bucket=undated&override_assignment_dates=true",
+            "{}/api/v1/courses/{course_id}/assignments?bucket=undated&override_assignment_dates=true&include[]=submission",
             self.base_url.read().await
         );
         let mut assignments: Vec<Assignment> = self.list_items(&url, token).await?;
@@ -1395,6 +1409,7 @@ mod mock_tests {
                 .path("/api/v1/courses/37/assignments")
                 .query_param("bucket", "undated")
                 .query_param("override_assignment_dates", "true")
+                .query_param("include[]", "submission")
                 .query_param("page", "1");
             then.status(200).json_body_obj(&[
                 closed.clone(),

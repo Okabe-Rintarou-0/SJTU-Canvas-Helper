@@ -322,7 +322,7 @@ impl McpServer {
         &self,
         Parameters(args): Parameters<CalendarArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        APP.list_calendar_events(&args.context_codes, &args.start_date, &args.end_date)
+        APP.list_calendar_events(&args.context_codes, &args.start_date, &args.end_date, false)
             .await
             .map(tool_json)
             .map_err(internal)
