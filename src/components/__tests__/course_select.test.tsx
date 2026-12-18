@@ -1,9 +1,19 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import CourseFavoritesProvider from "../course_favorites_provider";
 import CourseSelect from "../course_select";
+import { appDataRequest } from "../../lib/app_data";
 import type { Course } from "../../lib/model";
+import { createDataMock } from "../../test/app_data_mock";
 
-afterEach(cleanup);
+const data = createDataMock();
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (command: string, args: Parameters<typeof data.invoke>[0]) => command === "read_account_info"
+    ? Promise.resolve({ current_account: "Default" })
+    : data.invoke(args),
+}));
+
+afterEach(() => { cleanup(); data.reset(); });
 
 const courses: Course[] = Array.from({ length: 40 }, (_, index) => ({
   id: index + 1,
@@ -38,6 +48,66 @@ it.each([undefined, 1])("keeps scrolling during unrelated parent updates with st
   fireEvent.click(within(list).getByRole("option", { name: /课程 40/ }));
   expect(onChange).toHaveBeenCalledWith(40);
 }, 15_000);
+
+it("persists the pinned order across pages with different course lists", async () => {
+  const onChange = vi.fn();
+  const options = courses.slice(0, 4);
+  const firstPage = render(
+    <CourseFavoritesProvider><CourseSelect courses={options} value={1} onChange={onChange} /></CourseFavoritesProvider>,
+  );
+  const input = screen.getByRole("combobox");
+  act(() => input.focus());
+  fireEvent.mouseDown(input);
+  fireEvent.change(input, { target: { value: "课程 3" } });
+  const firstList = within(screen.getByRole("listbox"));
+  const star = firstList.getByRole("button", { name: /^收藏 课程 3 / });
+  await waitFor(() => expect(star).toBeEnabled());
+  fireEvent.mouseDown(star);
+  fireEvent.click(star);
+  expect(await firstList.findByRole("button", { name: /^取消收藏 课程 3 / })).toHaveAttribute("aria-pressed", "true");
+  expect(input).toHaveValue("课程 3");
+  fireEvent.change(input, { target: { value: "" } });
+  expect(firstList.getAllByRole("option")[0]).toHaveTextContent("课程 3");
+
+  fireEvent.keyDown(input, { key: "End" });
+  fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+  await firstList.findByRole("button", { name: /^取消收藏 课程 4 / });
+  expect(onChange).not.toHaveBeenCalled();
+
+  firstPage.unmount();
+
+  render(
+    <CourseFavoritesProvider>
+      <CourseSelect courses={options.slice(1)} value={2} onChange={onChange} />
+    </CourseFavoritesProvider>,
+  );
+  fireEvent.mouseDown(screen.getByRole("combobox"));
+  const list = within(screen.getByRole("listbox"));
+  await list.findByRole("button", { name: /^取消收藏 课程 4 / });
+  const pinnedOptions = list.getAllByRole("option").slice(0, 2);
+  expect(pinnedOptions[0]).toHaveTextContent("课程 3");
+  expect(pinnedOptions[1]).toHaveTextContent("课程 4");
+  fireEvent.keyDown(window, { key: "1", code: "Digit1", altKey: true });
+  expect(onChange).not.toHaveBeenCalled();
+});
+
+it("allows a tenth favorite and frees a slot when a course is unstarred", async () => {
+  await appDataRequest("Default", {
+    op: "put", category: "state", collection: "course-favorites", key: "favorites", version: 1,
+    value: courses.slice(0, 9).map((course) => ({ key: `canvas:${course.id}`, label: course.name })),
+  });
+  render(<CourseFavoritesProvider><CourseSelect courses={courses.slice(0, 11)} /></CourseFavoritesProvider>);
+  fireEvent.mouseDown(screen.getByRole("combobox"));
+  const list = within(screen.getByRole("listbox"));
+  const tenth = list.getByRole("button", { name: /^收藏 课程 10 / });
+  const eleventh = list.getByRole("button", { name: /^收藏 课程 11 / });
+  await waitFor(() => expect(tenth).toBeEnabled());
+  fireEvent.click(tenth);
+  const unstar = await list.findByRole("button", { name: /^取消收藏 课程 10 / });
+  expect(eleventh).toBeDisabled();
+  fireEvent.click(unstar);
+  await waitFor(() => expect(eleventh).toBeEnabled());
+});
 
 it("preserves the open course list and scroll position across parent updates with a selected course", () => {
   const value = 1;

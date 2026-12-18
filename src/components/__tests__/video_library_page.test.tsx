@@ -5,7 +5,9 @@ import VideoPage from "../../page/video";
 import CanvasAgentPage from "../../page/agent";
 import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import RetainedVideoWorkspace from "../retained_video_workspace";
+import CourseFavoritesProvider from "../course_favorites_provider";
 import { canvasAgentSession } from "../../lib/canvas_agent_session";
+import { appDataRequest } from "../../lib/app_data";
 import { createDataMock } from "../../test/app_data_mock";
 import { taskManager } from "../../lib/task_manager";
 import { referenceRoute } from "../../lib/agent_references";
@@ -341,6 +343,38 @@ it.each([false, true])("drags one section and the whole lesson without including
 });
 
 describe("video library workflows", () => {
+  it("switches to the right favorite when Canvas and Video Space have the same course ID", async () => {
+    mocks.realCourseSelect = true;
+    const spaceCourse = { ...testCourse, name: "视频空间课程", course_code: "SPACE" };
+    const original = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation((command, args) => {
+      if (command === "list_video_space_courses") return Promise.resolve([spaceCourse]);
+      if (command === "get_video_space_videos") return Promise.resolve([]);
+      return original(command, args);
+    });
+    await appDataRequest("test-account", {
+      op: "put", category: "state", collection: "course-favorites", key: "favorites", version: 1,
+      value: [
+        { key: `videoSpace:${spaceCourse.id}`, label: spaceCourse.name },
+        { key: `canvas:${testCourse.id}`, label: testCourse.name },
+      ],
+    });
+    render(<CourseFavoritesProvider><VideoPage /></CourseFavoritesProvider>);
+    const picker = screen.getByRole("combobox", { name: "课程" });
+    await waitFor(() => expect(picker).toBeEnabled());
+    fireEvent.mouseDown(picker);
+    const spaceOption = await screen.findByRole("option", { name: /视频空间课程/ });
+    await screen.findByRole("button", { name: /^取消收藏 视频空间课程 / });
+    expect(within(screen.getByRole("listbox")).getAllByRole("option")[0]).toBe(spaceOption);
+    fireEvent.click(spaceOption);
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("get_video_space_videos", { teachingClassId: spaceCourse.id }));
+    expect((picker as HTMLInputElement).value).toContain(spaceCourse.name);
+    fireEvent.mouseDown(picker);
+    await screen.findByRole("button", { name: new RegExp("^取消收藏 " + testCourse.name + " ") });
+    fireEvent.click(await screen.findByRole("option", { name: new RegExp(testCourse.name) }));
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("get_canvas_videos", { courseId: testCourse.id }));
+  });
+
   it.each(["resolve", "reject"])("ignores results from a previous course when its recording requests %s", async (outcome) => {
     mocks.realCourseSelect = true;
     mocks.courses = [testCourse, secondCourse];
