@@ -2136,7 +2136,7 @@ mod ffmpeg_tests {
 }
 
 #[cfg(test)]
-mod live_proxy_tests {
+pub(super) mod live_proxy_tests {
     use super::*;
     use reqwest::StatusCode;
 
@@ -2149,7 +2149,7 @@ mod live_proxy_tests {
         }
     }
 
-    fn app_with_base_url(base_url: &str, token: &str) -> App {
+    pub(in crate::app) fn app_with_base_url(base_url: &str, token: &str) -> App {
         App {
             client: Arc::new(Client::new_without_proxy(base_url, "", "", "", None)),
             current_account: Default::default(),
@@ -2442,6 +2442,234 @@ mod live_proxy_tests {
         app.update_runtime_config(updated).await.unwrap();
         assert_eq!(app.get_me().await.unwrap().id, 2);
         second_user.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn calendar_cache_reuses_queries_and_invalidates_when_login_changes() {
+        use httpmock::prelude::*;
+        use serde_json::json;
+
+        let server = MockServer::start();
+        let courses = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses")
+                .query_param("page", "1")
+                .query_param("include[]", "term");
+            then.status(200)
+                .json_body(json!([{"id":1,"name":"课程 A"}]));
+        });
+        let course_end = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses")
+                .query_param("page", "2");
+            then.status(200).json_body(json!([]));
+        });
+        let colors = server.mock(|when, then| {
+            when.method(GET).path("/api/v1/users/self/colors");
+            then.status(200)
+                .json_body(json!({"custom_colors":{"course_1":"#123456"}}));
+        });
+        let event = CalendarEvent {
+            context_code: "course_1".into(),
+            assignment: Assignment {
+                id: 1,
+                course_id: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let first_batch = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/calendar_events")
+                .query_param("page", "1")
+                .query_param("context_codes[]", "course_1")
+                .query_param("start_date", "2026-10-01")
+                .query_param("end_date", "2026-11-07")
+                .query_param("include[]", "submission");
+            then.status(200).json_body_obj(&[&event]);
+        });
+        let second_batch = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/calendar_events")
+                .query_param("page", "1")
+                .query_param("context_codes[]", "course_11")
+                .query_param("start_date", "2026-10-01")
+                .query_param("end_date", "2026-11-07");
+            then.status(200).json_body(json!([]));
+        });
+        let event_end = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/calendar_events")
+                .query_param("page", "2");
+            then.status(200).json_body(json!([]));
+        });
+
+        let app = app_with_base_url(&server.base_url(), "synthetic-token");
+        for _ in 0..2 {
+            assert_eq!(app.list_courses().await.unwrap()[0].id, 1);
+            assert_eq!(
+                app.get_colors().await.unwrap().custom_colors["course_1"],
+                "#123456"
+            );
+        }
+        courses.assert_hits(1);
+        course_end.assert_hits(1);
+        colors.assert_hits(1);
+
+        let mut codes: Vec<_> = (1..=11).map(|id| format!("course_{id}")).collect();
+        let events = app
+            .list_calendar_events(&codes, "2026-10-01", "2026-11-07", true)
+            .await
+            .unwrap();
+        assert_eq!(events, vec![event]);
+        codes.reverse();
+        codes.push("course_1".into());
+        assert_eq!(
+            app.list_calendar_events(&codes, "2026-10-01", "2026-11-07", true)
+                .await
+                .unwrap(),
+            events
+        );
+        first_batch.assert_hits(1);
+        second_batch.assert_hits(1);
+        event_end.assert_hits(1);
+
+        app.list_calendar_events(&["course_11".into()], "2026-10-01", "2026-11-07", false)
+            .await
+            .unwrap();
+        second_batch.assert_hits(2);
+
+        app.cache.set_recent("campus_courses:sample", 1).unwrap();
+        let mut config = app.get_config().await;
+        config.ja_auth_cookie = "synthetic-cookie".into();
+        app.update_runtime_config(config).await.unwrap();
+        assert!(app
+            .cache
+            .get_recent::<i32>("campus_courses:sample", 300)
+            .unwrap()
+            .is_none());
+        app.list_courses().await.unwrap();
+        app.get_colors().await.unwrap();
+        courses.assert_hits(2);
+        colors.assert_hits(2);
+    }
+
+    #[tokio::test]
+    async fn lock_only_calendar_caches_each_course_and_retries_failed_courses() {
+        use httpmock::prelude::*;
+        use serde_json::json;
+
+        let server = MockServer::start();
+        let lock_at = Some("2026-10-05T10:00:00Z".to_owned());
+        let teacher_event = CalendarEvent {
+            context_code: "course_30".into(),
+            assignment: Assignment {
+                id: 30,
+                lock_at: lock_at.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let student_assignment = Assignment {
+            id: 20,
+            course_id: 20,
+            published: true,
+            lock_at,
+            name: "示例作业".into(),
+            ..Default::default()
+        };
+        let teacher = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/calendar_events")
+                .query_param("page", "1")
+                .query_param("undated", "true")
+                .query_param("context_codes[]", "course_30");
+            then.status(200).json_body_obj(&[&teacher_event]);
+        });
+        let teacher_end = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/calendar_events")
+                .query_param("page", "2");
+            then.status(200).json_body(json!([]));
+        });
+        let student = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses/20/assignments")
+                .query_param("page", "1")
+                .query_param("bucket", "undated")
+                .query_param("include[]", "submission");
+            then.status(200).json_body_obj(&[&student_assignment]);
+        });
+        let student_end = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses/20/assignments")
+                .query_param("page", "2");
+            then.status(200).json_body(json!([]));
+        });
+        let mut failed = server.mock(|when, then| {
+            when.method(GET).path("/api/v1/courses/21/assignments");
+            then.status(403);
+        });
+        let app = app_with_base_url(&server.base_url(), "synthetic-token");
+        let result = app
+            .list_calendar_assignments_with_only_lock_dates(&["course_30".into()], vec![20, 21])
+            .await;
+        assert!(result.incomplete);
+        assert_eq!(result.events.len(), 2);
+        assert!(result.events.iter().any(|e| e == &teacher_event));
+        assert!(result
+            .events
+            .iter()
+            .any(|e| e.assignment == student_assignment && e.context_code == "course_20"));
+
+        failed.delete();
+        let recovered = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses/21/assignments")
+                .query_param("page", "1");
+            then.status(200).json_body(json!([]));
+        });
+        let result = app
+            .list_calendar_assignments_with_only_lock_dates(&["course_30".into()], vec![20, 21])
+            .await;
+        assert!(!result.incomplete);
+        assert_eq!(result.events.len(), 2);
+        teacher.assert_hits(1);
+        teacher_end.assert_hits(1);
+        student.assert_hits(1);
+        student_end.assert_hits(1);
+        recovered.assert_hits(1);
+
+        let submit = server.mock(|when, then| {
+            when.method(POST)
+                .path("/api/v1/courses/20/assignments/20/submissions");
+            then.status(200).json_body(json!({}));
+        });
+        app.cache.set_recent("calendar_events:sample", 1).unwrap();
+        app.submit_assignment(20, 20, &[], Some("sample"))
+            .await
+            .unwrap();
+        submit.assert_hits(1);
+        assert!(app
+            .cache
+            .get_recent::<i32>("calendar_events:sample", 60)
+            .unwrap()
+            .is_none());
+        assert!(app
+            .cache
+            .get_recent::<Vec<Assignment>>("calendar_lock_student:20", 120)
+            .unwrap()
+            .is_none());
+        assert!(app
+            .cache
+            .get_recent::<Vec<Assignment>>("calendar_lock_student:21", 120)
+            .unwrap()
+            .is_some());
+        assert!(app
+            .cache
+            .get_recent::<Vec<CalendarEvent>>("calendar_lock_other:course_30", 120)
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]

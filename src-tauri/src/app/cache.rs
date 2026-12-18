@@ -118,6 +118,51 @@ mod tests {
     }
 
     #[test]
+    fn recent_entries_expire_and_selective_invalidation_preserves_other_data() -> Result<()> {
+        let cache = Cache::default();
+        let now = chrono::Utc::now().timestamp();
+        cache.set_recent("calendar_events:current", vec![1])?;
+        cache.set_recent("course_colors", "blue")?;
+        cache.set(
+            "calendar_events:stale",
+            TimedEntry {
+                fetched_at: now - 121,
+                value: vec![2],
+            },
+        )?;
+        cache.set(
+            "calendar_events:future",
+            TimedEntry {
+                fetched_at: now + 120,
+                value: vec![3],
+            },
+        )?;
+        assert_eq!(
+            cache.get_recent::<Vec<i32>>("calendar_events:current", 120)?,
+            Some(vec![1])
+        );
+        assert_eq!(
+            cache.get_recent::<Vec<i32>>("calendar_events:stale", 120)?,
+            None
+        );
+        assert_eq!(
+            cache.get_recent::<Vec<i32>>("calendar_events:future", 120)?,
+            None
+        );
+        assert_eq!(cache.get_recent::<Vec<i32>>("missing", 120)?, None);
+        cache.remove_matching(|key| key.starts_with("calendar_events:"))?;
+        assert_eq!(
+            cache.get_recent::<Vec<i32>>("calendar_events:current", 120)?,
+            None
+        );
+        assert_eq!(
+            cache.get_recent::<String>("course_colors", 120)?.as_deref(),
+            Some("blue")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_cache() -> Result<()> {
         const PERSON_CACHE_KEY: &str = "person_cache_key";
         let test_person = Person {
