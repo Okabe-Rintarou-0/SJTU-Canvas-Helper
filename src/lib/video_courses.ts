@@ -1,3 +1,4 @@
+import { translateCourseTermSeasons } from "./course_terms";
 import type { CanvasVideo, Course } from "./model";
 import { recordingMaterialAvailability } from "./video_library";
 import { videoErrorMessage } from "./video_errors";
@@ -17,10 +18,10 @@ const normalize = (value: string) => value.normalize("NFKC").replace(/\s+/g, "")
 
 export function normalizeVideoTermName(name: string): string {
   const seasons: Record<string, string> = { "1": "秋", "2": "春", "3": "夏", 一: "秋", 二: "春", 三: "夏" };
-  return name.normalize("NFKC")
+  const term = name.normalize("NFKC")
     .replace(/第?\s*([一二三123])\s*学期/g, (_, semester: string) => seasons[semester])
-    .replace(/(20\d{2}\s*[-_/]\s*20\d{2})\s*[-_/]\s*([123])$/, (_, years: string, semester: string) => `${years} ${seasons[semester]}`)
-    .replace(/Fall/gi, "秋").replace(/Spring/gi, "春").replace(/Summer/gi, "夏")
+    .replace(/(20\d{2}\s*[-_/]\s*20\d{2})\s*[-_/]\s*([123])$/, (_, years: string, semester: string) => `${years} ${seasons[semester]}`);
+  return translateCourseTermSeasons(term)
     .replace(/(20\d{2})\s*[-_/]\s*(20\d{2})\s*(?:学年)?\s*([秋春夏])(?:(?:季)?学期)?/, "$1-$2 $3")
     .trim();
 }

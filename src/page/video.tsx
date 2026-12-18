@@ -42,7 +42,7 @@ import { useAISession } from "../lib/ai_session_store";
 import { VIDEO_SUMMARY_REQUEST } from "../lib/agent_summaries";
 import { canvasAgentSession } from "../lib/canvas_agent_session";
 import { useAppMessage } from "../lib/message";
-import { compareVideoCourses, loadVideoCourse, mergeVideoCourses, shouldShowLivePanel, standardVideoTerm, videoCourseKey } from "../lib/video_courses";
+import { compareVideoCourses, loadVideoCourse, mergeVideoCourses, shouldShowLivePanel, standardVideoTerm, videoCourseKey, type VideoCourseOption } from "../lib/video_courses";
 import { canSummarizeRecording, formatVideoTimestamp, groupVideoSessions, groupSessionsByDate, readyRecordingMaterials, recordingKey, recordingMaterialAvailability, recordingTime, recordingTrackLabel, selectedSessionScopes, toggleRecordings, type VideoExportOptions, type VideoSession } from "../lib/video_library";
 import { videoErrorMessage } from "../lib/video_errors";
 import { enqueueVideoExports, saveRecordingMaterial } from "../lib/video_library_tasks";
@@ -59,6 +59,13 @@ import { useReferencedLesson, useReferencedVideo } from "../lib/agent_reference_
 import { courseScopeKey, parseLessonRecordings, positiveReferenceId, type AgentReference, type VideoReferenceTarget } from "../lib/agent_references";
 
 const isPlayable = (video: CanvasVideo) => video.playable || !!video.alternatives?.some((v) => v.playable);
+
+function videoFavoriteKeys({ canvasId, teachingClassId }: Course & Pick<VideoCourseOption, "canvasId" | "teachingClassId">) {
+  // A video-space course can later merge into a Canvas course.
+  return [videoCourseKey(canvasId), videoCourseKey(undefined, teachingClassId)]
+    .filter((key): key is string => key !== undefined);
+}
+
 export default function VideoPage({ active = true }: { active?: boolean }) {
   const agentDock = useCanvasAgentDock(active);
   const { conversations, runningIds } = useAISession(canvasAgentSession);
@@ -545,7 +552,8 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
       <VideoLearningWorkspace
         course={selectedCourse}
         resolveWeek={resolveWeek}
-        courseSelect={<CourseSelect courses={courses} value={courseId} onChange={changeCourse} compareCourses={compareVideoCourses} disabled={login !== "ready"} />}
+        courseSelect={<CourseSelect courses={courses} value={courseId} onChange={changeCourse}
+          compareCourses={compareVideoCourses} getCourseKeys={videoFavoriteKeys} disabled={login !== "ready"} />}
         topics={topics} sessions={sessions} visible={visible} selected={selected} scopes={scopes} hiddenSelected={hiddenSelected} expanded={expanded}
         query={query} status={status} loading={loading} refreshing={refreshing}
         onQuery={setQuery} onStatus={setStatus} onRefresh={onRefresh}
@@ -587,6 +595,7 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
               value={courseId}
               onChange={changeCourse}
               compareCourses={compareVideoCourses}
+              getCourseKeys={videoFavoriteKeys}
               disabled={login !== "ready"}
             />
           </Box>
