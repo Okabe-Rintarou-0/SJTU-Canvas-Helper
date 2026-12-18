@@ -554,12 +554,12 @@ impl App {
         crate::external_agent::close_all().await;
         crate::diagnostics::protect_config(&config);
         let base_url = Self::get_base_url(&config.account_type);
-        self.client.set_base_url(base_url).await;
         self.client.configure_video_auth(&config.token, &config.ja_auth_cookie, true).await;
         Self::apply_llm_config(&config, &self.client).await?;
         self.client.set_debug_mode(config.debug_mode);
         {
             let mut current = self.config.write().await;
+            self.client.set_base_url(base_url).await;
             self.invalidate_cache()?;
             *current = config;
         }
@@ -794,14 +794,12 @@ impl App {
     }
 
     pub async fn list_courses(&self) -> Result<Vec<Course>> {
-        if let Some(cached_courses) = self.cache.get(COURSES_CACHE_KEY)? {
+        let config = self.config.read().await;
+        if let Some(cached_courses) = self.cache.get_recent(COURSES_CACHE_KEY, 300)? {
             return Ok(cached_courses);
         }
-        let courses = self
-            .client
-            .list_courses(&self.config.read().await.token)
-            .await?;
-        self.cache.set(COURSES_CACHE_KEY, courses.clone())?;
+        let courses = self.client.list_courses(&config.token).await?;
+        self.cache.set_recent(COURSES_CACHE_KEY, &courses)?;
         Ok(courses)
     }
 
@@ -1274,9 +1272,14 @@ impl App {
     }
 
     pub async fn get_colors(&self) -> Result<Colors> {
-        self.client
-            .get_colors(&self.config.read().await.token)
-            .await
+        let config = self.config.read().await;
+        const KEY: &str = "course_colors";
+        if let Some(colors) = self.cache.get_recent(KEY, 300)? {
+            return Ok(colors);
+        }
+        let colors = self.client.get_colors(&config.token).await?;
+        self.cache.set_recent(KEY, &colors)?;
+        Ok(colors)
     }
 
     pub async fn list_calendar_events(
@@ -1286,15 +1289,23 @@ impl App {
         end_date: &str,
         include_submission: bool,
     ) -> Result<Vec<CalendarEvent>> {
-        self.client
-            .list_calendar_events(
-                &self.config.read().await.token,
-                context_codes,
-                start_date,
-                end_date,
-                include_submission,
-            )
-            .await
+        let config = self.config.read().await;
+        let mut codes = context_codes.to_vec();
+        codes.sort_unstable();
+        codes.dedup();
+        let key = format!("calendar_events:{start_date}:{end_date}:{}", codes.join(","));
+        if include_submission {
+            if let Some(events) = self.cache.get_recent(&key, 60)? {
+                return Ok(events);
+            }
+        }
+        let events = self.client.list_calendar_events(
+            &config.token, context_codes, start_date, end_date, include_submission,
+        ).await?;
+        if include_submission {
+            self.cache.set_recent(&key, &events)?;
+        }
+        Ok(events)
     }
 
     pub async fn list_calendar_assignments_with_only_lock_dates(
@@ -1302,19 +1313,45 @@ impl App {
         context_codes: &[String],
         student_course_ids: Vec<i64>,
     ) -> CalendarLockDates {
-        let token = self.config.read().await.token.clone();
-        let calendar_events = self
-            .client
-            .list_calendar_assignments_with_only_lock_dates(&token, context_codes);
+        let config = self.config.read().await;
+        let token = &config.token;
+        let calendar_events = async {
+            let mut result = CalendarLockDates::default();
+            let mut missing = Vec::new();
+            for code in context_codes {
+                let key = format!("calendar_lock_other:{code}");
+                match self.cache.get_recent::<Vec<CalendarEvent>>(&key, 120) {
+                    Ok(Some(events)) => result.events.extend(events),
+                    _ => missing.push(code.clone()),
+                }
+            }
+            if !missing.is_empty() {
+                match self.client.list_calendar_assignments_with_only_lock_dates(token, &missing).await {
+                    Ok(events) => {
+                        for code in &missing {
+                            let matching: Vec<_> = events.iter().filter(|event| &event.context_code == code).cloned().collect();
+                            let _ = self.cache.set_recent(&format!("calendar_lock_other:{code}"), &matching);
+                        }
+                        result.events.extend(events);
+                    }
+                    Err(_) => result.incomplete = true,
+                }
+            }
+            result
+        };
         let assignments = futures::stream::iter(student_course_ids)
-            .map(|id| self.client.list_student_calendar_lock_dates(&token, id))
+            .map(|id| async move {
+                let key = format!("calendar_lock_student:{id}");
+                if let Ok(Some(assignments)) = self.cache.get_recent::<Vec<Assignment>>(&key, 120) {
+                    return Ok(assignments);
+                }
+                let assignments = self.client.list_student_calendar_lock_dates(token, id).await?;
+                let _ = self.cache.set_recent(&key, &assignments);
+                Ok::<_, AppError>(assignments)
+            })
             .buffer_unordered(6)
             .collect::<Vec<_>>();
-        let (calendar_events, student_results) = tokio::join!(calendar_events, assignments);
-        let mut result = match calendar_events {
-            Ok(events) => CalendarLockDates { events, incomplete: false },
-            Err(_) => CalendarLockDates { events: Vec::new(), incomplete: true },
-        };
+        let (mut result, student_results) = tokio::join!(calendar_events, assignments);
         for student_result in student_results {
             match student_result {
                 Ok(assignments) => result.events.extend(assignments.into_iter().map(|assignment| {
@@ -1421,6 +1458,10 @@ impl App {
         self.client
             .submit_assignment(course_id, assignment_id, file_paths, comment, &token)
             .await?;
+        let lock_key = format!("calendar_lock_student:{course_id}");
+        let _ = self.cache.remove_matching(|key| {
+            key.starts_with("calendar_events:") || key == lock_key
+        });
         Ok(())
     }
 

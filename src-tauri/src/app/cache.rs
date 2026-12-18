@@ -1,11 +1,17 @@
 use std::{collections::HashMap, sync::Mutex};
 
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::{
     error::{AppError, Result},
     utils::json::parse_json,
 };
+
+#[derive(Deserialize, Serialize)]
+struct TimedEntry<T> {
+    fetched_at: i64,
+    value: T,
+}
 
 #[derive(Debug, Default)]
 pub struct Cache {
@@ -36,6 +42,34 @@ impl Cache {
         let mut cache = self.inner.lock().map_err(|_| AppError::MutexError)?;
         let value = serde_json::to_string(&value)?;
         cache.insert(key.into(), value);
+        Ok(())
+    }
+
+    pub fn get_recent<V>(&self, key: &str, seconds: i64) -> Result<Option<V>>
+    where
+        V: DeserializeOwned + Serialize,
+    {
+        let entry: Option<TimedEntry<V>> = self.get(key)?;
+        Ok(entry
+            .filter(|entry| {
+                (0..seconds).contains(&(chrono::Utc::now().timestamp() - entry.fetched_at))
+            })
+            .map(|entry| entry.value))
+    }
+
+    pub fn set_recent<V: Serialize>(&self, key: &str, value: V) -> Result<()> {
+        self.set(
+            key,
+            TimedEntry {
+                fetched_at: chrono::Utc::now().timestamp(),
+                value,
+            },
+        )
+    }
+
+    pub fn remove_matching(&self, should_remove: impl Fn(&str) -> bool) -> Result<()> {
+        let mut cache = self.inner.lock().map_err(|_| AppError::MutexError)?;
+        cache.retain(|key, _| !should_remove(key));
         Ok(())
     }
 

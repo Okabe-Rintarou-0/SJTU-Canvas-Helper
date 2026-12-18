@@ -1,4 +1,5 @@
 use super::{constants::BASE_URL, file_parser, llm, Client};
+use futures::{StreamExt, TryStreamExt};
 use reqwest::{cookie, multipart};
 use serde::de::DeserializeOwned;
 use std::{cmp::min, collections::HashSet, fs, io::Write, ops::Deref, path::Path, sync::Arc};
@@ -671,8 +672,7 @@ impl Client {
             ""
         };
         let base_url = self.base_url.read().await.clone();
-        let mut events = Vec::new();
-        for context_batch in context_codes.chunks(10) {
+        let urls: Vec<_> = context_codes.chunks(10).map(|context_batch| {
             let context_query = context_batch
                 .iter()
                 .map(|code| format!("context_codes[]={}", urlencoding::encode(code)))
@@ -686,12 +686,14 @@ impl Client {
                 ),
                 None => "undated=true".to_owned(),
             };
-            let url = format!(
+            format!(
                 "{base_url}/api/v1/calendar_events?type=assignment&{context_query}&{date_query}{submission_query}"
-            );
-            events.extend(self.list_items::<CalendarEvent>(&url, token).await?);
-        }
-        Ok(events)
+            )
+        }).collect();
+        let batches: Vec<Vec<CalendarEvent>> = futures::stream::iter(urls)
+            .map(|url| async move { self.list_items::<CalendarEvent>(&url, token).await })
+            .buffered(3).try_collect().await?;
+        Ok(batches.into_iter().flatten().collect())
     }
 
     pub async fn list_calendar_events(
