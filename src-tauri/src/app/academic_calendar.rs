@@ -12,6 +12,7 @@ use tokio::{fs, sync::Mutex, task};
 use super::{file_sync::write_atomic_bytes, App};
 
 const CALENDAR_URL: &str = "https://geek.sjtu.edu.cn/api/calendar/";
+const CACHE_VERSION: u32 = 1;
 static CACHE: LazyLock<AcademicCalendarCache> = LazyLock::new(AcademicCalendarCache::default);
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -20,6 +21,12 @@ pub struct AcademicCalendar {
     start_year: i32,
     semesters: Vec<AcademicCalendarSemester>,
     teaching_swaps: Vec<AcademicCalendarTeachingSwap>,
+    #[serde(default)]
+    holidays: Vec<AcademicCalendarDateRange>,
+    #[serde(default)]
+    makeup_workdays: Vec<AcademicCalendarMakeupWorkday>,
+    #[serde(default)]
+    special_dates: Vec<AcademicCalendarDateRange>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -48,6 +55,23 @@ pub struct AcademicCalendarTeachingSwap {
     follows_week: Option<u32>,
     #[serde(alias = "follows_weekday")]
     follows_weekday: Option<u32>,
+    #[serde(alias = "follows_date")]
+    follows_date: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AcademicCalendarDateRange {
+    name: String,
+    start: String,
+    end: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AcademicCalendarMakeupWorkday {
+    date: String,
+    name: String,
+    #[serde(default)]
+    compensates: Option<String>,
 }
 
 impl AcademicCalendar {
@@ -72,16 +96,27 @@ struct CalendarData {
     semesters: Vec<AcademicCalendarSemester>,
     #[serde(default)]
     teaching_swaps: Vec<AcademicCalendarTeachingSwap>,
+    #[serde(default)]
+    holidays: Vec<AcademicCalendarDateRange>,
+    #[serde(default)]
+    makeup_workdays: Vec<AcademicCalendarMakeupWorkday>,
+    #[serde(default)]
+    special_dates: Vec<AcademicCalendarDateRange>,
 }
 
 #[derive(Deserialize, Serialize)]
 struct CachedCalendar {
+    #[serde(default)]
+    version: u32,
     fetched_at: i64,
     calendar: AcademicCalendar,
 }
 
 impl CachedCalendar {
     fn is_fresh(&self, now: DateTime<Utc>) -> bool {
+        if self.version != CACHE_VERSION {
+            return false;
+        }
         let today = (now + TimeDelta::hours(8)).date_naive();
         let end_of_year = NaiveDate::from_ymd_opt(self.calendar.start_year + 1, 8, 31).unwrap();
         let ttl = if self.calendar.semesters.is_empty() {
@@ -142,6 +177,7 @@ impl AcademicCalendarCache {
 
         if let Some(calendar) = fetch_calendar(base_url, start_year).await {
             let entry = CachedCalendar {
+                version: CACHE_VERSION,
                 fetched_at: now.timestamp(),
                 calendar,
             };
@@ -176,6 +212,9 @@ async fn fetch_calendar(base_url: &str, start_year: i32) -> Option<AcademicCalen
         start_year,
         semesters: data.semesters,
         teaching_swaps: data.teaching_swaps,
+        holidays: data.holidays,
+        makeup_workdays: data.makeup_workdays,
+        special_dates: data.special_dates,
     };
     calendar.is_valid_for(start_year).then_some(calendar)
 }
@@ -233,19 +272,26 @@ mod tests {
                 "semesters": [semester],
                 "teaching_swaps": [{
                     "date": "2026-09-20", "name": "调休上课", "follows_semester": "2026-2027-1",
-                    "follows_week": 3, "follows_weekday": null
-                }]
+                    "follows_week": 3, "follows_weekday": null, "follows_date": "2026-10-02"
+                }],
+                "holidays": [{"name": "国庆节", "start": "2026-10-01", "end": "2026-10-07"}],
+                "makeup_workdays": [{"date": "2026-09-20", "name": "调休上班", "compensates": "国庆节"}],
+                "special_dates": [{"name": "校庆日", "start": "2027-04-08", "end": "2027-04-08"}]
             }
         })
     }
 
     fn cached_calendar() -> CachedCalendar {
         CachedCalendar {
+            version: CACHE_VERSION,
             fetched_at: (now() - TimeDelta::days(2)).timestamp(),
             calendar: AcademicCalendar {
                 start_year: YEAR,
                 semesters: vec![serde_json::from_value(semester()).unwrap()],
                 teaching_swaps: vec![],
+                holidays: vec![],
+                makeup_workdays: vec![],
+                special_dates: vec![],
             },
         }
     }
@@ -283,6 +329,10 @@ mod tests {
         );
         assert_eq!(frontend["teachingSwaps"][0]["followsWeek"], 3);
         assert!(frontend["teachingSwaps"][0]["followsWeekday"].is_null());
+        assert_eq!(frontend["teachingSwaps"][0]["followsDate"], "2026-10-02");
+        assert_eq!(frontend["holidays"][0]["name"], "国庆节");
+        assert_eq!(frontend["makeupWorkdays"][0]["compensates"], "国庆节");
+        assert_eq!(frontend["specialDates"][0]["start"], "2027-04-08");
 
         let on_disk = AcademicCalendarCache::default();
         assert_eq!(
