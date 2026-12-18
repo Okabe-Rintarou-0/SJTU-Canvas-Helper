@@ -1,4 +1,7 @@
+import { translateCourseTermSeasons } from "./course_terms";
 import type { CanvasVideo, Course } from "./model";
+import { recordingMaterialAvailability } from "./video_library";
+import { videoErrorMessage } from "./video_errors";
 
 export interface VideoCourseOption extends Course {
   canvasId?: number;
@@ -15,12 +18,34 @@ const normalize = (value: string) => value.normalize("NFKC").replace(/\s+/g, "")
 
 export function normalizeVideoTermName(name: string): string {
   const seasons: Record<string, string> = { "1": "秋", "2": "春", "3": "夏", 一: "秋", 二: "春", 三: "夏" };
-  return name.normalize("NFKC")
+  const term = name.normalize("NFKC")
     .replace(/第?\s*([一二三123])\s*学期/g, (_, semester: string) => seasons[semester])
-    .replace(/(20\d{2}\s*[-_/]\s*20\d{2})\s*[-_/]\s*([123])$/, (_, years: string, semester: string) => `${years} ${seasons[semester]}`)
-    .replace(/Fall/gi, "秋").replace(/Spring/gi, "春").replace(/Summer/gi, "夏")
-    .replace(/(20\d{2})\s*[-_/]\s*(20\d{2})\s*(?:学年)?\s*([秋春夏])/, "$1-$2 $3")
+    .replace(/(20\d{2}\s*[-_/]\s*20\d{2})\s*[-_/]\s*([123])$/, (_, years: string, semester: string) => `${years} ${seasons[semester]}`);
+  return translateCourseTermSeasons(term)
+    .replace(/(20\d{2})\s*[-_/]\s*(20\d{2})\s*(?:学年)?\s*([秋春夏])(?:(?:季)?学期)?/, "$1-$2 $3")
     .trim();
+}
+
+export function standardVideoTerm(name: string) {
+  const match = /^(20\d{2})-(20\d{2}) ([秋春夏])$/.exec(normalizeVideoTermName(name));
+  if (match && +match[2] === +match[1] + 1) return { name: match[0], startYear: +match[1], endYear: +match[2], season: match[3] };
+}
+
+export function shouldShowLivePanel(course: Pick<Course, "term">, allCourses: Pick<Course, "term">[], now = Date.now()): boolean {
+  const standard = standardVideoTerm(course.term?.name ?? "");
+  if (!standard) return true;
+  const timestamp = (value?: string | null) => value ? Date.parse(value) : NaN;
+  for (const term of [course.term, ...allCourses.map((item) => item.term).filter((term) => normalizeVideoTermName(term?.name ?? "") === standard.name)]) {
+    const start = timestamp(term.start_at);
+    const end = timestamp(term.end_at);
+    if (Number.isFinite(start) || Number.isFinite(end)) {
+      return (!Number.isFinite(start) || now >= start) && (!Number.isFinite(end) || now <= end);
+    }
+  }
+  const { startYear, endYear, season } = standard;
+  const [start, end] = season === "秋" ? [`${startYear}-08-01`, `${endYear}-02-20`]
+    : season === "春" ? [`${endYear}-01-15`, `${endYear}-07-31`] : [`${endYear}-05-25`, `${endYear}-09-15`];
+  return now >= Date.parse(`${start}T00:00:00+08:00`) && now <= Date.parse(`${end}T23:59:59.999+08:00`);
 }
 
 function termKey(name: string): string {
@@ -169,7 +194,7 @@ export async function loadVideoCourse(
   const errors: string[] = [];
   results.forEach((result, index) => {
     if (result.status === "rejected") {
-      const message = String(result.reason);
+      const message = videoErrorMessage(result.reason);
       const unavailable = message.includes("当前课程暂未安排直录播")
         || message.includes("Teaching class id is missing");
       if (!unavailable) errors.push(`${requests[index].label}：${message}`);
@@ -200,8 +225,17 @@ function mergeRecordings(videos: CanvasVideo[]): CanvasVideo[] {
     if (existing) {
       if (existing.source !== video.source || existing.videoId !== video.videoId) {
         existing.alternatives = [...(existing.alternatives ?? []), video];
+      } else {
+        existing.pptAvailable = existing.pptAvailable === true || video.pptAvailable === true ? true : existing.pptAvailable ?? video.pptAvailable;
+        existing.subtitleAvailable = existing.subtitleAvailable === true || video.subtitleAvailable === true ? true : existing.subtitleAvailable ?? video.subtitleAvailable;
       }
     } else seen.set(key, { ...video });
   }
-  return [...seen.values()];
+  return [...seen.values()].map((video) => {
+    const available = (kind: "ppt" | "subtitle") => {
+      const status = recordingMaterialAvailability(video, kind);
+      return status === "unknown" ? undefined : status === "ready";
+    };
+    return { ...video, pptAvailable: available("ppt"), subtitleAvailable: available("subtitle") };
+  });
 }

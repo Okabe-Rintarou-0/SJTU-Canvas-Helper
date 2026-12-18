@@ -10,6 +10,7 @@ import { videoSummaryId, videoSummaryReferences, type FileSummaryReference } fro
 import { validConversationUpdate, type AgentArtifacts, type InitialMetadata } from "./agent_presentation";
 import { deleteSummaryCache, readSummaryCache, summaryAccount, summaryCourseIds, videoSummaryHistory, writeSummaryCache, type VideoSummaryCache } from "./video_summary_cache";
 import { RECORDING_TOPIC_PROMPT } from "./video_summary_prompt";
+import { videoErrorMessage } from "./video_errors";
 import { validVideoTopic, videoTopicIndex } from "./video_topics";
 
 export type AgentProvider = "canvas" | ExternalAgentProvider;
@@ -1068,7 +1069,8 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
     } catch (error) {
       if (!this.alive(runtime)) return;
       if (provider !== "canvas") this.closeExternalSession(runtime);
-      const detail = (provider === "canvas" ? "Canvas Agent" : "外部 Agent") + " 调用失败：" + String(error);
+      const detail = (provider === "canvas" ? "Canvas Agent" : "外部 Agent") + " 调用失败："
+        + (conversation.summaryKind === "videoSummary" ? videoErrorMessage(error) : String(error));
       if (provider !== "canvas" && !conversation.nativeSessionId) {
         this.patch(runtime, { messages: messages.slice(0, -1), input: runtime.view.input || content,
           draftInstruction, draftGenerateVideoTopics,

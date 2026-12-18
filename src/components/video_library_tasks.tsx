@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { videoErrorMessage } from "../lib/video_errors";
 import { invoke } from "@tauri-apps/api/core";
 import { Alert, Box, Button, Card, CardContent, Checkbox, LinearProgress, Stack, Table, TableBody, TableCell, TableHead, TableRow, Typography } from "@mui/material";
 import { taskManager, taskKindLabels, isTaskActive, type Task } from "../lib/task_manager";
@@ -17,7 +18,7 @@ export default function VideoLibraryTasks({ tasks }: { tasks: Task[] }) {
   const [error, setError] = useState("");
   const chosen = tasks.filter((task) => selected.includes(task.id));
   const attempt = async (action: () => Promise<unknown>) => {
-    try { setError(""); await action(); } catch (e) { setError(String(e)); }
+    try { setError(""); await action(); } catch (e) { setError(videoErrorMessage(e)); }
   };
   return <Card sx={surfaceCardSx}>
     <CardContent><Stack spacing={2}>
@@ -35,14 +36,14 @@ export default function VideoLibraryTasks({ tasks }: { tasks: Task[] }) {
           <TableBody>{tasks.map((task) => <TableRow key={task.id} selected={selected.includes(task.id)}>
             <TableCell padding="checkbox"><Checkbox size="small" inputProps={{ "aria-label": `选择任务 ${task.name}` }} checked={selected.includes(task.id)} onChange={(_, checked) => setSelected((prev) => checked ? [...prev, task.id] : prev.filter((id) => id !== task.id))} /></TableCell>
             <TableCell sx={{ overflowWrap: "anywhere" }}><Typography variant="body2">{task.name}</Typography><Typography variant="caption" color="text.secondary">{task.context} · {taskKindLabels[task.kind]}</Typography>
-              {(task.error || task.actionError) && <Typography variant="caption" color="error" display="block">{task.error || task.actionError}</Typography>}
+              {(task.error || task.actionError) && <Typography variant="caption" color="error" display="block">{videoErrorMessage(task.error || task.actionError)}</Typography>}
               {task.log && <Box component="details"><Typography component="summary" variant="caption">任务详情</Typography><Typography component="pre" variant="caption" sx={{ whiteSpace: "pre-wrap" }}>{task.log}</Typography></Box>}
             </TableCell>
             <TableCell><Stack spacing={0.5}><LinearProgress variant={task.status === "running" && task.progress === undefined ? "indeterminate" : "determinate"} value={task.progress ?? 0} color={task.status === "failed" ? "error" : "primary"} /><Typography variant="caption">{task.stage}{task.progress === undefined ? "" : ` · ${task.progress}%`}</Typography></Stack></TableCell>
             <TableCell align="right" sx={{ whiteSpace: "nowrap" }}>
               {task.status === "failed" && <Button size="small" onClick={() => taskManager.retry(task.id)}>重试</Button>}
               {task.status === "succeeded" && task.canOpen && <Button size="small" onClick={() => void taskManager.action(task.id, "open")}>打开</Button>}
-              {(task.outputDirectory || task.outputPath) && <Button size="small" onClick={() => void attempt(() => invoke("open_local_path", { path: task.outputDirectory || task.outputPath!.replace(/[/\\][^/\\]+$/, "/") }))}>目录</Button>}
+              {(task.outputDirectory || task.outputPath) && <Button size="small" onClick={() => void attempt(() => task.outputPath ? invoke("reveal_local_path", { path: task.outputPath }) : invoke("open_local_path", { path: task.outputDirectory }))}>目录</Button>}
               <Button size="small" disabled={isTaskActive(task)} onClick={() => taskManager.remove(task.id)}>清除</Button>
             </TableCell>
           </TableRow>)}{!tasks.length && <TableRow><TableCell colSpan={4} align="center">暂无下载任务</TableCell></TableRow>}</TableBody>

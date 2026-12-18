@@ -23,7 +23,7 @@ export default function TaskItem({ task, onPreview }: { task: Task; onPreview: (
             {taskSourceLabels[task.source]} · {taskKindLabels[task.kind]}
           </Typography>
           <Typography variant="caption" color="text.secondary" sx={{ display: "block" }}>
-            <Box component="span" sx={{ color: task.status === "failed" ? "error.main" : task.status === "succeeded" ? "success.main" : "text.secondary" }}>{active ? task.stage : statusText[task.status]}</Box>
+            <Box component="span" sx={{ color: task.status === "failed" ? "error.main" : task.status === "succeeded" ? "success.main" : "text.secondary" }}>{active || task.outcome ? task.stage : statusText[task.status]}</Box>
             {task.status === "running" && task.progress !== undefined ? ` ${task.progress}%` : ""}
           </Typography>
         </Box>

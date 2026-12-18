@@ -1,5 +1,11 @@
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::process;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+static OFFICE_CONVERSION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 use axum::{
     body::Body,
@@ -13,9 +19,10 @@ use error::{AppError, Result};
 use futures::StreamExt;
 use rust_xlsxwriter::Workbook;
 use std::{
+    ffi::{OsStr, OsString},
     fs,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, LazyLock},
     time::Duration,
@@ -38,10 +45,221 @@ use crate::{
 
 use super::{
     constants::{COURSES_CACHE_KEY, ME_CACHE_KEY, RELATIONSHIP_CACHE_KEY},
+    video_library::SubtitleEmbedMode,
     App,
 };
 
+fn find_ffmpeg_binary(path: Option<&OsStr>, fallbacks: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    path.into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(name))
+        .chain(fallbacks)
+        .find_map(|candidate| {
+            let metadata = candidate.metadata().ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o111 == 0 {
+                    return None;
+                }
+            }
+            std::path::absolute(candidate).ok()
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn ffmpeg_fallbacks() -> Vec<PathBuf> {
+    let mut paths = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/local/bin/ffmpeg"]
+        .map(PathBuf::from).to_vec();
+    if let Some(home) = dirs::home_dir() {
+        paths.extend([home.join(".local/bin/ffmpeg"), home.join("bin/ffmpeg")]);
+    }
+    paths.push(PathBuf::from("/nix/var/nix/profiles/default/bin/ffmpeg"));
+    paths
+}
+
+#[cfg(target_os = "linux")]
+fn ffmpeg_fallbacks() -> Vec<PathBuf> {
+    let mut paths = ["/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg", "/snap/bin/ffmpeg"]
+        .map(PathBuf::from).to_vec();
+    paths.extend(dirs::home_dir().map(|home| home.join(".local/bin/ffmpeg")));
+    paths
+}
+
+#[cfg(windows)]
+fn ffmpeg_fallbacks() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for (variable, relative) in [
+        ("SCOOP", "shims/ffmpeg.exe"),
+        ("SCOOP_GLOBAL", "shims/ffmpeg.exe"),
+        ("ChocolateyInstall", "bin/ffmpeg.exe"),
+        ("ProgramData", "chocolatey/bin/ffmpeg.exe"),
+        ("ProgramData", "scoop/shims/ffmpeg.exe"),
+        ("ProgramFiles", "ffmpeg/bin/ffmpeg.exe"),
+        ("ProgramFiles(x86)", "ffmpeg/bin/ffmpeg.exe"),
+    ] {
+        paths.extend(std::env::var_os(variable).map(|root| PathBuf::from(root).join(relative)));
+    }
+    paths.extend(dirs::home_dir().map(|home| home.join("scoop/shims/ffmpeg.exe")));
+    if let Some(local) = dirs::data_local_dir() {
+        let winget = local.join("Microsoft/WinGet");
+        paths.push(winget.join("Links/ffmpeg.exe"));
+        if let Ok(packages) = fs::read_dir(winget.join("Packages")) {
+            for package in packages.flatten().filter(|entry| entry.file_name().to_string_lossy().contains(".FFmpeg")) {
+                paths.push(package.path().join("bin/ffmpeg.exe"));
+                if let Ok(versions) = fs::read_dir(package.path()) {
+                    paths.extend(versions.flatten().map(|version| version.path().join("bin/ffmpeg.exe")));
+                }
+            }
+        }
+    }
+    paths
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn ffmpeg_fallbacks() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+pub(crate) fn resolve_ffmpeg_binary() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH");
+    find_ffmpeg_binary(path.as_deref(), std::iter::empty())
+        .or_else(|| find_ffmpeg_binary(None, ffmpeg_fallbacks()))
+}
+
+pub(crate) fn ffmpeg_command() -> Option<TokioCommand> {
+    let mut command = TokioCommand::new(resolve_ffmpeg_binary()?);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    command.stdin(Stdio::null());
+    Some(command)
+}
+
+fn build_video_aggregate_args(params: &VideoAggregateParams) -> Vec<OsString> {
+    let scale = f64::from(params.sub_video_size_percentage.max(1)) / 100.0;
+    let opacity = if params.sub_video_alpha < 100 {
+        format!(",format=rgba,colorchannelmixer=aa={}", f64::from(params.sub_video_alpha) / 100.0)
+    } else {
+        String::new()
+    };
+    let filter = format!(
+        "[1:v]scale=trunc(iw*{scale}/2)*2:trunc(ih*{scale}/2)*2{opacity}[overlay];[0:v][overlay]overlay=W-w:H-h:format=auto,pad=ceil(iw/2)*2:ceil(ih/2)*2"
+    );
+    let output = PathBuf::from(&params.output_dir).join(&params.output_name);
+    [
+        "-nostdin", "-y", "-i", &params.main_video_path, "-i", &params.sub_video_path,
+        "-filter_complex", &filter, "-c:v", "libx264", "-c:a", "copy", "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+    ].into_iter().map(OsString::from).chain([output.into_os_string()]).collect()
+}
+
+async fn ffmpeg_stderr_tail(mut stderr: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    const LIMIT: usize = 8192;
+    let mut tail = Vec::with_capacity(LIMIT);
+    let mut chunk = [0; 2048];
+    loop {
+        let read = stderr.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(tail);
+        }
+        let discard = (tail.len() + read).saturating_sub(LIMIT);
+        tail.drain(..discard);
+        tail.extend_from_slice(&chunk[..read]);
+    }
+}
+
 const MY_CANVAS_FILES_FOLDER_NAME: &str = "我的Canvas文件";
+
+fn normalized_open_path(path: &Path) -> String {
+    let normalized =
+        fs::canonicalize(path).unwrap_or_else(|_| path.components().collect::<PathBuf>());
+    let display = outputs::display_path(&normalized);
+    #[cfg(target_os = "windows")]
+    let display = display.replace('/', "\\");
+    display
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn normalizes_windows_paths_for_the_shell() {
+    for (path, expected) in [
+        ("D:/Canvas/课程, 作业 (1)/", r"D:\Canvas\课程, 作业 (1)"),
+        (r"D:\Canvas\课件\", r"D:\Canvas\课件"),
+        (r"D:\", r"D:\"),
+        (r"\\?\D:\Canvas\课件\", r"D:\Canvas\课件"),
+    ] {
+        assert_eq!(normalized_open_path(Path::new(path)), expected);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn shell_reveal_path(path: &Path) -> String {
+    outputs::display_path(path).replace('/', "\\")
+}
+
+#[cfg(target_os = "windows")]
+fn select_in_file_manager(path: &Path) -> bool {
+    use std::ptr::null;
+    use windows_sys::Win32::{
+        System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED},
+        UI::Shell::{ILCreateFromPathW, SHOpenFolderAndSelectItems},
+    };
+    let path: Vec<_> = shell_reveal_path(path).encode_utf16().chain([0]).collect();
+    // This runs on a blocking thread. Balance COM initialization and release
+    // the shell item ID list after Explorer has received the request.
+    unsafe {
+        if CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) < 0 {
+            return false;
+        }
+        let item = ILCreateFromPathW(path.as_ptr());
+        let selected = !item.is_null() && SHOpenFolderAndSelectItems(item, 0, null(), 0) >= 0;
+        if !item.is_null() {
+            CoTaskMemFree(item.cast());
+        }
+        CoUninitialize();
+        selected
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn select_in_file_manager(path: &Path) -> bool {
+    Command::new("open").arg("-R").arg(path).status().is_ok_and(|status| status.success())
+}
+
+#[cfg(target_os = "linux")]
+fn select_in_file_manager(path: &Path) -> bool {
+    let Ok(url) = tauri::Url::from_file_path(path) else { return false };
+    Command::new("gdbus")
+        .args(["call", "--session", "--timeout", "3", "--dest", "org.freedesktop.FileManager1",
+            "--object-path", "/org/freedesktop/FileManager1", "--method", "org.freedesktop.FileManager1.ShowItems"])
+        .arg(format!("['{}']", url.as_str().replace('\\', "\\\\").replace('\'', "\\'")))
+        .arg("''")
+        .output().is_ok_and(|output| output.status.success())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+fn select_in_file_manager(_path: &Path) -> bool {
+    false
+}
+
+fn reveal_parent(path: &Path) -> &Path {
+    path.parent().unwrap_or(path)
+}
+
+#[cfg(test)]
+#[test]
+fn reveal_falls_back_to_the_containing_directory() {
+    #[cfg(target_os = "windows")]
+    assert_eq!(shell_reveal_path(Path::new(r"\\?\UNC\server\课程\讲义.pdf")), r"\\server\课程\讲义.pdf");
+    let parent = std::env::temp_dir();
+    let missing = parent.join("不存在的讲义.pdf");
+    assert_eq!(reveal_parent(&missing), parent);
+}
 
 fn canvas_stream_host(host: &str) -> bool {
     host == "live.sjtu.edu.cn" || host.strip_prefix("mss")
@@ -336,12 +554,12 @@ impl App {
         crate::external_agent::close_all().await;
         crate::diagnostics::protect_config(&config);
         let base_url = Self::get_base_url(&config.account_type);
-        self.client.set_base_url(base_url).await;
         self.client.configure_video_auth(&config.token, &config.ja_auth_cookie, true).await;
         Self::apply_llm_config(&config, &self.client).await?;
         self.client.set_debug_mode(config.debug_mode);
         {
             let mut current = self.config.write().await;
+            self.client.set_base_url(base_url).await;
             self.invalidate_cache()?;
             *current = config;
         }
@@ -350,6 +568,7 @@ impl App {
         account_info.current_account = account.clone();
         App::save_account_info(&account_info)?;
         *self.current_account.write().await = account.clone();
+        super::video_media::clear_media_grants().await;
         // Restart MCP server if enabled (token may have changed)
         if self.config.read().await.mcp_enabled {
             self.restart_mcp().await?;
@@ -480,7 +699,7 @@ impl App {
         let routes = video_proxy_routes(VideoProxy {
             client: reqwest::Client::builder().build()?,
             origin: format!("http://localhost:{proxy_port}"),
-        });
+        }).merge(super::video_media::routes());
         *proxy_handle = Some(tokio::spawn(async move {
             if let Err(error) = axum::serve(listener, routes).await {
                 tracing::warn!(%error, "Playback proxy stopped");
@@ -533,7 +752,7 @@ impl App {
         Ok(config)
     }
 
-    fn get_config_path(account: &Account) -> String {
+    pub(super) fn get_config_path(account: &Account) -> String {
         let config_dir = App::config_dir().unwrap();
         let mut config_file_name = "sjtu_canvas_helper_config".to_owned();
         if let Account::Custom(name) = account {
@@ -552,7 +771,10 @@ impl App {
         let mut proxy_handle = self.handle.write().await;
         let mut current = self.config.write().await;
         let port_changed = current.proxy_port != config.proxy_port;
-        if current.token != config.token || current.account_type != config.account_type {
+        if current.token != config.token || current.account_type != config.account_type
+            || current.ja_auth_cookie != config.ja_auth_cookie
+            || current.experimental_campus_schedule != config.experimental_campus_schedule
+        {
             self.invalidate_cache()?;
         }
         let previous = std::mem::replace(&mut *current, config);
@@ -575,14 +797,12 @@ impl App {
     }
 
     pub async fn list_courses(&self) -> Result<Vec<Course>> {
-        if let Some(cached_courses) = self.cache.get(COURSES_CACHE_KEY)? {
+        let config = self.config.read().await;
+        if let Some(cached_courses) = self.cache.get_recent(COURSES_CACHE_KEY, 300)? {
             return Ok(cached_courses);
         }
-        let courses = self
-            .client
-            .list_courses(&self.config.read().await.token)
-            .await?;
-        self.cache.set(COURSES_CACHE_KEY, courses.clone())?;
+        let courses = self.client.list_courses(&config.token).await?;
+        self.cache.set_recent(COURSES_CACHE_KEY, &courses)?;
         Ok(courses)
     }
 
@@ -933,112 +1153,9 @@ impl App {
         Ok(())
     }
 
-    pub async fn download_course_file<F: Fn(ProgressPayload) + Send>(
-        &self,
-        file: &File,
-        course: &Course,
-        folder_path: &str,
-        progress_handler: F,
-    ) -> Result<()> {
-        let output = self.download_output().await?;
-        let guard = self.config.read().await;
-        let token = &guard.token.clone();
-        let save_path = outputs::directory(Path::new(&guard.save_path), "file", Some(&course.into()))?
-            .join(outputs::relative_path(folder_path)?);
-        let save_path = save_path.to_str().unwrap_or_default();
-        App::ensure_directory(save_path);
-        tracing::info!("Starting course file download");
-        self.client
-            .download_file(file, token, save_path, progress_handler)
-            .await?;
-        output.register(&Path::new(save_path).join(outputs::safe_name(&file.display_name))).await?;
-        Ok(())
-    }
-
-    pub async fn download_my_file<F: Fn(ProgressPayload) + Send>(
-        &self,
-        file: &File,
-        folder_path: &str,
-        progress_handler: F,
-    ) -> Result<()> {
-        let output = self.download_output().await?;
-        let guard = self.config.read().await;
-        let token = &guard.token.clone();
-        let save_path = Path::new(&guard.save_path)
-            .join(MY_CANVAS_FILES_FOLDER_NAME)
-            .join(outputs::relative_path(folder_path)?);
-        let save_path = save_path.to_str().unwrap_or_default();
-        App::ensure_directory(save_path);
-        tracing::info!("Starting personal file download");
-        self.client
-            .download_file(file, token, save_path, progress_handler)
-            .await?;
-        output.register(&Path::new(save_path).join(outputs::safe_name(&file.display_name))).await?;
-        Ok(())
-    }
-
-    pub async fn download_course_file_as_pdf(
-        &self,
-        file: &File,
-        course: &Course,
-        folder_path: &str,
-    ) -> Result<()> {
-        let output = self.download_output().await?;
-        let (pdf_name, pdf_content) = self.convert_office_file_to_pdf(file).await?;
-        let save_path = outputs::directory(Path::new(&self.config.read().await.save_path), "file", Some(&course.into()))?
-            .join(outputs::relative_path(folder_path)?);
-        fs::create_dir_all(&save_path)?;
-        let path = save_path.join(outputs::safe_name(&pdf_name));
-        fs::write(&path, pdf_content)?;
-        output.register(&path).await?;
-        Ok(())
-    }
-
-    pub async fn download_my_file_as_pdf(&self, file: &File, folder_path: &str) -> Result<()> {
-        let output = self.download_output().await?;
-        let (pdf_name, pdf_content) = self.convert_office_file_to_pdf(file).await?;
-        let save_path = Path::new(&self.config.read().await.save_path)
-            .join(MY_CANVAS_FILES_FOLDER_NAME)
-            .join(outputs::relative_path(folder_path)?);
-        fs::create_dir_all(&save_path)?;
-        let path = save_path.join(outputs::safe_name(&pdf_name));
-        fs::write(&path, pdf_content)?;
-        output.register(&path).await?;
-        Ok(())
-    }
-
-    pub async fn sync_course_files(&self, course: &Course) -> Result<Vec<File>> {
-        let guard = self.config.read().await;
-        let save_dir = guard.save_path.clone();
-        let token = guard.token.clone();
-        self.client
-            .sync_course_files(course, &save_dir, &token)
-            .await
-    }
-
     pub async fn open_file(&self, name: &str, kind: &str, course: Option<&outputs::DownloadCourse>) -> Result<()> {
         let save_path = &self.config.read().await.save_path;
         let path = outputs::existing_file(Path::new(save_path), name, kind, course);
-        self.open_path(path.to_str().unwrap_or_default())
-    }
-
-    pub async fn open_course_file(
-        &self,
-        name: &str,
-        course: &Course,
-        folder_path: &str,
-    ) -> Result<()> {
-        let save_path = &self.config.read().await.save_path;
-        let path = outputs::course_file_path(Path::new(save_path), course, folder_path, name)?;
-        self.open_path(path.to_str().unwrap_or_default())
-    }
-
-    pub async fn open_my_file(&self, name: &str, folder_path: &str) -> Result<()> {
-        let save_path = &self.config.read().await.save_path;
-        let path = Path::new(save_path)
-            .join(MY_CANVAS_FILES_FOLDER_NAME)
-            .join(outputs::relative_path(folder_path)?)
-            .join(outputs::safe_name(name));
         self.open_path(path.to_str().unwrap_or_default())
     }
 
@@ -1052,8 +1169,22 @@ impl App {
         self.open_path(path)
     }
 
+    pub async fn reveal_local_path(&self, path: &str) -> Result<()> {
+        let local = PathBuf::from(path);
+        if !local.is_absolute() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "请选择本地文件或目录的绝对路径").into());
+        }
+        let (selected, local) = tokio::task::spawn_blocking(move || {
+            (local.exists() && select_in_file_manager(&local), local)
+        }).await?;
+        if selected {
+            return Ok(());
+        }
+        self.open_local_path(&outputs::display_path(reveal_parent(&local)))
+    }
+
     fn open_path(&self, path: &str) -> Result<()> {
-        let path = outputs::display_path(Path::new(path));
+        let path = normalized_open_path(Path::new(path));
         #[cfg(target_os = "macos")]
         let mut child = TokioCommand::new("open").arg(&path).spawn()?;
 
@@ -1061,8 +1192,32 @@ impl App {
         let mut child = TokioCommand::new("xdg-open").arg(&path).spawn()?;
 
         #[cfg(target_os = "windows")]
-        let mut child = TokioCommand::new("explorer").arg(&path).spawn()?;
+        {
+            use std::ptr::{null, null_mut};
+            use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 
+            let operation: Vec<_> = "open".encode_utf16().chain([0]).collect();
+            let path: Vec<_> = path.encode_utf16().chain([0]).collect();
+            // The operation and path are NUL-terminated UTF-16 buffers valid for the call.
+            let result = unsafe {
+                ShellExecuteW(
+                    null_mut(),
+                    operation.as_ptr(),
+                    path.as_ptr(),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                )
+            } as isize;
+            if result <= 32 {
+                return Err(std::io::Error::other(format!(
+                    "无法打开本地文件或目录（ShellExecuteW 返回 {result}）"
+                ))
+                .into());
+            }
+        }
+
+        #[cfg(not(target_os = "windows"))]
         tokio::spawn(async move { let _ = child.wait().await; });
         Ok(())
     }
@@ -1120,9 +1275,14 @@ impl App {
     }
 
     pub async fn get_colors(&self) -> Result<Colors> {
-        self.client
-            .get_colors(&self.config.read().await.token)
-            .await
+        let config = self.config.read().await;
+        const KEY: &str = "course_colors";
+        if let Some(colors) = self.cache.get_recent(KEY, 300)? {
+            return Ok(colors);
+        }
+        let colors = self.client.get_colors(&config.token).await?;
+        self.cache.set_recent(KEY, &colors)?;
+        Ok(colors)
     }
 
     pub async fn list_calendar_events(
@@ -1130,15 +1290,25 @@ impl App {
         context_codes: &[String],
         start_date: &str,
         end_date: &str,
+        include_submission: bool,
     ) -> Result<Vec<CalendarEvent>> {
-        self.client
-            .list_calendar_events(
-                &self.config.read().await.token,
-                context_codes,
-                start_date,
-                end_date,
-            )
-            .await
+        let config = self.config.read().await;
+        let mut codes = context_codes.to_vec();
+        codes.sort_unstable();
+        codes.dedup();
+        let key = format!("calendar_events:{start_date}:{end_date}:{}", codes.join(","));
+        if include_submission {
+            if let Some(events) = self.cache.get_recent(&key, 60)? {
+                return Ok(events);
+            }
+        }
+        let events = self.client.list_calendar_events(
+            &config.token, context_codes, start_date, end_date, include_submission,
+        ).await?;
+        if include_submission {
+            self.cache.set_recent(&key, &events)?;
+        }
+        Ok(events)
     }
 
     pub async fn list_calendar_assignments_with_only_lock_dates(
@@ -1146,19 +1316,45 @@ impl App {
         context_codes: &[String],
         student_course_ids: Vec<i64>,
     ) -> CalendarLockDates {
-        let token = self.config.read().await.token.clone();
-        let calendar_events = self
-            .client
-            .list_calendar_assignments_with_only_lock_dates(&token, context_codes);
+        let config = self.config.read().await;
+        let token = &config.token;
+        let calendar_events = async {
+            let mut result = CalendarLockDates::default();
+            let mut missing = Vec::new();
+            for code in context_codes {
+                let key = format!("calendar_lock_other:{code}");
+                match self.cache.get_recent::<Vec<CalendarEvent>>(&key, 120) {
+                    Ok(Some(events)) => result.events.extend(events),
+                    _ => missing.push(code.clone()),
+                }
+            }
+            if !missing.is_empty() {
+                match self.client.list_calendar_assignments_with_only_lock_dates(token, &missing).await {
+                    Ok(events) => {
+                        for code in &missing {
+                            let matching: Vec<_> = events.iter().filter(|event| &event.context_code == code).cloned().collect();
+                            let _ = self.cache.set_recent(&format!("calendar_lock_other:{code}"), &matching);
+                        }
+                        result.events.extend(events);
+                    }
+                    Err(_) => result.incomplete = true,
+                }
+            }
+            result
+        };
         let assignments = futures::stream::iter(student_course_ids)
-            .map(|id| self.client.list_student_calendar_lock_dates(&token, id))
+            .map(|id| async move {
+                let key = format!("calendar_lock_student:{id}");
+                if let Ok(Some(assignments)) = self.cache.get_recent::<Vec<Assignment>>(&key, 120) {
+                    return Ok(assignments);
+                }
+                let assignments = self.client.list_student_calendar_lock_dates(token, id).await?;
+                let _ = self.cache.set_recent(&key, &assignments);
+                Ok::<_, AppError>(assignments)
+            })
             .buffer_unordered(6)
             .collect::<Vec<_>>();
-        let (calendar_events, student_results) = tokio::join!(calendar_events, assignments);
-        let mut result = match calendar_events {
-            Ok(events) => CalendarLockDates { events, incomplete: false },
-            Err(_) => CalendarLockDates { events: Vec::new(), incomplete: true },
-        };
+        let (mut result, student_results) = tokio::join!(calendar_events, assignments);
         for student_result in student_results {
             match student_result {
                 Ok(assignments) => result.events.extend(assignments.into_iter().map(|assignment| {
@@ -1265,6 +1461,10 @@ impl App {
         self.client
             .submit_assignment(course_id, assignment_id, file_paths, comment, &token)
             .await?;
+        let lock_key = format!("calendar_lock_student:{course_id}");
+        let _ = self.cache.remove_matching(|key| {
+            key.starts_with("calendar_events:") || key == lock_key
+        });
         Ok(())
     }
 
@@ -1347,7 +1547,6 @@ impl App {
     }
 
     fn try_convert_with_libreoffice(
-        &self,
         input_path: &Path,
         pdf_path: &Path,
     ) -> std::result::Result<(), String> {
@@ -1378,7 +1577,10 @@ impl App {
         let mut errors = Vec::new();
 
         for candidate in candidates {
-            match Command::new(candidate)
+            let mut command = Command::new(candidate);
+            #[cfg(target_os = "windows")]
+            command.creation_flags(CREATE_NO_WINDOW);
+            match command
                 .args(["--headless", "--convert-to", "pdf", "--outdir"])
                 .arg(output_dir)
                 .arg(input_path)
@@ -1403,9 +1605,8 @@ impl App {
     }
 
     #[cfg(target_os = "macos")]
-    fn convert_pptx_to_pdf_inner(&self, pptx_path: &Path, pdf_path: &Path) -> Result<()> {
-        if self
-            .try_convert_with_libreoffice(pptx_path, pdf_path)
+    fn convert_pptx_to_pdf_inner(pptx_path: &Path, pdf_path: &Path) -> Result<()> {
+        if Self::try_convert_with_libreoffice(pptx_path, pdf_path)
             .is_ok()
         {
             return Ok(());
@@ -1438,9 +1639,8 @@ impl App {
     }
 
     #[cfg(target_os = "macos")]
-    fn convert_docx_to_pdf_inner(&self, docx_path: &Path, pdf_path: &Path) -> Result<()> {
-        if self
-            .try_convert_with_libreoffice(docx_path, pdf_path)
+    fn convert_docx_to_pdf_inner(docx_path: &Path, pdf_path: &Path) -> Result<()> {
+        if Self::try_convert_with_libreoffice(docx_path, pdf_path)
             .is_ok()
         {
             return Ok(());
@@ -1488,15 +1688,15 @@ try {{
 }}"#
         );
         process::Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
             .args(["-NoProfile", "-NonInteractive", "-Command"])
             .arg(command)
             .output()
     }
 
     #[cfg(target_os = "windows")]
-    fn convert_docx_to_pdf_inner(&self, docx_path: &Path, pdf_path: &Path) -> Result<()> {
-        if self
-            .try_convert_with_libreoffice(docx_path, pdf_path)
+    fn convert_docx_to_pdf_inner(docx_path: &Path, pdf_path: &Path) -> Result<()> {
+        if Self::try_convert_with_libreoffice(docx_path, pdf_path)
             .is_ok()
         {
             return Ok(());
@@ -1528,8 +1728,8 @@ try {{
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    fn convert_docx_to_pdf_inner(&self, docx_path: &Path, pdf_path: &Path) -> Result<()> {
-        self.try_convert_with_libreoffice(docx_path, pdf_path)
+    fn convert_docx_to_pdf_inner(docx_path: &Path, pdf_path: &Path) -> Result<()> {
+        Self::try_convert_with_libreoffice(docx_path, pdf_path)
             .map_err(|error| {
                 AppError::DocumentConversion(format!(
                     "需要安装 LibreOffice 才能转换 Word 文件：{error}"
@@ -1538,9 +1738,8 @@ try {{
     }
 
     #[cfg(target_os = "windows")]
-    fn convert_pptx_to_pdf_inner(&self, pptx_path: &Path, pdf_path: &Path) -> Result<()> {
-        if self
-            .try_convert_with_libreoffice(pptx_path, pdf_path)
+    fn convert_pptx_to_pdf_inner(pptx_path: &Path, pdf_path: &Path) -> Result<()> {
+        if Self::try_convert_with_libreoffice(pptx_path, pdf_path)
             .is_ok()
         {
             return Ok(());
@@ -1551,23 +1750,45 @@ try {{
         let script = format!(
             r#"$powerPointWasRunning = [bool](Get-Process -Name POWERPNT -ErrorAction SilentlyContinue)
 $powerPointApp = $null
-$presentation = $null
 try {{
     $powerPointApp = New-Object -ComObject PowerPoint.Application
-    $presentation = $powerPointApp.Presentations.Open('{input}', $true, $false, $false)
-    try {{
-        # Export all slides using PowerPoint's fixed-format PDF exporter.
-        $presentation.ExportAsFixedFormat('{output_path}', 2, 1, 0, 1, 1, 0, $null, 1)
-    }} catch {{
-        $exportError = $_.Exception.Message
+    $failures = @()
+    foreach ($withWindow in @($false, $true)) {{
+        $presentation = $null
         try {{
-            $presentation.SaveAs('{output_path}', 32)
+            Remove-Item -LiteralPath '{output_path}' -ErrorAction SilentlyContinue
+            $presentation = $powerPointApp.Presentations.Open('{input}', $true, $false, $withWindow)
+            if ($withWindow) {{
+                # ppWindowMinimized
+                try {{ $presentation.Windows.Item(1).WindowState = 2 }} catch {{}}
+            }}
+            try {{
+                $presentation.ExportAsFixedFormat('{output_path}', 2, 1, 0, 1, 1, 0,
+                    [System.Type]::Missing, 1, '', $true, $true, $true, $true)
+                if (-not (Test-Path -LiteralPath '{output_path}' -PathType Leaf)) {{
+                    throw 'ExportAsFixedFormat did not produce a PDF'
+                }}
+            }} catch {{
+                $exportError = $_.Exception.Message
+                try {{
+                    Remove-Item -LiteralPath '{output_path}' -ErrorAction SilentlyContinue
+                    $presentation.SaveAs('{output_path}', 32)
+                    if (-not (Test-Path -LiteralPath '{output_path}' -PathType Leaf)) {{
+                        throw 'SaveAs did not produce a PDF'
+                    }}
+                }} catch {{
+                    throw ('ExportAsFixedFormat: ' + $exportError + ' / SaveAs: ' + $_.Exception.Message)
+                }}
+            }}
+            return
         }} catch {{
-            throw ('ExportAsFixedFormat: ' + $exportError + ' / SaveAs: ' + $_.Exception.Message)
+            $failures += ('WithWindow=' + $withWindow + ': ' + $_.Exception.Message)
+        }} finally {{
+            if ($null -ne $presentation) {{ $presentation.Close() }}
         }}
     }}
+    throw ($failures -join ' / ')
 }} finally {{
-    if ($null -ne $presentation) {{ $presentation.Close() }}
     if ($null -ne $powerPointApp -and -not $powerPointWasRunning -and $powerPointApp.Presentations.Count -eq 0) {{
         $powerPointApp.Quit()
     }}
@@ -1584,8 +1805,8 @@ try {{
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    fn convert_pptx_to_pdf_inner(&self, pptx_path: &Path, pdf_path: &Path) -> Result<()> {
-        self.try_convert_with_libreoffice(pptx_path, pdf_path)
+    fn convert_pptx_to_pdf_inner(pptx_path: &Path, pdf_path: &Path) -> Result<()> {
+        Self::try_convert_with_libreoffice(pptx_path, pdf_path)
             .map_err(|error| {
                 AppError::DocumentConversion(format!(
                     "需要安装 LibreOffice 才能转换 PowerPoint 文件：{error}"
@@ -1603,6 +1824,11 @@ try {{
     }
 
     pub async fn convert_office_file_to_pdf(&self, file: &File) -> Result<(String, Vec<u8>)> {
+        let token = self.config.read().await.token.clone();
+        self.convert_office_file_to_pdf_with_token(file, &token).await
+    }
+
+    pub(super) async fn convert_office_file_to_pdf_with_token(&self, file: &File, token: &str) -> Result<(String, Vec<u8>)> {
         let extension = Path::new(&file.display_name)
             .extension()
             .and_then(|value| value.to_str())
@@ -1619,27 +1845,56 @@ try {{
         let input_path = temp_dir.join(format!("source.{extension}"));
         let pdf_path = temp_dir.join("source.pdf");
         let pdf_name = Self::pdf_file_name(&file.display_name)?;
-        let token = self.config.read().await.token.clone();
         let mut temp_file = file.clone();
         temp_file.display_name = format!("source.{extension}");
 
         let result = async {
             let temp_dir_string = temp_dir.to_string_lossy().into_owned();
             self.client
-                .download_file(&temp_file, &token, &temp_dir_string, |_| {})
+                .download_file(&temp_file, token, &temp_dir_string, |_| {})
                 .await?;
-            if matches!(extension.as_str(), "doc" | "docx") {
-                self.convert_docx_to_pdf_inner(&input_path, &pdf_path)?;
-            } else {
-                self.convert_pptx_to_pdf_inner(&input_path, &pdf_path)?;
-            }
-            Ok((pdf_name, fs::read(&pdf_path)?))
+            let contents = Self::convert_office_paths(input_path, pdf_path, extension, false).await?;
+            Ok((pdf_name, contents))
         }
         .await;
 
         if let Err(error) = fs::remove_dir_all(&temp_dir) {
             tracing::warn!("Failed to remove conversion temp directory: {error}");
         }
+        result
+    }
+
+    async fn convert_office_paths(input: PathBuf, output: PathBuf, extension: String, preview: bool) -> Result<Vec<u8>> {
+        let conversion = OFFICE_CONVERSION_LOCK.lock().await;
+        tokio::task::spawn_blocking(move || {
+            let _conversion = conversion;
+            if matches!(extension.as_str(), "doc" | "docx") {
+                Self::convert_docx_to_pdf_inner(&input, &output)?;
+            } else {
+                Self::convert_pptx_to_pdf_inner(&input, &output)?;
+            }
+            use crate::client::basic::{PREVIEW_FILE_LIMIT, PREVIEW_FILE_LIMIT_MB};
+            if preview && fs::metadata(&output)?.len() > PREVIEW_FILE_LIMIT as u64 {
+                return Err(AppError::PreviewFileTooLarge(PREVIEW_FILE_LIMIT_MB));
+            }
+            Ok(fs::read(output)?)
+        }).await?
+    }
+
+    pub(super) async fn convert_preview_bytes(name: &str, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        let extension = Path::new(name).extension().and_then(|value| value.to_str())
+            .unwrap_or_default().to_ascii_lowercase();
+        if !matches!(extension.as_str(), "doc" | "ppt") {
+            return Err(AppError::UnsupportedFileExtensionError(extension));
+        }
+        let temp_dir = std::env::temp_dir().join("sjtu-canvas-helper").join(Uuid::new_v4().to_string());
+        tokio::fs::create_dir_all(&temp_dir).await?;
+        let input = temp_dir.join(format!("source.{extension}"));
+        let result = async {
+            tokio::fs::write(&input, bytes).await?;
+            Self::convert_office_paths(input, temp_dir.join("source.pdf"), extension, true).await
+        }.await;
+        let _ = tokio::fs::remove_dir_all(temp_dir).await;
         result
     }
 
@@ -1659,7 +1914,13 @@ try {{
     }
 
     pub fn is_ffmpeg_installed() -> bool {
-        let output = Command::new("ffmpeg").arg("-version").output();
+        let Some(binary) = resolve_ffmpeg_binary() else {
+            return false;
+        };
+        let mut command = Command::new(binary);
+        #[cfg(target_os = "windows")]
+        command.creation_flags(CREATE_NO_WINDOW);
+        let output = command.arg("-version").stdin(Stdio::null()).output();
         match output {
             Ok(output) => {
                 let success = output.status.success();
@@ -1684,50 +1945,111 @@ try {{
         }
     }
 
+    pub(super) async fn process_video_with_ffmpeg(
+        video: &Path,
+        teacher: Option<&Path>,
+        subtitle_srt: Option<&str>,
+        subtitle_embed: SubtitleEmbedMode,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
+        use super::video_sync::StagingDirectory;
+
+        if cancel.is_cancelled() {
+            return Err(AppError::VideoSyncCancelled);
+        }
+        let subtitle = subtitle_srt.filter(|srt| subtitle_embed != SubtitleEmbedMode::None && !srt.trim().is_empty());
+        if teacher.is_none() && subtitle.is_none() {
+            return Ok(());
+        }
+        let video = std::path::absolute(video)?;
+        let parent = video.parent().ok_or_else(|| AppError::VideoDownloadError("找不到视频输出目录".into()))?;
+        let staging = StagingDirectory::new(parent)?;
+        let output = staging.0.join("processed.mp4");
+        let mut command = ffmpeg_command()
+            .ok_or_else(|| AppError::VideoDownloadError("未检测到 ffmpeg，请安装后重试".into()))?;
+        command.current_dir(&staging.0)
+            .args(["-nostdin", "-y", "-loglevel", "error", "-i"]).arg(&video);
+        if let Some(teacher) = teacher {
+            command.arg("-i").arg(std::path::absolute(teacher)?);
+        }
+        if let Some(srt) = subtitle {
+            tokio::fs::write(staging.0.join("sub.srt"), srt).await?;
+        }
+        let soft = subtitle.is_some() && subtitle_embed == SubtitleEmbedMode::Soft;
+        let hard = subtitle.is_some() && subtitle_embed == SubtitleEmbedMode::Hard;
+        if soft {
+            command.args(["-i", "sub.srt"]);
+        }
+        let audio_map = match (teacher.is_some(), subtitle.is_some()) {
+            (true, true) => "1:a:0?",
+            (true, false) => "1:a:0",
+            (false, _) => "0:a:0?",
+        };
+        command.args(["-map", "0:v:0", "-map", audio_map, "-c:a", "copy"]);
+        if soft {
+            let subtitle_map = if teacher.is_some() { "2:0" } else { "1:0" };
+            command.args(["-map", subtitle_map, "-c:s", "mov_text", "-metadata:s:s:0", "language=chi", "-disposition:s:0", "default"]);
+        }
+        if hard {
+            // The filter parses its own path syntax. Use a relative name independent of the staging path.
+            command.args(["-vf", "subtitles=sub.srt", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "22"]);
+        } else {
+            command.args(["-c:v", "copy"]);
+        }
+        if teacher.is_some() {
+            command.arg("-shortest");
+        }
+        let mut child = command.args(["-movflags", "+faststart"])
+            .arg(&output)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| AppError::VideoDownloadError("无法启动 ffmpeg，请检查安装后重试".into()))?;
+        let stderr = child.stderr.take().ok_or(AppError::OpenStderrError)?;
+        let (status, stderr) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                let _ = child.kill().await;
+                return Err(AppError::VideoSyncCancelled);
+            }
+            result = async { tokio::try_join!(child.wait(), ffmpeg_stderr_tail(stderr)) } => result?,
+        };
+        if !status.success() {
+            let details = String::from_utf8_lossy(&stderr);
+            let message = if hard && (details.contains("No such filter") || details.contains("Filter not found") || details.contains("libass")) {
+                "当前 ffmpeg 版本不支持 subtitles/libass 硬字幕烧录，请改用软字幕模式。".into()
+            } else if subtitle.is_none() {
+                "ffmpeg 无法无损合并视频与机位 1 的音轨，请检查机位 1 是否含有可用于 MP4 的音轨".into()
+            } else {
+                "ffmpeg 无法内嵌字幕，请检查视频和 ffmpeg 版本后重试".into()
+            };
+            return Err(AppError::VideoDownloadError(message));
+        }
+        if cancel.is_cancelled() {
+            return Err(AppError::VideoSyncCancelled);
+        }
+        tokio::fs::rename(output, video).await?;
+        Ok(())
+    }
+
     // return execute command, whether succeeded and exit code
     pub async fn run_video_aggregate<R: Runtime>(
         window: Window<R>,
         params: &VideoAggregateParams,
     ) -> Result<i32> {
-        let scale_percentage = params.sub_video_size_percentage as f64 / 100.0;
-        let scale_width = format!("iw*{scale_percentage}");
-        let scale_height = format!("ih*{scale_percentage}");
-
-        let alpha_value = params.sub_video_alpha as f64 / 100.0;
-        let output_path = format!("{}/{}", params.output_dir, params.output_name);
-
-        let mut command = TokioCommand::new("ffmpeg")
-            .args([
-                "-i",
-                &params.main_video_path,
-                "-i",
-                &params.sub_video_path,
-                "-filter_complex",
-                &format!(
-                    "[1:v]scale={scale_width}:{scale_height}[overlay];[0:v][overlay]overlay=W-w:H-h:format=auto:alpha={alpha_value}"
-                ),
-                "-c:a",
-                "copy",
-                &output_path,
-            ])
+        let mut command = ffmpeg_command()
+            .ok_or_else(|| AppError::VideoDownloadError("未检测到 ffmpeg，请安装后重试".into()))?;
+        command.args(build_video_aggregate_args(params))
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        let _ = window.emit("ffmpeg://output", format!("{:?}\n", command.as_std()));
+        let mut command = command.spawn()?;
 
         // catch stdout
         let mut stdout = command.stdout.take().ok_or(AppError::OpenStdoutError)?;
         let mut stderr = command.stderr.take().ok_or(AppError::OpenStderrError)?;
 
-        let command_str = format!(
-            "ffmpeg -i \"{}\" -i \"{}\" -filter_complex \"[1:v]scale={}:{}[overlay];[0:v][overlay]overlay=W-w:H-h:format=auto:alpha={}\" -c:a copy \"{}\"",
-            params.main_video_path,
-            params.sub_video_path,
-            scale_width,
-            scale_height,
-            alpha_value,
-            output_path
-        );
-        let _ = window.emit("ffmpeg://output", command_str + "\n");
         let window_cloned = window.clone();
 
         tokio::spawn(async move {
@@ -1753,7 +2075,7 @@ try {{
         });
 
         let status = command.wait().await?;
-        Ok(status.code().unwrap_or_default())
+        Ok(status.code().unwrap_or(1))
     }
 
     pub fn read_log_content() -> Result<String> {
@@ -1762,7 +2084,59 @@ try {{
 }
 
 #[cfg(test)]
-mod live_proxy_tests {
+mod ffmpeg_tests {
+    use super::*;
+    use crate::app::video_sync::StagingDirectory;
+
+    #[test]
+    fn ffmpeg_path_entries_take_priority_over_executable_fallbacks() {
+        let directory = StagingDirectory::new(&std::env::temp_dir()).unwrap();
+        let first = directory.0.join("first");
+        let second = directory.0.join("second");
+        let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+        fs::create_dir_all(first.join(name)).unwrap(); // A directory named ffmpeg cannot be run.
+        fs::create_dir(&second).unwrap();
+        let executable = second.join(name);
+        let fallback = directory.0.join(name);
+        for path in [&executable, &fallback] {
+            fs::write(path, b"ffmpeg").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        assert_eq!(find_ffmpeg_binary(Some(&path), [fallback.clone()]), Some(executable));
+        let missing = std::env::join_paths([first]).unwrap();
+        assert_eq!(find_ffmpeg_binary(Some(&missing), [fallback.clone()]), Some(fallback));
+        assert_eq!(find_ffmpeg_binary(Some(&missing), []), None);
+    }
+
+    #[test]
+    fn video_aggregate_rounds_overlay_and_sets_opacity_without_numeric_alpha() {
+        let params = VideoAggregateParams {
+            main_video_path: "教师.mp4".into(), sub_video_path: "屏幕.mp4".into(),
+            output_dir: "课程 01".into(), output_name: "课堂.mp4".into(),
+            sub_video_alpha: 80, sub_video_size_percentage: 25,
+        };
+        let args = build_video_aggregate_args(&params);
+        let args: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap()).collect();
+        let filter = args[args.iter().position(|arg| *arg == "-filter_complex").unwrap() + 1];
+        assert!(filter.contains("scale=trunc(iw*0.25/2)*2:trunc(ih*0.25/2)*2"));
+        assert!(filter.contains("format=rgba,colorchannelmixer=aa=0.8"));
+        assert!(!filter.contains("alpha="));
+        assert_eq!(&args[..2], &["-nostdin", "-y"]);
+        assert!(args.windows(2).any(|pair| pair == ["-pix_fmt", "yuv420p"]));
+        assert!(args.windows(2).any(|pair| pair == ["-movflags", "+faststart"]));
+        assert_eq!(Path::new(args.last().unwrap()), Path::new("课程 01").join("课堂.mp4"));
+        let opaque = build_video_aggregate_args(&VideoAggregateParams { sub_video_alpha: 100, ..params });
+        assert!(!opaque.iter().any(|arg| arg.to_string_lossy().contains("colorchannelmixer")));
+    }
+}
+
+#[cfg(test)]
+pub(super) mod live_proxy_tests {
     use super::*;
     use reqwest::StatusCode;
 
@@ -1775,7 +2149,7 @@ mod live_proxy_tests {
         }
     }
 
-    fn app_with_base_url(base_url: &str, token: &str) -> App {
+    pub(in crate::app) fn app_with_base_url(base_url: &str, token: &str) -> App {
         App {
             client: Arc::new(Client::new_without_proxy(base_url, "", "", "", None)),
             current_account: Default::default(),
@@ -2068,6 +2442,234 @@ mod live_proxy_tests {
         app.update_runtime_config(updated).await.unwrap();
         assert_eq!(app.get_me().await.unwrap().id, 2);
         second_user.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn calendar_cache_reuses_queries_and_invalidates_when_login_changes() {
+        use httpmock::prelude::*;
+        use serde_json::json;
+
+        let server = MockServer::start();
+        let courses = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses")
+                .query_param("page", "1")
+                .query_param("include[]", "term");
+            then.status(200)
+                .json_body(json!([{"id":1,"name":"课程 A"}]));
+        });
+        let course_end = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses")
+                .query_param("page", "2");
+            then.status(200).json_body(json!([]));
+        });
+        let colors = server.mock(|when, then| {
+            when.method(GET).path("/api/v1/users/self/colors");
+            then.status(200)
+                .json_body(json!({"custom_colors":{"course_1":"#123456"}}));
+        });
+        let event = CalendarEvent {
+            context_code: "course_1".into(),
+            assignment: Assignment {
+                id: 1,
+                course_id: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let first_batch = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/calendar_events")
+                .query_param("page", "1")
+                .query_param("context_codes[]", "course_1")
+                .query_param("start_date", "2026-10-01")
+                .query_param("end_date", "2026-11-07")
+                .query_param("include[]", "submission");
+            then.status(200).json_body_obj(&[&event]);
+        });
+        let second_batch = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/calendar_events")
+                .query_param("page", "1")
+                .query_param("context_codes[]", "course_11")
+                .query_param("start_date", "2026-10-01")
+                .query_param("end_date", "2026-11-07");
+            then.status(200).json_body(json!([]));
+        });
+        let event_end = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/calendar_events")
+                .query_param("page", "2");
+            then.status(200).json_body(json!([]));
+        });
+
+        let app = app_with_base_url(&server.base_url(), "synthetic-token");
+        for _ in 0..2 {
+            assert_eq!(app.list_courses().await.unwrap()[0].id, 1);
+            assert_eq!(
+                app.get_colors().await.unwrap().custom_colors["course_1"],
+                "#123456"
+            );
+        }
+        courses.assert_hits(1);
+        course_end.assert_hits(1);
+        colors.assert_hits(1);
+
+        let mut codes: Vec<_> = (1..=11).map(|id| format!("course_{id}")).collect();
+        let events = app
+            .list_calendar_events(&codes, "2026-10-01", "2026-11-07", true)
+            .await
+            .unwrap();
+        assert_eq!(events, vec![event]);
+        codes.reverse();
+        codes.push("course_1".into());
+        assert_eq!(
+            app.list_calendar_events(&codes, "2026-10-01", "2026-11-07", true)
+                .await
+                .unwrap(),
+            events
+        );
+        first_batch.assert_hits(1);
+        second_batch.assert_hits(1);
+        event_end.assert_hits(1);
+
+        app.list_calendar_events(&["course_11".into()], "2026-10-01", "2026-11-07", false)
+            .await
+            .unwrap();
+        second_batch.assert_hits(2);
+
+        app.cache.set_recent("campus_courses:sample", 1).unwrap();
+        let mut config = app.get_config().await;
+        config.ja_auth_cookie = "synthetic-cookie".into();
+        app.update_runtime_config(config).await.unwrap();
+        assert!(app
+            .cache
+            .get_recent::<i32>("campus_courses:sample", 300)
+            .unwrap()
+            .is_none());
+        app.list_courses().await.unwrap();
+        app.get_colors().await.unwrap();
+        courses.assert_hits(2);
+        colors.assert_hits(2);
+    }
+
+    #[tokio::test]
+    async fn lock_only_calendar_caches_each_course_and_retries_failed_courses() {
+        use httpmock::prelude::*;
+        use serde_json::json;
+
+        let server = MockServer::start();
+        let lock_at = Some("2026-10-05T10:00:00Z".to_owned());
+        let teacher_event = CalendarEvent {
+            context_code: "course_30".into(),
+            assignment: Assignment {
+                id: 30,
+                lock_at: lock_at.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let student_assignment = Assignment {
+            id: 20,
+            course_id: 20,
+            published: true,
+            lock_at,
+            name: "示例作业".into(),
+            ..Default::default()
+        };
+        let teacher = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/calendar_events")
+                .query_param("page", "1")
+                .query_param("undated", "true")
+                .query_param("context_codes[]", "course_30");
+            then.status(200).json_body_obj(&[&teacher_event]);
+        });
+        let teacher_end = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/calendar_events")
+                .query_param("page", "2");
+            then.status(200).json_body(json!([]));
+        });
+        let student = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses/20/assignments")
+                .query_param("page", "1")
+                .query_param("bucket", "undated")
+                .query_param("include[]", "submission");
+            then.status(200).json_body_obj(&[&student_assignment]);
+        });
+        let student_end = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses/20/assignments")
+                .query_param("page", "2");
+            then.status(200).json_body(json!([]));
+        });
+        let mut failed = server.mock(|when, then| {
+            when.method(GET).path("/api/v1/courses/21/assignments");
+            then.status(403);
+        });
+        let app = app_with_base_url(&server.base_url(), "synthetic-token");
+        let result = app
+            .list_calendar_assignments_with_only_lock_dates(&["course_30".into()], vec![20, 21])
+            .await;
+        assert!(result.incomplete);
+        assert_eq!(result.events.len(), 2);
+        assert!(result.events.iter().any(|e| e == &teacher_event));
+        assert!(result
+            .events
+            .iter()
+            .any(|e| e.assignment == student_assignment && e.context_code == "course_20"));
+
+        failed.delete();
+        let recovered = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses/21/assignments")
+                .query_param("page", "1");
+            then.status(200).json_body(json!([]));
+        });
+        let result = app
+            .list_calendar_assignments_with_only_lock_dates(&["course_30".into()], vec![20, 21])
+            .await;
+        assert!(!result.incomplete);
+        assert_eq!(result.events.len(), 2);
+        teacher.assert_hits(1);
+        teacher_end.assert_hits(1);
+        student.assert_hits(1);
+        student_end.assert_hits(1);
+        recovered.assert_hits(1);
+
+        let submit = server.mock(|when, then| {
+            when.method(POST)
+                .path("/api/v1/courses/20/assignments/20/submissions");
+            then.status(200).json_body(json!({}));
+        });
+        app.cache.set_recent("calendar_events:sample", 1).unwrap();
+        app.submit_assignment(20, 20, &[], Some("sample"))
+            .await
+            .unwrap();
+        submit.assert_hits(1);
+        assert!(app
+            .cache
+            .get_recent::<i32>("calendar_events:sample", 60)
+            .unwrap()
+            .is_none());
+        assert!(app
+            .cache
+            .get_recent::<Vec<Assignment>>("calendar_lock_student:20", 120)
+            .unwrap()
+            .is_none());
+        assert!(app
+            .cache
+            .get_recent::<Vec<Assignment>>("calendar_lock_student:21", 120)
+            .unwrap()
+            .is_some());
+        assert!(app
+            .cache
+            .get_recent::<Vec<CalendarEvent>>("calendar_lock_other:course_30", 120)
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]

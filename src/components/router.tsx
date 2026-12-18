@@ -2,6 +2,7 @@ import { lazy, Suspense } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 
 import RetainedVideoWorkspace from "./retained_video_workspace";
+import CourseFavoritesProvider from "./course_favorites_provider";
 import { AppShell } from "./layout";
 import FirstRunSetupGate from "./first_run_setup_gate";
 import { WorkspaceLoading } from "./workspace_loading";
@@ -45,18 +46,20 @@ export default function AppRouter() {
     return (
         <BrowserRouter>
             <FirstRunSetupGate>
-                <AppShell>
-                    <RetainedVideoWorkspace />
-                    <Suspense fallback={<WorkspaceLoading />}>
-                        <Routes>
-                            <Route index element={<Navigate to="/files" replace />} />
-                            {routesConfig.map((route, index) => (
-                                <Route key={index} path={route.path} element={route.element} />
-                            ))}
-                            <Route path="*" element={<Navigate to="/" />} />
-                        </Routes>
-                    </Suspense>
-                </AppShell>
+                <CourseFavoritesProvider>
+                    <AppShell>
+                        <RetainedVideoWorkspace />
+                        <Suspense fallback={<WorkspaceLoading />}>
+                            <Routes>
+                                <Route index element={<Navigate to="/files" replace />} />
+                                {routesConfig.map((route, index) => (
+                                    <Route key={index} path={route.path} element={route.element} />
+                                ))}
+                                <Route path="*" element={<Navigate to="/" />} />
+                            </Routes>
+                        </Suspense>
+                    </AppShell>
+                </CourseFavoritesProvider>
             </FirstRunSetupGate>
         </BrowserRouter>
     );

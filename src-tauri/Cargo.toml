@@ -36,7 +36,7 @@ chrono = "0.4.42"
 bytes = "1.9"
 bardecoder = "0.5.0"
 image = { version = "0.24", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff", "ico", "pnm", "tga", "qoi"] }
-printpdf = { version = "0.8.2", features = ["jpeg"] }
+printpdf = { version = "0.8.2", features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
 async-trait = "0.1.88"
 pdf-extract = "0.10.0"
 docx-rs = "0.4.18"
@@ -73,13 +73,15 @@ custom-protocol = ["tauri/custom-protocol"]
 tauri-plugin-updater = "2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_JobObjects"] }
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_Com", "Win32_System_JobObjects", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dev-dependencies]
 injectorpp = "0.4.0"
 
 [dev-dependencies]
+http = "0.2"
 httpmock = "0.7"
+tempfile = "3"
 tauri = { version = "2", features = ["test"] }
 
 [profile.release]

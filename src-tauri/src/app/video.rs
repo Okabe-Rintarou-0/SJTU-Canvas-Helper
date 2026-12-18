@@ -129,16 +129,19 @@ impl App {
         save_name: &str,
         course: Option<&crate::utils::download::DownloadCourse>,
         progress_handler: F,
-    ) -> Result<()> {
+    ) -> Result<std::path::PathBuf> {
         let output = self.download_output().await?;
         let save_dir = self.config.read().await.save_path.clone();
-        let save_path = crate::utils::download::directory(Path::new(&save_dir), "video", course)?.join(crate::utils::download::safe_name(save_name));
+        let directory = crate::utils::download::directory(Path::new(&save_dir), "video", course)?;
+        let save_path = directory.join(crate::utils::download::safe_name(save_name));
+        let staging = super::video_sync::StagingDirectory::new(&directory)?;
+        let temp = staging.0.join("video.mp4");
         self.client
-            .clone()
-            .download_video(video, save_path.to_str().unwrap(), progress_handler)
+            .download_video(video, &temp, progress_handler)
             .await?;
+        tokio::fs::rename(&temp, &save_path).await?;
         output.register(&save_path).await?;
-        Ok(())
+        Ok(save_path)
     }
 
     pub async fn get_video_course(
@@ -167,10 +170,7 @@ impl App {
         let output = self.download_output().await?;
         let res = self.client.get_ppt(canvas_course_id).await?;
         let enabled = self.config.read().await.experimental_ppt_cleanup;
-        let (res, notes) = super::ppt::clean_up_slides(res, enabled);
-        if res.is_empty() {
-            return Err(AppError::VideoDownloadError("没有可导出的 PPT 页面，可关闭“导出 PPT 时去除无用页面”后重试".into()));
-        }
+        let (res, notes) = super::ppt::prepare_ppt_export(res, enabled)?;
         for note in &notes { tracing::info!("{note}"); }
         self.client
             .clone()

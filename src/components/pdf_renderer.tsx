@@ -257,7 +257,7 @@ function PdfViewer({ currentDocument, fileData }: {
                     overflowAnchor: "none",
                     "& > .react-pdf__Document": { flexShrink: 0 },
                     p: 2,
-                    background: "linear-gradient(180deg, rgba(15,23,42,0.04) 0%, rgba(15,23,42,0.08) 100%)",
+                    bgcolor: "background.default",
                 }}
             >
                 <Stack direction="row" justifyContent="space-between" alignItems="center">

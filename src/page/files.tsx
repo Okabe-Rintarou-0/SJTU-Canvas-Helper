@@ -2,19 +2,30 @@ import { downloadCourseContext } from "../lib/downloads";
 import { DownloadCourseContext } from "../lib/download_context";
 import PageTaskLists from "../components/page_task_lists";
 import { enqueueTask } from "../lib/task_runtime";
+import { taskManager } from "../lib/task_manager";
 import { createCloudUploadTask } from "../lib/upload_tasks";
 import { useLegacyTasks, useTasks } from "../lib/task_hooks";
-import { isTaskActive } from "../lib/task_manager";
 import { enqueuePDFMerge } from "../lib/pdf_tasks";
 import TaskItem from "../components/task_item";
 import { invoke } from "@tauri-apps/api/core";
-import ArrowDropDownRoundedIcon from "@mui/icons-material/ArrowDropDownRounded";
+import { save } from "@tauri-apps/plugin-dialog";
+import { open as openExternal } from "@tauri-apps/plugin-shell";
+import FileSyncDialog from "../components/file_sync_dialog";
+import JBoxUploadDialog, { type JBoxUploadConfirmation } from "../components/jbox_upload_dialog";
+import { WorkspaceHero } from "../components/workspace_hero";
+import { joinCloudPath, safeFileSegment, type GlobalSyncSelection, type LocalFileStatus, type ScopedFile, type SyncSelection, type SyncPlanSelection, type CloudConflictStrategy, type SyncTargets } from "../lib/file_sync";
+import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
+import CloudDoneRoundedIcon from "@mui/icons-material/CloudDoneRounded";
+import CloudRoundedIcon from "@mui/icons-material/CloudRounded";
+import CloudSyncRoundedIcon from "@mui/icons-material/CloudSyncRounded";
 import DescriptionRoundedIcon from "@mui/icons-material/DescriptionRounded";
 import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
+import EditRoundedIcon from "@mui/icons-material/EditRounded";
+import ErrorRoundedIcon from "@mui/icons-material/ErrorRounded";
 import FolderOpenRoundedIcon from "@mui/icons-material/FolderOpenRounded";
-import OpenInNewRoundedIcon from "@mui/icons-material/OpenInNewRounded";
-import PictureAsPdfRoundedIcon from "@mui/icons-material/PictureAsPdfRounded";
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
+import SyncRoundedIcon from "@mui/icons-material/SyncRounded";
+import UpdateRoundedIcon from "@mui/icons-material/UpdateRounded";
 import UploadFileRoundedIcon from "@mui/icons-material/UploadFileRounded";
 import {
   Alert,
@@ -24,19 +35,10 @@ import {
   Card,
   CardContent,
   Checkbox,
-  Dialog,
-  DialogActions,
-  DialogContent,
-  DialogContentText,
-  DialogTitle,
   FormControlLabel,
   IconButton,
   InputAdornment,
   Link as MuiLink,
-  ListItemIcon,
-  ListItemText,
-  Menu,
-  MenuItem,
   Skeleton,
   Stack,
   Table,
@@ -47,6 +49,7 @@ import {
   TableRow,
   TableSortLabel,
   TextField,
+  Tooltip,
   ToggleButton,
   ToggleButtonGroup,
   Typography,
@@ -55,8 +58,8 @@ import { alpha, useTheme } from "@mui/material/styles";
 import { useInRouterContext, useSearchParams } from "react-router-dom";
 import {
   lazy,
-  MouseEvent as ReactMouseEvent,
   Suspense,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -66,7 +69,6 @@ import {
 import BasicLayout from "../components/layout";
 import CanvasAgentDock, { CanvasAgentReferenceButton } from "../components/canvas_agent_dock";
 import { useCanvasAgentDock } from "../lib/use_canvas_agent_dock";
-import { WorkspaceHero } from "../components/workspace_hero";
 import CourseSelect from "../components/course_select";
 import FileDownloadTable from "../components/file_download_table";
 import FileOrderSelectModal from "../components/file_order_select_modal";
@@ -75,6 +77,7 @@ import { useReferenceLocation } from "../lib/agent_reference_location";
 import { positiveReferenceId } from "../lib/agent_references";
 import {
   useBaseURL,
+  useConfigSelector,
   useCourses,
   useExternalFiles,
   usePreview,
@@ -87,7 +90,7 @@ import {
 } from "../lib/file_conversion";
 import type { FileOutputFormat } from "../lib/file_conversion";
 import {
-  Course,
+  type Course,
   Entry,
   File,
   FileDownloadTask,
@@ -106,19 +109,22 @@ import {
 import type { FileSummaryReference } from "../lib/agent_summaries";
 import { surfaceCardSx } from "../lib/styles";
 
-interface FileActionMenuState {
-  action: "download" | "upload";
-  anchorEl: HTMLElement;
-  files: File[];
-}
+const syncStatusButtonSx = {
+  width: 24,
+  height: 24,
+  p: 0,
+  "& .MuiSvgIcon-root": { fontSize: 16 },
+} as const;
 
 type FileSortKey = "size" | "modified";
 type FileSort = { key: FileSortKey; direction: "asc" | "desc" };
 
 const fileSortColumns = [
-  { key: "size", label: "文件大小", width: 118 },
-  { key: "modified", label: "修改日期", width: 154 },
+  { key: "size", label: "文件大小", width: 100 },
+  { key: "modified", label: "修改日期", width: 186 },
 ] as const;
+
+const fileMetadataCellSx = { color: "text.secondary", whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" };
 
 const entryLinkSx = {
   fontWeight: 600,
@@ -158,6 +164,41 @@ type SnackSeverity = "success" | "info" | "warning" | "error";
 
 const COURSE_FILES = "course files";
 const MY_FILES = "my files";
+const JBOX_URL = "https://pan.sjtu.edu.cn/web/desktop/personalSpace";
+const localIndicators = {
+  synced: { health: "已同步", Icon: CheckCircleRoundedIcon, color: "success" },
+  remote_updated: { health: "有更新", Icon: UpdateRoundedIcon, color: "warning" },
+  local_modified: { health: "已修改", Icon: EditRoundedIcon, color: "warning" },
+  conflict: { health: "冲突", Icon: ErrorRoundedIcon, color: "error" },
+} as const;
+
+const syncFormatNames = { original: "原文件", pdf: "PDF 版" } as const;
+
+function SyncStatusTooltip({ file, label, formats, primaryFormat, legacy }: {
+  file: File;
+  label: string;
+  formats?: { format: FileOutputFormat; health: string }[];
+  primaryFormat?: FileOutputFormat | null;
+  legacy?: boolean;
+}) {
+  let summary = label;
+  let open = "单击打开";
+  if (canConvertFileToPdf(file) || primaryFormat === "pdf" || formats?.some(({ format }) => format === "pdf")) {
+    const primary = primaryFormat ?? formats?.[0]?.format ?? "original";
+    const versions = formats?.length ? formats : [{ format: primary }];
+    if (formats?.length === 2 && formats[0].health !== formats[1].health) {
+      summary = formats.map(({ format, health }) => syncFormatNames[format] + health).join(" · ");
+    } else {
+      summary += " · " + versions.map(({ format }) => syncFormatNames[format]).join("、");
+    }
+    open += primary === "pdf" ? " PDF" : "原文件";
+  }
+  return <>
+    <div>{summary}{legacy ? "（旧目录）" : ""}</div>
+    <div>{open} · Ctrl+单击打开目录</div>
+  </>;
+}
+
 const EXPLAINABLE_FILE_EXTS = [".pdf", ".docx"];
 const fileActionSx = {
   minWidth: { xs: 28, xl: 0 }, px: { xs: 0.25, xl: 1 }, whiteSpace: "nowrap",
@@ -236,12 +277,19 @@ export default function FilesPage() {
   const [loadingEntries, setLoadingEntries] = useState(false);
   const operating = loadingFolders || loadingEntries;
   const [currentFolderId, setCurrentFolderId] = useState(0);
-  const [syncCourse, setSyncCourse] = useState<Course>();
+  const [syncDialog, setSyncDialog] = useState<{ folder?: string; selection?: SyncPlanSelection } | null>(null);
+  const [uploadDialog, setUploadDialog] = useState<File | null>(null);
+  const [targetState, setTargetState] = useState<{ scope: string; value: SyncTargets }>();
+  const [selectedFolderIds, setSelectedFolderIds] = useState<number[]>([]);
+  const [searchTree, setSearchTree] = useState(false);
+  const [tree, setTree] = useState<{ scope: string; files: ScopedFile[] }>();
+  const [loadingTree, setLoadingTree] = useState(false);
+  const [treeError, setTreeError] = useState("");
+  const [localStatuses, setLocalStatuses] = useState(new Map<string, LocalFileStatus>());
+  const [openingCloudFiles, setOpeningCloudFiles] = useState(() => new Set<string>());
   const [keyword, setKeyword] = useState<string>("");
   const [openFileOrderSelectModal, setOpenFileOrderSelectModal] =
     useState<boolean>(false);
-  const [fileActionMenu, setFileActionMenu] =
-    useState<FileActionMenuState | null>(null);
   const [messageApi] = useAppMessage();
   const courses = useCourses();
   const selectedDownloadCourse = section === COURSE_FILES ? courses.data.find((course) => course.id === selectedCourseId) : undefined;
@@ -252,15 +300,21 @@ export default function FilesPage() {
     ...(file.external_type === "File" && { moduleItem: true }),
   });
   const downloadCourse = selectedDownloadCourse ? downloadCourseContext(selectedDownloadCourse) : undefined;
+  const getSyncedSource = useCallback((file: File) => {
+    const formats = localStatuses.get(file.id + ":" + file.uuid)?.localFormats;
+    const original = formats?.find(({ format, status, previewCached }) => format === "original" && status === "synced" && previewCached);
+    const pdf = formats?.find(({ format, status, previewCached }) => format === "pdf" && status === "synced" && previewCached);
+    const cached = /\.(doc|ppt)$/i.test(file.display_name) ? pdf ?? original : original ?? pdf;
+    return cached && { course: selectedDownloadCourse, format: cached.format };
+  }, [localStatuses, selectedDownloadCourse]);
   const { previewer, onHoverEntry, onLeaveEntry, setPreviewEntry, setEntries } =
-    usePreview();
+    usePreview(undefined, undefined, true, getSyncedSource);
   const tasks = useTasks();
-  const mergeTasks = tasks.filter((task) => task.kind === "pdf-merge" || task.kind === "pdf-save");
-  const isSyncing = (courseId: number) => tasks.some((task) =>
-    task.kind === "sync" && task.id.startsWith(`sync:${courseId}:`) && isTaskActive(task));
-  const courseSyncing = selectedDownloadCourse ? isSyncing(selectedDownloadCourse.id) : false;
+  const fileTasks = tasks.filter((task) => task.source === "files");
+  const standaloneTasks = fileTasks.filter((task) => task.kind === "sync" || task.kind === "pdf-merge" || task.kind === "pdf-save");
   const baseURL = useBaseURL();
-  const externalFiles = useExternalFiles(showExternal ? selectedCourseId : -1);
+  const savePath = useConfigSelector((state) => state.config.data?.save_path);
+  const externalFiles = useExternalFiles(section === COURSE_FILES && showExternal ? selectedCourseId : -1);
 
   const notify = (message: string, severity: SnackSeverity = "info") => {
     if (severity === "success") {
@@ -306,7 +360,13 @@ export default function FilesPage() {
   const courseForFolders = selectedDownloadCourse?.id;
   useEffect(() => {
     setSelectedFiles([]);
-    setFileActionMenu(null);
+    setSelectedFolderIds([]);
+    setSyncDialog(null);
+    setUploadDialog(null);
+    setTree(undefined);
+    setTreeError("");
+    setLoadingTree(false);
+    setLocalStatuses(new Map());
     setAllFolders([]);
     setFiles([]);
     setFolders([]);
@@ -323,7 +383,7 @@ export default function FilesPage() {
     void request.then((nextFolders) => {
       if (!active) return;
       const root = nextFolders.find((folder) => folder.parent_folder_id == null && folder.name === section)
-        ?? nextFolders.find((folder) => folder.name === section);
+        ?? nextFolders.find((folder) => folder.parent_folder_id == null);
       if (root) {
         setAllFolders(nextFolders);
         setLoadingEntries(true);
@@ -340,7 +400,7 @@ export default function FilesPage() {
   const handleFolderOpen = (folderId: number) => {
     if (folderId === currentFolderId) return;
     setSelectedFiles([]);
-    setFileActionMenu(null);
+    setSelectedFolderIds([]);
     setFiles([]);
     setFolders([]);
     setLoadingEntries(true);
@@ -360,113 +420,286 @@ export default function FilesPage() {
     return path.reverse();
   }, [allFolders, currentFolderId]);
 
-  const getFolderPath = (file: File) => {
-    if (file.external_type) {
-      return allFolders
-        .find((folder) => folder.name === section)
-        ?.full_name.slice(section.length + 1);
-    }
-    return allFolders
-      .find((folder) => folder.id === file.folder_id)
-      ?.full_name.slice(section.length + 1);
-  };
 
-  const handleConfirmSync = () => {
-    const course = syncCourse;
-    setSyncCourse(undefined);
-    if (!course || isSyncing(course.id)) return;
-    enqueueTask({
-      id: `sync:${course.id}:${crypto.randomUUID()}`, name: `${course.name} · 同步检查`,
-      source: "files", kind: "sync", context: course.name,
-      locks: [`sync:${course.id}`], stage: "正在检查文件差异",
-      run: async ({ update }) => {
-        const filesToSync = await invoke<File[]>("sync_course_files", { course });
-        filesToSync.forEach((file) => handleAddDownloadFileTask(file, "original", course));
-        update({ log: filesToSync.length ? `已创建 ${filesToSync.length} 个文件下载任务。请查看对应下载任务的进度。` : "文件已同步，无需下载。" });
-        notify(filesToSync.length ? `共 ${filesToSync.length} 个文件需要下载，已加入队列。` : "已同步，无需下载。", "success");
-      },
-    });
-  };
+  const relativeFolders = useMemo(() => {
+    const byId = new Map(allFolders.map((folder) => [folder.id, folder]));
+    return new Map(allFolders.map((folder) => {
+      const parts: string[] = [];
+      const seen = new Set<number>();
+      let item: Folder | undefined = folder;
+      while (item && item.parent_folder_id != null && !seen.has(item.id)) {
+        seen.add(item.id);
+        parts.unshift(safeFileSegment(item.name));
+        item = byId.get(item.parent_folder_id);
+      }
+      return [folder.id, parts.join("/")] as const;
+    }));
+  }, [allFolders]);
+  const currentRelative = relativeFolders.get(currentFolderId) ?? "";
+  const scopeKey = selectedDownloadCourse ? "course:" + selectedDownloadCourse.id : section;
+  const validScope = section === MY_FILES || !!selectedDownloadCourse;
+  const needsTree = validScope && (searchTree || selectedFolderIds.length > 0);
+  const targets = targetState?.scope === scopeKey ? targetState.value : undefined;
 
-  const handleAddDownloadFileTask = (
-    file: File,
-    outputFormat: FileOutputFormat = "original",
-    course = selectedDownloadCourse,
-  ) => {
-    const folderPath = getFolderPath(file) ?? "";
-    const output = getOutputFile(file, outputFormat);
-    const scope = course ? `course:${course.id}` : "my";
-    const id = `files:${scope}:${file.uuid}:${outputFormat}`;
-    const name = output.display_name;
-    enqueueTask({
-      id, name, source: "files", kind: outputFormat === "pdf" ? "conversion" : "file",
-      context: course?.name ?? "我的 Canvas 文件",
-      outputPath: `${course?.name ?? "我的Canvas文件"}/${folderPath}/${name}`,
-      locks: [`output:${scope}:${folderPath}:${name}`],
-      event: outputFormat === "original" ? { channel: "download://progress", id: file.uuid } : undefined,
-      stage: outputFormat === "pdf" ? "正在转换 PDF" : "正在下载",
-      data: { file, outputFormat },
-      run: () => invoke(course
-        ? outputFormat === "pdf" ? "download_course_file_as_pdf" : "download_course_file"
-        : outputFormat === "pdf" ? "download_my_file_as_pdf" : "download_my_file",
-        course ? { file, course, folderPath } : { file, folderPath }),
-      open: () => invoke(course ? "open_course_file" : "open_my_file",
-        course ? { name, course, folderPath } : { name, folderPath }),
-    });
-  };
+  useEffect(() => {
+    if (!validScope) return;
+    let active = true;
+    void invoke<SyncTargets>("get_file_sync_targets", { course: selectedDownloadCourse }).then((value) => {
+      if (active && value?.settings) setTargetState({ scope: scopeKey, value });
+    }).catch((error) => { if (active) consoleLog(LOG_LEVEL_ERROR, error); });
+    return () => { active = false; };
+  }, [scopeKey, validScope, selectedDownloadCourse]);
 
-  const handleUploadFile = (
-    file: File,
-    outputFormat: FileOutputFormat = "original"
-  ) => {
-    if (section === COURSE_FILES && !selectedDownloadCourse) return;
-    const subDir = folderPath[folderPath.length - 1]?.full_name.slice(section.length) ?? "";
-    const saveDir = `${selectedDownloadCourse?.name ?? "我的Canvas文件"}${subDir}`;
-    enqueueTask(createCloudUploadTask(file, outputFormat, saveDir,
-      selectedDownloadCourse?.name ?? "我的 Canvas 文件"));
-  };
+  useEffect(() => {
+    if (!needsTree) return;
+    let active = true;
+    setLoadingTree(true);
+    setTreeError("");
+    void invoke<ScopedFile[]>("list_scope_files", { courseId: selectedDownloadCourse?.id }).then((value) => {
+      if (active) setTree({ scope: scopeKey, files: value.map((entry) => ({ ...entry, file: { ...entry.file, key: entry.file.uuid } })) });
+    }).catch((reason) => { if (active) setTreeError(String(reason)); })
+      .finally(() => { if (active) setLoadingTree(false); });
+    return () => { active = false; };
+  }, [needsTree, scopeKey, selectedDownloadCourse?.id]);
 
-  const openFileActionMenu = (
-    event: ReactMouseEvent<HTMLElement>,
-    files: File[],
-    action: FileActionMenuState["action"]
-  ) => {
-    setFileActionMenu({ action, anchorEl: event.currentTarget, files });
-  };
-
-  const pdfActionFiles = fileActionMenu?.files.filter(canConvertFileToPdf) ?? [];
-
-  const runFileAction = (outputFormat: FileOutputFormat) => {
-    if (!fileActionMenu) {
-      return;
-    }
-    const { action, files } = fileActionMenu;
-    setFileActionMenu(null);
-    const run = action === "download" ? handleAddDownloadFileTask : handleUploadFile;
-    for (const file of outputFormat === "pdf" ? pdfActionFiles : files) {
-      run(file, outputFormat);
-    }
-  };
-
-  const supportedMergeFiles = useMemo(() =>
-    selectedFiles.filter((file) => isMergableFileType(file.display_name)), [selectedFiles]);
+  const treeFiles = tree?.scope === scopeKey ? tree.files : undefined;
+  const treeFoldersByFile = useMemo(() => new Map(treeFiles?.map(({ file, relativeFolder }) => [file.uuid, relativeFolder])), [treeFiles]);
+  function relativeFolder(file: File) {
+    return file.external_type ? "" : treeFoldersByFile.get(file.uuid) ?? relativeFolders.get(file.folder_id) ?? "";
+  }
 
   const filteredEntries = useMemo(() => {
-    const entries: Entry[] = [...folders, ...files, ...externalFiles.data].filter((entry) =>
-      entryName(entry).includes(keyword) && (!isFile(entry) || !downloadableOnly || entry.url)
+    const query = keyword.trim().toLowerCase();
+    const searchable = searchTree && treeFiles ? treeFiles.map(({ file }) => file) : files;
+    const entries: Entry[] = [...folders, ...searchable, ...externalFiles.data].filter((entry) =>
+      entryName(entry).toLowerCase().includes(query) && (!isFile(entry) || !downloadableOnly || entry.url)
     );
     if (sort) entries.sort((a, b) => compareEntries(a, b, sort));
     return entries;
-  }, [folders, files, externalFiles.data, keyword, downloadableOnly, sort]);
+  }, [folders, files, externalFiles.data, keyword, downloadableOnly, sort, searchTree, treeFiles]);
 
   const visibleFiles = useMemo(() => filteredEntries.filter(isFile), [filteredEntries]);
   useEffect(() => { setEntries(visibleFiles); }, [visibleFiles, setEntries]);
 
+  const completed = fileTasks.filter((task) => task.finishedAt).map((task) => task.id + ":" + task.finishedAt).join("|");
+  useEffect(() => {
+    if (!validScope || !visibleFiles.length) return;
+    let active = true;
+    const scoped = visibleFiles.map((file) => ({
+      file, relativeFolder: file.external_type ? "" : treeFoldersByFile.get(file.uuid) ?? relativeFolders.get(file.folder_id) ?? "",
+    }));
+    void invoke<LocalFileStatus[]>("inspect_files_local_status", { course: selectedDownloadCourse, files: scoped }).then((next) => {
+      if (active) setLocalStatuses(new Map(next.map((item) => [item.id + ":" + item.uuid, item])));
+    }).catch((error) => { if (active) consoleLog(LOG_LEVEL_ERROR, error); });
+    return () => { active = false; };
+  }, [validScope, selectedDownloadCourse, visibleFiles, treeFoldersByFile, relativeFolders, targets?.localDir, targets?.cloudDir, completed]);
+
+  function localStatus(file: File) {
+    return localStatuses.get(file.id + ":" + file.uuid);
+  }
+
+  async function changeCloudStrategy(cloudConflictStrategy: Exclude<CloudConflictStrategy, "ask">) {
+    if (!targets) return;
+    const value = await invoke<SyncTargets>("set_file_sync_targets", {
+      course: selectedDownloadCourse, account: targets.account, settings: { cloudConflictStrategy },
+    });
+    setTargetState((previous) => previous?.scope === scopeKey ? { scope: scopeKey, value } : previous);
+  }
+
+  function reportError(error: unknown) {
+    notify(String(error), "error");
+  }
+
+  function openDirectory(folder = currentRelative, targetDir?: string) {
+    void invoke("open_sync_target_dir", {
+      course: selectedDownloadCourse, folderPath: folder, ...(targetDir && { targetDir }),
+    }).catch(reportError);
+  }
+
+  function fileLink(file: File) {
+    if (file.external_type) return file.canvas_url || file.url;
+    if (!baseURL.data) return undefined;
+    if (section === MY_FILES) return baseURL.data + "/files/" + file.id;
+    if (selectedDownloadCourse) return baseURL.data + "/courses/" + selectedDownloadCourse.id + "/files?preview=" + file.id;
+  }
+
+  function cloudFilePath(file: File) {
+    return localStatus(file)?.cloudPath ?? joinCloudPath(targets?.cloudDir ?? "", relativeFolder(file), file.display_name);
+  }
+
+  function cloudParentDir(file: File) {
+    const path = cloudFilePath(file);
+    return path.slice(0, Math.max(0, path.lastIndexOf("/")));
+  }
+
+  async function openCloudFolder(path: string, fallbackToAncestor = false) {
+    const url = await invoke<string>("get_jbox_folder_open_url", { path, fallbackToAncestor }).catch((error) => {
+      if (fallbackToAncestor) return JBOX_URL;
+      throw error;
+    });
+    await openExternal(url);
+  }
+
+  async function openCloudFile(file: File) {
+    if (openingCloudFiles.has(file.key)) return;
+    setOpeningCloudFiles((previous) => new Set(previous).add(file.key));
+    try {
+      const url = await invoke<string>("get_jbox_file_open_url", { path: cloudFilePath(file) });
+      await openExternal(url);
+    } catch (error) {
+      reportError(error);
+    } finally {
+      setOpeningCloudFiles((previous) => {
+        const next = new Set(previous);
+        next.delete(file.key);
+        return next;
+      });
+    }
+  }
+
+  function openLocal(file: File, folder = false) {
+    const path = localStatus(file)?.path;
+    if (path) void invoke(folder ? "reveal_local_path" : "open_local_path", { path }).catch(reportError);
+  }
+
+  function enqueueDownload(
+    file: File, outputFormat: FileOutputFormat = "original", folder = relativeFolder(file),
+    options: { targetDir?: string; overrideName?: string; savePath?: string; keepBoth?: boolean; sync?: boolean; legacyPath?: string | null } = {},
+    syncScope?: { course?: Course; account: string },
+  ) {
+    const { sync, legacyPath, ...destination } = options;
+    const course = syncScope ? syncScope.course : selectedDownloadCourse;
+    const account = syncScope?.account ?? targets?.account;
+    const scope = course ? "course:" + course.id : "my";
+    const name = destination.overrideName ?? getOutputFile(file, outputFormat).display_name;
+    const root = destination.targetDir ?? targets?.localDir;
+    const path = destination.savePath ?? legacyPath ?? joinCloudPath(root ?? scope, folder, safeFileSegment(name));
+    const outputLock = "file-output:" + path.replace(/\\/g, "/").replace(/\/+/g, "/").toLowerCase();
+    const command = "download_" + (course ? "course" : "my") + "_file" + (outputFormat === "pdf" ? "_as_pdf" : "");
+    const id = enqueueTask({
+      id: JSON.stringify(["download", account, scope, file.uuid, outputFormat, path, destination.keepBoth]),
+      name, source: "files", kind: sync ? "sync" : outputFormat === "pdf" ? "conversion" : "file",
+      context: course?.name ?? "我的 Canvas 文件", outputPath: path,
+      locks: [outputLock, ...(outputFormat === "pdf" ? ["office-pdf-convert"] : [])],
+      event: outputFormat === "original" ? { channel: "download://progress", id: file.uuid } : undefined,
+      stage: outputFormat === "pdf" ? "正在转换 PDF" : "正在下载",
+      data: { file, outputFormat },
+      run: async ({ setOpen, update }) => {
+        const saved = await invoke<string>(command, {
+          file, ...(course && { course }), folderPath: folder, account, ...destination,
+          ...(root && { targetDir: root }),
+        });
+        if (typeof saved === "string") update({ outputPath: saved });
+        setOpen(() => invoke("open_local_path", { path: saved }));
+      },
+    });
+    return [id];
+  }
+
+  function enqueueUpload(file: File, outputFormat: FileOutputFormat = "original", options: {
+    root?: string; folder?: string; strategy?: "overwrite" | "rename" | "ask"; overrideName?: string; sync?: boolean;
+  } = {}, syncScope?: { course?: Course; account: string }) {
+    const rootDir = options.root ?? targets?.cloudDir;
+    const account = syncScope?.account ?? targets?.account;
+    if (rootDir === undefined || account === undefined) return [];
+    const course = syncScope ? syncScope.course : selectedDownloadCourse;
+    const folder = options.folder ?? relativeFolder(file);
+    const syncRecord = { course, rootDir, relativeFolder: folder, account };
+    const id = enqueueTask(createCloudUploadTask(file, outputFormat, joinCloudPath(rootDir, folder), course?.name ?? "我的 Canvas 文件", {
+      conflictStrategy: options.strategy ?? targets?.settings.cloudConflictStrategy, syncRecord, overrideName: options.overrideName, sync: options.sync,
+    }));
+    return [id];
+  }
+
+  function queueSync(selection: SyncSelection, scope: { course?: Course; account: string }) {
+    const ids = selection.items.flatMap(({ item, resolution }) => {
+      if (selection.target === "local") {
+        return enqueueDownload(item.file, item.outputFormat, item.relativeFolder, {
+          targetDir: selection.targetDir, overrideName: item.outputName, keepBoth: resolution === "keep", legacyPath: item.legacyPath, sync: true,
+        }, scope);
+      }
+      return enqueueUpload(item.file, item.outputFormat, {
+        root: selection.targetDir, folder: item.relativeFolder, strategy: resolution === "keep" ? "rename" : "overwrite",
+        overrideName: item.outputName, sync: true,
+      }, scope);
+    });
+    if (selection.removed.length) {
+      ids.push(enqueueTask({
+        id: "sync-delete:" + crypto.randomUUID(), name: "删除 " + selection.removed.length + " 个本地文件",
+        kind: "sync", source: "files", locks: ["local-file-sync"], stage: "正在核对并删除文件",
+        run: () => invoke("delete_sync_local_files", { ...scope, files: selection.removed }),
+      }));
+    }
+    return ids;
+  }
+
+  function startSync(scopes: GlobalSyncSelection[], account: string) {
+    return scopes.flatMap(({ course, selection }) => queueSync(selection, { course, account }));
+  }
+
+  const selectedFolderPaths = useMemo(() =>
+    selectedFolderIds.flatMap((id) => relativeFolders.get(id) ?? []), [selectedFolderIds, relativeFolders]);
+  const batchFiles = useMemo(() => {
+    if (!selectedFolderPaths.length || !treeFiles) return selectedFiles;
+    const selected = new Map(selectedFiles.map((file) => [file.uuid, file]));
+    for (const { file, relativeFolder } of treeFiles) {
+      if (selectedFolderPaths.some((prefix) => !prefix || relativeFolder === prefix || relativeFolder.startsWith(prefix + "/"))) selected.set(file.uuid, file);
+    }
+    return [...selected.values()];
+  }, [selectedFiles, selectedFolderPaths, treeFiles]);
+  const supportedMergeFiles = useMemo(() => batchFiles.filter((file) => file.url && isMergableFileType(file.display_name)), [batchFiles]);
   const selectedKeys = new Set(selectedFiles.map((file) => file.key));
   const visibleKeys = new Set(visibleFiles.map((file) => file.key));
   const selectedVisibleCount = visibleFiles.filter((file) => selectedKeys.has(file.key)).length;
   const hiddenSelected = selectedFiles.length - selectedVisibleCount;
-  const transferableFiles = selectedFiles.filter((file) => file.url);
+  const batchBusy = selectedFolderIds.length > 0 && !treeFiles;
+
+  async function prepareDefaultLocalDir(folder: string) {
+    const fallback = targets?.localDir ? joinCloudPath(targets.localDir, folder) : undefined;
+    try {
+      const prepared = await invoke<string>("prepare_sync_target_dir", {
+        course: selectedDownloadCourse,
+        folderPath: folder,
+      });
+      return typeof prepared === "string" && prepared.length > 0 ? prepared : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  async function promptDownloadFile(file: File) {
+    const folder = relativeFolder(file);
+    const dir = await prepareDefaultLocalDir(folder);
+    const outputName = safeFileSegment(
+      file.display_name || file.filename,
+    );
+    const sep = dir?.includes("\\") ? "\\" : "/";
+    const defaultPath = dir ? `${dir.replace(/[/\\]+$/, "")}${sep}${outputName}` : outputName;
+    const convertible = canConvertFileToPdf(file);
+    const extension = outputName.match(/\.([a-z0-9]+)$/i)?.[1].toLowerCase();
+    const filters = [];
+    if (extension) {
+      filters.push({ name: extension.toUpperCase() + " 文件", extensions: [extension] });
+      if (convertible) filters.push({ name: "PDF 文档（转换后下载）", extensions: ["pdf"] });
+    }
+    filters.push({ name: "所有文件", extensions: ["*"] });
+    const savePath = await save({ defaultPath, filters });
+    if (!savePath) return;
+    const format = convertible && /\.pdf$/i.test(savePath) ? "pdf" : "original";
+    enqueueDownload(file, format, folder, { savePath });
+  }
+
+  function confirmCloudUpload(result: JBoxUploadConfirmation) {
+    if (!uploadDialog || !targets) return;
+    const file = uploadDialog;
+    setUploadDialog(null);
+    const format = result.outputFormat === "pdf" && canConvertFileToPdf(file) ? "pdf" : "original";
+    enqueueUpload(file, format, {
+      root: result.customDir ? result.targetDir : targets.cloudDir,
+      folder: result.customDir ? "" : relativeFolder(file),
+      strategy: result.strategy,
+    });
+  }
 
   return (
     <BasicLayout><CanvasAgentDock {...agentDock} courses={courses.data}
@@ -476,21 +709,23 @@ export default function FilesPage() {
         {inRouter && <FileReferenceRoute />}
       </DownloadCourseContext.Provider>
 
-      <Dialog open={!!syncCourse} onClose={() => setSyncCourse(undefined)} fullWidth maxWidth="xs">
-        <DialogTitle>同步课程文件</DialogTitle>
-        <DialogContent>
-          <Stack spacing={1}>
-            <Typography fontWeight={600} sx={{ overflowWrap: "anywhere" }}>{syncCourse?.name}</Typography>
-            <DialogContentText>
-              将检查整门课程的 Canvas 文件（包括所有子目录），并把本地缺少的文件加入下载队列。本次同步可能下载大量文件。
-            </DialogContentText>
-          </Stack>
-        </DialogContent>
-        <DialogActions>
-          <Button autoFocus onClick={() => setSyncCourse(undefined)}>取消</Button>
-          <Button variant="contained" onClick={handleConfirmSync}>确认同步</Button>
-        </DialogActions>
-      </Dialog>
+      {syncDialog && (
+        <FileSyncDialog course={selectedDownloadCourse} courses={courses.data} validScope={validScope}
+          currentFolder={currentRelative} initialFolder={syncDialog.folder} selection={syncDialog.selection} targets={targets} savePath={savePath}
+          changeCloudStrategy={changeCloudStrategy} close={() => setSyncDialog(null)} start={startSync}
+          openLocalDir={(root, folder) => openDirectory(folder, root)}
+          openCloudDir={(root, folder) => void openCloudFolder(joinCloudPath(root, folder), true).catch(reportError)} />
+      )}
+      {uploadDialog && targets && (
+        <JBoxUploadDialog
+          files={[uploadDialog]}
+          batch={false}
+          defaultDir={joinCloudPath(targets.cloudDir, relativeFolder(uploadDialog))}
+          defaultStrategy={targets.settings.cloudConflictStrategy}
+          close={() => setUploadDialog(null)}
+          confirm={confirmCloudUpload}
+        />
+      )}
 
       <FileOrderSelectModal
         open={openFileOrderSelectModal}
@@ -502,64 +737,32 @@ export default function FilesPage() {
         files={supportedMergeFiles}
       />
 
-      <Menu
-        anchorEl={fileActionMenu?.anchorEl}
-        open={Boolean(fileActionMenu)}
-        onClose={() => setFileActionMenu(null)}
-        anchorOrigin={{ vertical: "bottom", horizontal: "right" }}
-        transformOrigin={{ vertical: "top", horizontal: "right" }}
-      >
-        <MenuItem onClick={() => runFileAction("original")}>
-          <ListItemIcon>
-            <DescriptionRoundedIcon fontSize="small" />
-          </ListItemIcon>
-          <ListItemText
-            primary={
-              fileActionMenu?.action === "upload" ? "上传原文件" : "下载原文件"
-            }
-          />
-        </MenuItem>
-        <MenuItem
-          disabled={pdfActionFiles.length === 0}
-          onClick={() => runFileAction("pdf")}
-        >
-          <ListItemIcon>
-            <PictureAsPdfRoundedIcon fontSize="small" />
-          </ListItemIcon>
-          <ListItemText
-            primary={
-              fileActionMenu?.action === "upload"
-                ? "转换为 PDF 后上传"
-                : "转换为 PDF 后下载"
-            }
-            secondary={
-              fileActionMenu && pdfActionFiles.length < fileActionMenu.files.length
-                ? pdfActionFiles.length
-                  ? `仅处理 ${pdfActionFiles.length} 个支持转换的文件`
-                  : "仅支持 Word 和 PowerPoint 文件"
-                : undefined
-            }
-          />
-        </MenuItem>
-      </Menu>
-
       <Stack spacing={2} sx={{ width: "100%" }}>
         <WorkspaceHero
           chipLabel="文件管理"
           chipIcon={<FolderOpenRoundedIcon />}
-          title="文件浏览与下载"
-          description="按目录浏览和预览 Canvas 文件，批量下载或上传云盘。"
-          aside={
-            <Stack spacing={1} alignItems={{ xs: "stretch", sm: "flex-start", lg: "flex-end" }}
-              sx={{ width: { xs: "100%", lg: 440 } }}>
+          title="文件浏览与同步"
+          description="按目录浏览和预览 Canvas 文件，下载、上传或同步到本地目录与交大云盘。"
+          aside={section === COURSE_FILES && (
+            <Box sx={{ width: { xs: "100%", lg: 440 } }}>
+              <CourseSelect
+                onChange={setSelectedCourseId}
+                disabled={operating}
+                courses={courses.data}
+                value={selectedCourseId > 0 ? selectedCourseId : undefined}
+              />
+            </Box>
+          )}
+          footer={
+            <Stack role="group" aria-label="文件目录与同步" direction="row" alignItems="center" flexWrap="wrap" gap={1}>
               <ToggleButtonGroup
                 exclusive value={section} aria-label="文件来源" size="small" disabled={operating}
                 onChange={(_, value: typeof section | null) => { if (value) setSection(value); }}
                 sx={{
-                  alignSelf: { xs: "stretch", sm: "auto" }, p: 0.375, gap: 0.25,
+                  p: 0.375, gap: 0.25, flexShrink: 0,
                   border: "1px solid", borderColor: "divider", borderRadius: "12px", bgcolor: "action.hover",
                   "& .MuiToggleButtonGroup-grouped.MuiToggleButton-root": {
-                    flex: { xs: 1, sm: "initial" }, m: 0, border: 0, borderRadius: "8px",
+                    m: 0, border: 0, borderRadius: "8px", whiteSpace: "nowrap",
                     px: 1.5, py: 0.375, minHeight: 30, textTransform: "none", color: "text.secondary",
                     "&.Mui-selected": { color: "primary.main", bgcolor: "background.paper", fontWeight: 600, boxShadow: 1 },
                   },
@@ -568,14 +771,23 @@ export default function FilesPage() {
                 <ToggleButton value={COURSE_FILES}>课程文件</ToggleButton>
                 <ToggleButton value={MY_FILES}>我的文件</ToggleButton>
               </ToggleButtonGroup>
-              {section === COURSE_FILES && (
-                <CourseSelect
-                  onChange={setSelectedCourseId}
-                  disabled={operating}
-                  courses={courses.data}
-                  value={selectedCourseId > 0 ? selectedCourseId : undefined}
-                />
-              )}
+              <Stack direction="row" flexWrap="wrap" gap={0.75} sx={{ ml: "auto" }}>
+                <Tooltip describeChild title={targets?.localDir ?? ""}>
+                  <span>
+                    <Button color="inherit" size="small" startIcon={<FolderOpenRoundedIcon />} disabled={!targets}
+                      onClick={() => openDirectory("")}>打开本地目录</Button>
+                  </span>
+                </Tooltip>
+                <Tooltip describeChild title={targets ? "交大云盘 / " + targets.cloudDir : "交大云盘个人空间"}>
+                  <Button color="inherit" size="small" startIcon={<CloudRoundedIcon />}
+                    onClick={() => {
+                      const opening = targets ? openCloudFolder(targets.cloudDir, true) : openExternal(JBOX_URL);
+                      void opening.catch(reportError);
+                    }}>打开云盘</Button>
+                </Tooltip>
+                <Button variant="contained" size="small" startIcon={<SyncRoundedIcon />}
+                  onClick={() => setSyncDialog({})}>同步</Button>
+              </Stack>
             </Stack>
           }
         />
@@ -597,6 +809,9 @@ export default function FilesPage() {
                   }}
                 />
                 <Stack direction="row" gap={1.25} flexWrap="wrap" sx={{ flexShrink: 0 }}>
+                  <FormControlLabel sx={{ m: 0 }} label="搜索全部子目录"
+                    control={<Checkbox size="small" checked={searchTree} disabled={!validScope}
+                      onChange={(_, value) => { setSearchTree(value); if (!value) setLoadingTree(false); }} />} />
                   <FormControlLabel
                     sx={{ m: 0 }}
                     control={<Checkbox size="small" checked={downloadableOnly} disabled={operating}
@@ -623,13 +838,9 @@ export default function FilesPage() {
                     );
                   }) : <Typography variant="body2" color="text.secondary">未选择目录</Typography>}
                 </Breadcrumbs>
-                {selectedDownloadCourse && (
-                  <Button size="small" disabled={operating || courseSyncing}
-                    onClick={() => setSyncCourse(selectedDownloadCourse)}>
-                    {courseSyncing ? "正在检查同步" : "一键同步"}
-                  </Button>
-                )}
               </Stack>
+              {searchTree && loadingTree && <Typography variant="body2" color="text.secondary">正在搜索全部子目录…</Typography>}
+              {treeError && (searchTree || selectedFolderIds.length > 0) && <Alert severity="error">{treeError}</Alert>}
 
               <TableContainer sx={{ borderRadius: "8px", border: "1px solid", borderColor: "divider" }}>
                 <Table size="small" sx={{
@@ -668,7 +879,7 @@ export default function FilesPage() {
                           </TableSortLabel>
                         </TableCell>
                       ))}
-                      <TableCell align="right" sx={{ width: { xs: 148, xl: 368 } }}>操作</TableCell>
+                      <TableCell align="right" sx={{ width: { xs: 112, xl: 216 } }}>操作</TableCell>
                     </TableRow>
                   </TableHead>
                   <TableBody>
@@ -677,15 +888,15 @@ export default function FilesPage() {
                       if (isFile(entry)) {
                         const file = entry;
                         const checked = selectedKeys.has(file.key);
+                        const status = localStatus(file);
+                        const localIndicator = status?.path && status.status !== "not_synced" ? localIndicators[status.status] : undefined;
+                        const cloudLabel = status?.cloudOutdated ? "云盘有更新" : "云盘已同步";
+                        const CloudIndicator = status?.cloudOutdated ? CloudSyncRoundedIcon : CloudDoneRoundedIcon;
                         const size = entrySize(file);
                         const canReference = file.id > 0 && (!file.external_type || isExplainableFile(file));
                         const dragging = canReference && agentDock.referenceDrag?.reference.id === fileReference(file).id;
                         const opensExternalSource = Boolean(file.external_type && !file.canvas_url);
-                        const href = file.external_type
-                          ? file.canvas_url || file.url
-                          : baseURL.data && (section === MY_FILES
-                            ? `${baseURL.data}/files/${file.id}`
-                            : selectedDownloadCourse && `${baseURL.data}/courses/${selectedDownloadCourse.id}/files?preview=${file.id}`);
+                        const href = fileLink(file);
                         const filePrefix = file.external_title ? "[外部文件] " : "";
                         return (
                           <TableRow key={entry.key} hover selected={checked}>
@@ -706,14 +917,25 @@ export default function FilesPage() {
                                 >
                                   {getFileIcon(file)}
                                 </Box>
-                                <Box sx={{ minWidth: 0 }}>
+                                <Box sx={{ minWidth: 0, display: "flex", alignItems: "center", flexWrap: "wrap", columnGap: 0.75, rowGap: 0.25 }}>
                                   <MuiLink
                                     component="button"
                                     type="button"
                                     underline="hover"
                                     color="inherit"
-                                    onClick={(event) => { if (!event.detail || !agentDock.isReferenceDragClick(event.currentTarget)) setPreviewEntry(file); }}
-                                    onPointerDown={canReference ? (event) => agentDock.beginReferenceDrag(event, fileReference(file)) : undefined}
+                                    title={["单击预览",
+                                      href && (opensExternalSource ? "Ctrl+单击打开外部来源" : "Ctrl+单击在 Canvas 打开")].filter(Boolean).join(" · ")}
+                                    onClick={(event) => {
+                                      if ((event.ctrlKey || event.metaKey) && href) {
+                                        event.preventDefault();
+                                        void openExternal(href).catch(reportError);
+                                        return;
+                                      }
+                                      if (!event.detail || !agentDock.isReferenceDragClick(event.currentTarget)) setPreviewEntry(file);
+                                    }}
+                                    onPointerDown={canReference ? (event) => {
+                                      if (!event.ctrlKey && !event.metaKey) agentDock.beginReferenceDrag(event, fileReference(file));
+                                    } : undefined}
                                     onMouseEnter={() => onHoverEntry(file)}
                                     onMouseLeave={onLeaveEntry}
                                     sx={canReference ? {
@@ -723,13 +945,43 @@ export default function FilesPage() {
                                     {filePrefix}
                                     {file.display_name}
                                   </MuiLink>
+                                  {localIndicator && (
+                                    <Tooltip describeChild title={<SyncStatusTooltip file={file} label={"本地" + localIndicator.health}
+                                      formats={status?.localFormats?.map((variant) => ({ format: variant.format, health: localIndicators[variant.status].health }))}
+                                      primaryFormat={status?.primaryLocalFormat} legacy={status?.legacy} />}>
+                                      <IconButton size="small" aria-label={"本地" + localIndicator.health} sx={syncStatusButtonSx}
+                                        onClick={(event) => openLocal(file, event.ctrlKey || event.metaKey)}>
+                                        <localIndicator.Icon color={localIndicator.color} />
+                                      </IconButton>
+                                    </Tooltip>
+                                  )}
+                                  {status?.cloudSynced && (
+                                    <Tooltip describeChild title={<SyncStatusTooltip file={file} label={cloudLabel}
+                                      formats={status.cloudFormats?.map(({ format, outdated }) => ({ format, health: outdated ? "有更新" : "已同步" }))}
+                                      primaryFormat={status.primaryCloudFormat} />}>
+                                      <Box component="span" sx={{ display: "inline-flex" }}>
+                                        <IconButton size="small" aria-label={cloudLabel} sx={syncStatusButtonSx}
+                                          loading={openingCloudFiles.has(file.key)} onClick={(event) => {
+                                            if (event.ctrlKey || event.metaKey) void openCloudFolder(cloudParentDir(file)).catch(reportError);
+                                            else void openCloudFile(file);
+                                          }}>
+                                          <CloudIndicator color={status.cloudOutdated ? "warning" : "success"} />
+                                        </IconButton>
+                                      </Box>
+                                    </Tooltip>
+                                  )}
+                                  {searchTree && relativeFolder(file) && (
+                                    <Typography component="span" variant="caption" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>
+                                      {relativeFolder(file)}
+                                    </Typography>
+                                  )}
                                 </Box>
                               </Stack>
                             </TableCell>
-                            <TableCell align="right" sx={{ color: "text.secondary" }}>
+                            <TableCell align="right" sx={fileMetadataCellSx}>
                               {size === undefined ? "—" : formatSize(size)}
                             </TableCell>
-                            <TableCell align="right" sx={{ color: "text.secondary" }}>{date}</TableCell>
+                            <TableCell align="right" sx={fileMetadataCellSx}>{date}</TableCell>
                             <TableCell align="right">
                               <Stack
                                 direction="row"
@@ -737,46 +989,16 @@ export default function FilesPage() {
                                 justifyContent="flex-end"
                                 useFlexGap
                               >
-                                {file.url ? (
-                                  <Button
-                                    size="small"
-                                    aria-label="下载" title="下载" sx={fileActionSx}
-                                    startIcon={<DownloadRoundedIcon />}
-                                    endIcon={<ArrowDropDownRoundedIcon />}
-                                    onClick={(event) =>
-                                      openFileActionMenu(event, [file], "download")
-                                    }
-                                  >
+                                {file.url && <>
+                                  <Button size="small" aria-label="下载" title="下载" sx={fileActionSx}
+                                    startIcon={<DownloadRoundedIcon />} onClick={() => void promptDownloadFile(file).catch(reportError)}>
                                     <Box component="span" sx={fileActionLabelSx}>下载</Box>
                                   </Button>
-                                ) : null}
-                                {file.url ? (
-                                  <Button
-                                    size="small"
-                                    aria-label="上传云盘" title="上传云盘" sx={fileActionSx}
-                                    startIcon={<UploadFileRoundedIcon />}
-                                    endIcon={<ArrowDropDownRoundedIcon />}
-                                    onClick={(event) =>
-                                      openFileActionMenu(event, [file], "upload")
-                                    }
-                                  >
+                                  <Button size="small" aria-label="上传云盘" title="上传云盘" sx={fileActionSx} disabled={!targets}
+                                    startIcon={<UploadFileRoundedIcon />} onClick={() => setUploadDialog(file)}>
                                     <Box component="span" sx={fileActionLabelSx}>上传云盘</Box>
                                   </Button>
-                                ) : null}
-                                {href && (
-                                  <IconButton
-                                    component="a"
-                                    href={href}
-                                    target="_blank"
-                                    rel="noreferrer"
-                                    size="small"
-                                    color="primary"
-                                    aria-label={opensExternalSource ? "打开外部来源" : "在 Canvas 打开"}
-                                    title={opensExternalSource ? "打开外部来源" : "在 Canvas 打开"}
-                                  >
-                                    <OpenInNewRoundedIcon fontSize="small" />
-                                  </IconButton>
-                                )}
+                                </>}
                                 {canReference && <CanvasAgentReferenceButton onClick={() => agentDock.show(fileReference(file))} />}
                               </Stack>
                             </TableCell>
@@ -785,9 +1007,13 @@ export default function FilesPage() {
                       }
 
                       const folder = entry;
+                      const selected = selectedFolderIds.includes(folder.id);
                       return (
-                        <TableRow key={entry.key} hover>
-                          <TableCell padding="checkbox" />
+                        <TableRow key={entry.key} hover selected={selected}>
+                          <TableCell padding="checkbox">
+                            <Checkbox size="small" checked={selected} inputProps={{ "aria-label": "选择目录 " + folder.name }}
+                              onChange={(_, check) => setSelectedFolderIds((previous) => check ? [...previous, folder.id] : previous.filter((id) => id !== folder.id))} />
+                          </TableCell>
                           <TableCell>
                             <Stack direction="row" spacing={1.25} alignItems="center">
                               <FolderOpenRoundedIcon color="primary" sx={{ display: { xs: "none", sm: "block" }, flexShrink: 0 }} />
@@ -798,6 +1024,7 @@ export default function FilesPage() {
                                 color="inherit"
                                 onMouseEnter={() => onHoverEntry(entry)}
                                 onMouseLeave={onLeaveEntry}
+                                title="单击进入目录"
                                 onClick={() => handleFolderOpen(folder.id)}
                                 sx={{ ...entryLinkSx, minWidth: 0 }}
                               >
@@ -805,9 +1032,11 @@ export default function FilesPage() {
                               </MuiLink>
                             </Stack>
                           </TableCell>
-                          <TableCell align="right" sx={{ color: "text.secondary" }}>—</TableCell>
-                          <TableCell align="right" sx={{ color: "text.secondary" }}>{date}</TableCell>
-                          <TableCell />
+                          <TableCell align="right" sx={fileMetadataCellSx}>—</TableCell>
+                          <TableCell align="right" sx={fileMetadataCellSx}>{date}</TableCell>
+                          <TableCell align="right">
+                            <Button size="small" disabled={!targets} onClick={() => setSyncDialog({ folder: relativeFolders.get(folder.id) ?? currentRelative })}>同步此目录</Button>
+                          </TableCell>
                         </TableRow>
                       );
                     })}
@@ -865,49 +1094,27 @@ export default function FilesPage() {
                 </Table>
               </TableContainer>
 
-              {selectedFiles.length > 0 && (
+
+              {(selectedFiles.length > 0 || selectedFolderIds.length > 0) && (
                 <Stack
                   direction="row" alignItems="center" gap={1} flexWrap="wrap"
                   sx={{ position: "sticky", bottom: 0, zIndex: 5, pt: 1.5, pb: 0.5, bgcolor: "background.paper", borderTop: 1, borderColor: "divider" }}
                 >
                   <Box sx={{ flex: "1 0 auto" }}>
-                    <Typography variant="body2">已选 {selectedFiles.length} 个文件</Typography>
-                    {hiddenSelected > 0 && (
-                      <Typography variant="caption" display="block" color="text.secondary">
-                        其中 {hiddenSelected} 个不在当前筛选结果中
-                      </Typography>
-                    )}
-                    {transferableFiles.length < selectedFiles.length && (
-                      <Typography variant="caption" display="block" color="text.secondary">
-                        可下载或上传 {transferableFiles.length} 个
-                      </Typography>
-                    )}
+                    <Typography variant="body2">
+                      已选 {selectedFiles.length} 个文件{selectedFolderIds.length > 0 && ` / ${selectedFolderIds.length} 个文件夹`}
+                    </Typography>
+                    {hiddenSelected > 0 && <Typography variant="caption" color="text.secondary">其中 {hiddenSelected} 个不在当前筛选结果中</Typography>}
                   </Box>
                   <Stack direction="row" gap={0.5} flexWrap="wrap">
-                    <Button size="small" onClick={() => setSelectedFiles([])}>清空选择</Button>
-                    <Button
-                      size="small"
-                      startIcon={<DownloadRoundedIcon />}
-                      disabled={operating || transferableFiles.length === 0}
-                      onClick={(event) => openFileActionMenu(event, transferableFiles, "download")}
-                    >
-                      批量下载
-                    </Button>
-                    <Button
-                      size="small"
-                      startIcon={<UploadFileRoundedIcon />}
-                      disabled={operating || transferableFiles.length === 0}
-                      onClick={(event) => openFileActionMenu(event, transferableFiles, "upload")}
-                    >
-                      批量上传云盘
-                    </Button>
-                    <Button
-                      size="small"
-                      disabled={operating || supportedMergeFiles.length < 2}
-                      onClick={() => setOpenFileOrderSelectModal(true)}
-                    >
-                      合并 Word/PDF/PPTX
-                    </Button>
+                    <Button size="small" onClick={() => { setSelectedFiles([]); setSelectedFolderIds([]); }}>清空选择</Button>
+                    <Button size="small" startIcon={<SyncRoundedIcon />} disabled={!targets}
+                      onClick={() => setSyncDialog({ selection: {
+                        files: selectedFiles.map((file) => ({ file, relativeFolder: relativeFolder(file) })),
+                        folders: selectedFolderPaths,
+                      } })}>同步所选</Button>
+                    <Button size="small" disabled={batchBusy || supportedMergeFiles.length < 2}
+                      onClick={() => setOpenFileOrderSelectModal(true)}>合并 Word/PDF/PPTX</Button>
                   </Stack>
                 </Stack>
               )}
@@ -915,13 +1122,20 @@ export default function FilesPage() {
           </CardContent>
         </Card>
 
-        <PageTaskLists>
+        {(downloadTasks.length > 0 || standaloneTasks.length > 0) && <PageTaskLists>
           <Card sx={surfaceCardSx}>
             <CardContent sx={{ p: { xs: 2, md: 2.5 } }}>
               <Stack spacing={2}>
-                <Typography variant="h6">文件任务</Typography>
-                {(downloadTasks.length > 0 || mergeTasks.length === 0) && <FileDownloadTable tasks={downloadTasks} />}
-                {mergeTasks.map((task) => (
+                <Stack direction="row" alignItems="center" justifyContent="space-between" gap={1}>
+                  <Typography variant="h6">文件任务</Typography>
+                  <Stack direction="row" alignItems="center" gap={0.5}>
+                    {fileTasks.some((task) => task.status === "queued") &&
+                      <Button size="small" onClick={() => taskManager.cancelQueued("files")}>取消排队中任务</Button>}
+                    {targets && <Button size="small" onClick={() => openDirectory()}>打开当前目录</Button>}
+                  </Stack>
+                </Stack>
+                {downloadTasks.length > 0 && <FileDownloadTable tasks={downloadTasks} />}
+                {standaloneTasks.map((task) => (
                   <TaskItem key={task.id} task={task} onPreview={() => {
                     if (task.result) setPreviewEntry({ url: task.result.url, display_name: task.result.name } as File);
                   }} />
@@ -929,7 +1143,7 @@ export default function FilesPage() {
               </Stack>
             </CardContent>
           </Card>
-        </PageTaskLists>
+        </PageTaskLists>}
       </Stack>
     </CanvasAgentDock></BasicLayout>
   );

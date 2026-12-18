@@ -6,16 +6,21 @@ use crate::{
     client::Client,
     model::{Account, AppConfig},
 };
+pub mod academic_calendar;
 pub mod annual;
 pub mod basic;
+pub mod campus_schedule;
 pub mod data;
 pub mod downloads;
+pub mod file_sync;
 mod qrcode;
 pub mod cache;
 mod constants;
 pub mod jbox;
 pub mod video;
 pub mod video_library;
+pub mod video_sync;
+pub mod video_media;
 mod video_artifacts;
 pub(crate) mod ppt;
 #[cfg(test)]
@@ -53,7 +58,7 @@ mod test {
         let start_date = "2024-02-25T16:00:00.000Z";
         let end_date = "2024-03-31T16:00:00.000Z";
         let events = app
-            .list_calendar_events(&context_codes, start_date, end_date)
+            .list_calendar_events(&context_codes, start_date, end_date, false)
             .await?;
         assert!(!events.is_empty());
         Ok(())
@@ -188,7 +193,7 @@ mod test {
             ..Default::default()
         };
         app.client
-            .upload_file(&file, "/test", &info, |payload| {
+            .upload_file(&file, &app.get_config().await.token, "/test", &info, crate::model::JBoxConflictStrategy::Rename, |payload| {
                 tracing::info!("Processed: {}/{}", payload.processed, payload.total);
             })
             .await?;

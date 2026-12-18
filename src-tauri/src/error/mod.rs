@@ -21,6 +21,12 @@ pub enum AppError {
     LoginError,
     #[error("交大云盘错误: {0}")]
     JBoxError(String),
+    #[error("交大云盘登录已过期")]
+    JBoxAuthExpired,
+    #[error("交大云盘目录不存在")]
+    JBoxDirectoryNotFound,
+    #[error("交大云盘已有同名文件或目录")]
+    JBoxNameConflict,
     #[error("Function unsupported")]
     #[allow(dead_code)]
     FunctionUnsupported,
@@ -28,6 +34,8 @@ pub enum AppError {
     DocumentConversion(String),
     #[error("File preview failed: {0}")]
     FilePreview(String),
+    #[error("文件过大（超过 {0} MB），请下载到本地查看")]
+    PreviewFileTooLarge(usize),
     #[error("Canvas 引用：{0}")]
     AgentReference(String),
     #[error("Submission upload error: {0}")]
@@ -50,9 +58,15 @@ pub enum AppError {
     OpenStdoutError,
     #[error("Failed to open stderr")]
     OpenStderrError,
-    #[error("Failed to download video {0}")]
+    #[error("{0}")]
     VideoDownloadError(String),
-    #[error("Failed to download video {0}")]
+    #[error("{0}")]
+    VideoMetadataError(String),
+    #[error("{0}")]
+    VideoAssetUnavailable(String),
+    #[error("视频同步已取消")]
+    VideoSyncCancelled,
+    #[error("课堂视频授权失败：{0}。请刷新后重试，或前往设置检查登录状态")]
     VideoAuthorizationError(String),
     #[error("Unsupported file extension {0}")]
     UnsupportedFileExtensionError(String),
@@ -76,3 +90,14 @@ impl serde::Serialize for AppError {
 }
 
 pub type Result<T> = std::result::Result<T, AppError>;
+
+pub(crate) async fn unless_cancelled<T>(
+    cancel: &tokio_util::sync::CancellationToken,
+    work: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(AppError::VideoSyncCancelled),
+        result = work => result,
+    }
+}

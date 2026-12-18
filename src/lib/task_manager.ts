@@ -2,11 +2,11 @@ import { logDiagnostic } from "./diagnostics";
 import { LOG_LEVEL_ERROR, LOG_LEVEL_INFO } from "./model";
 
 export type TaskStatus = "queued" | "running" | "succeeded" | "failed";
-export type TaskKind = "file" | "sync" | "conversion" | "upload" | "upload-pdf" | "attachment" | "video" | "ppt" | "subtitle" | "pdf-merge" | "pdf-save" | "video-merge";
+export type TaskKind = "file" | "sync" | "video-sync" | "conversion" | "upload" | "upload-pdf" | "attachment" | "video" | "ppt" | "subtitle" | "pdf-merge" | "pdf-save" | "video-merge";
 export type TaskSource = "files" | "submissions" | "video";
 export const taskKindLabels: Record<TaskKind, string> = {
   subtitle: "字幕导出",
-  file: "文件下载", sync: "文件同步检查", conversion: "转换为 PDF 并下载", upload: "上传云盘", "upload-pdf": "转换为 PDF 并上传云盘", attachment: "附件下载", video: "视频下载",
+  file: "文件下载", sync: "文件同步", "video-sync": "课堂资料同步", conversion: "转换为 PDF 并下载", upload: "上传云盘", "upload-pdf": "转换为 PDF 并上传云盘", attachment: "附件下载", video: "视频下载",
   ppt: "PPT 下载与合并", "pdf-merge": "PDF 合并", "pdf-save": "合并结果保存", "video-merge": "视频合成",
 };
 export const taskSourceLabels: Record<TaskSource, string> = { files: "文件管理", submissions: "提交批改", video: "视频管理" };
@@ -21,6 +21,9 @@ export interface Task {
   status: TaskStatus;
   stage: string;
   progress?: number;
+  processedBytes?: number;
+  totalBytes?: number;
+  outcome?: "skipped" | "cancelled";
   error?: string;
   actionError?: string;
   log?: string;
@@ -35,7 +38,7 @@ export interface Task {
   canSave: boolean;
 }
 export interface TaskContext {
-  update: (patch: Partial<Pick<Task, "stage" | "progress" | "log" | "result">>) => void;
+  update: (patch: Partial<Pick<Task, "stage" | "progress" | "processedBytes" | "totalBytes" | "outcome" | "log" | "result" | "outputPath">>) => void;
   setOpen: (action: () => Promise<unknown>) => void;
   setSave: (action: () => Promise<unknown>) => void;
 }
@@ -50,6 +53,8 @@ export interface TaskSpec {
   data?: unknown;
   /** Tasks sharing an event ID or destination must not execute together. */
   locks?: string[];
+  pool?: { key: string; concurrency: number };
+  cancel?: () => Promise<unknown>;
   event?: { channel: string; id: string };
   stage?: string;
   run: (context: TaskContext) => Promise<unknown>;
@@ -84,7 +89,7 @@ export class TaskManager {
   private failureStages = new Map<string, string>();
   private draining = false;
   private batch = 0;
-  constructor(private readonly concurrency = 3) {}
+  constructor(private readonly concurrency = 5) {}
   getSnapshot = () => this.tasks;
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
@@ -104,16 +109,21 @@ export class TaskManager {
   enqueue(spec: TaskSpec): string {
     const existing = this.tasks.find((task) => task.id === spec.id);
     if (existing) {
+
       if (existing.status === "failed") this.retry(existing.id);
-      return existing.id;
+      if (existing.status !== "succeeded" || this.executing.has(spec.id) || this.actionBusy.has(spec.id)) {
+        return existing.id;
+      }
+      this.specs.get(spec.id)?.dispose?.();
     }
     this.specs.set(spec.id, spec);
-    this.tasks = [...this.tasks, {
+    const next: Task = {
       id: spec.id, name: spec.name, kind: spec.kind, source: spec.source,
       context: spec.context, outputPath: spec.outputPath, outputDirectory: spec.outputDirectory, data: spec.data,
       status: "queued", stage: "等待执行", batch: this.currentBatch(), createdAt: Date.now(), attempt: 0,
       canOpen: !!spec.open, canSave: !!spec.save,
-    }];
+    };
+    this.tasks = existing ? this.tasks.map((task) => task.id === spec.id ? next : task) : [...this.tasks, next];
     this.emit();
     this.drain();
     return spec.id;
@@ -126,16 +136,46 @@ export class TaskManager {
       attempt: task.attempt, error: task.error,
     });
     this.failureStages.delete(id);
-    this.patch(id, { status: "queued", stage: "等待重试", batch: this.currentBatch(), progress: undefined, error: undefined, actionError: undefined, finishedAt: undefined, log: undefined });
+    this.patch(id, { status: "queued", stage: "等待重试", batch: this.currentBatch(), progress: undefined, processedBytes: undefined, totalBytes: undefined, outcome: undefined, error: undefined, actionError: undefined, finishedAt: undefined, log: undefined });
     this.drain();
   }
   remove(id: string) {
     const task = this.tasks.find((item) => item.id === id);
     if (!task || isTaskActive(task) || this.executing.has(id) || this.actionBusy.has(id)) return;
-    this.specs.get(id)?.dispose?.();
-    this.specs.delete(id);
-    this.failureStages.delete(id);
-    this.tasks = this.tasks.filter((item) => item.id !== id);
+    this.discard(new Set([id]));
+  }
+  cancel(id: string) {
+    if (!this.tasks.some((task) => task.id === id && task.status === "queued")) return;
+    this.discard(new Set([id]));
+    this.drain();
+  }
+  async cancelTasks(ids: readonly string[], includeRunning = false) {
+    const queued = new Set<string>();
+    const running: (() => Promise<unknown>)[] = [];
+    for (const id of ids) {
+      const task = this.tasks.find((item) => item.id === id);
+      if (task?.status === "queued") queued.add(id);
+      const cancel = this.specs.get(id)?.cancel;
+      if (includeRunning && task?.status === "running" && cancel) running.push(cancel);
+    }
+    if (queued.size) this.discard(queued);
+    const cancelling = running.map((cancel) => cancel());
+    this.drain();
+    await Promise.all(cancelling);
+  }
+  cancelQueued(source?: TaskSource) {
+    const queued = this.tasks.filter((task) => task.status === "queued" && (source === undefined || task.source === source));
+    if (!queued.length) return;
+    this.discard(new Set(queued.map((task) => task.id)));
+    this.drain();
+  }
+  private discard(ids: Set<string>) {
+    for (const id of ids) {
+      this.specs.get(id)?.dispose?.();
+      this.specs.delete(id);
+      this.failureStages.delete(id);
+    }
+    this.tasks = this.tasks.filter((task) => !ids.has(task.id));
     this.emit();
   }
   markCompletionsRead() {
@@ -182,8 +222,13 @@ export class TaskManager {
     try {
       while (this.executing.size < this.concurrency) {
         const occupied = new Set([...this.executing].flatMap((id) => this.locks(this.specs.get(id)!)));
-        const task = this.tasks.find((item) => item.status === "queued" && !this.executing.has(item.id) &&
-          !this.locks(this.specs.get(item.id)!).some((lock) => occupied.has(lock)));
+        const task = this.tasks.find((item) => {
+          if (item.status !== "queued" || this.executing.has(item.id)) return false;
+          const spec = this.specs.get(item.id)!;
+          if (this.locks(spec).some((lock) => occupied.has(lock))) return false;
+          const pool = spec.pool;
+          return !pool || [...this.executing].filter((id) => this.specs.get(id)?.pool?.key === pool.key).length < pool.concurrency;
+        });
         if (!task) break;
         this.executing.add(task.id);
         void this.execute(task, this.specs.get(task.id)!);
@@ -198,7 +243,11 @@ export class TaskManager {
         setOpen: (action) => { spec.open = action; this.patch(task.id, { canOpen: true }); },
         setSave: (action) => { spec.save = action; this.patch(task.id, { canSave: true }); },
       });
-      this.patch(task.id, { status: "succeeded", stage: "已完成", progress: 100, finishedAt: Date.now(), unreadCompletion: true });
+      const outcome = this.tasks.find((item) => item.id === task.id)?.outcome;
+      this.patch(task.id, {
+        status: "succeeded", stage: outcome === "cancelled" ? "已取消" : outcome === "skipped" ? "已跳过" : "已完成",
+        progress: outcome ? undefined : 100, finishedAt: Date.now(), unreadCompletion: outcome !== "cancelled",
+      });
     } catch (error) {
       const current = this.tasks.find((item) => item.id === task.id) ?? task;
       const stage = diagnosticStage(current.stage);

@@ -1,19 +1,28 @@
-import WorkspaceSelect from "./workspace_select";
+import VideoPlayerControls, { PlayerIcon, PlayerPill, type PlayerPanel } from "./video_player_controls";
+import CheckRoundedIcon from "@mui/icons-material/CheckRounded";
+import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
+import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
+import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
+import SwapHorizRoundedIcon from "@mui/icons-material/SwapHorizRounded";
 import ChatBubbleOutlineRoundedIcon from "@mui/icons-material/ChatBubbleOutlineRounded";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { Alert, Box, Button, Chip, CircularProgress, Collapse, Card, CardContent, FormControlLabel, MenuItem, Slider, Stack, Switch, Typography } from "@mui/material";
+import { Alert, Box, Button, Chip, CircularProgress, Card, Dialog, DialogActions, DialogContent, DialogTitle, Divider, FormControlLabel, IconButton, Popover, Slider, Stack, Switch, Tooltip, Typography } from "@mui/material";
 import Draggable from "react-draggable";
 import { surfaceCardSx } from "../lib/styles";
 import { getConfig } from "../lib/config";
 import { srtToVtt } from "../lib/utils";
-import { canSummarizeRecording, recordingKey, type SubtitleProofreadResult, type VideoMaterial, type VideoSession, type VideoSubtitleTrack, type VideoSubtitleVersions } from "../lib/video_library";
+import { canSummarizeRecording, recordingKey, recordingMaterialAvailability, videoMaterialMessages, type SubtitleProofreadResult, type VideoChapterSegment, type VideoMaterial, type VideoSession, type VideoSubtitleTrack, type VideoSubtitleVersions } from "../lib/video_library";
+import { videoErrorMessage } from "../lib/video_errors";
 import { recordingRequest, resolveRecording, enqueueVideoTrack } from "../lib/video_library_tasks";
 import type { CanvasVideo, VideoPlayInfo } from "../lib/model";
 import { useMediaElement } from "../lib/media_element";
 import { PlaybackProxyError, preparePlaybackProxy } from "../lib/playback_proxy";
 import PlaybackProxyAlert from "./playback_proxy_alert";
 import { recordingTopic, validVideoTopic } from "../lib/video_topics";
+import { alignedTime, audioOffset, chapterAt, hasKnownAudio, observeSilentVideo, playbackTime, recordingEdges, subtitleCues, suggestedAudioTrack, synchronizeMedia, videoRates, watchPlaybackAfterRateChange } from "../lib/video_playback";
+import { bestPlaybackSource, canPlayRecording, openVideoCloudFile, playbackSources, sourceLabels, videoSyncKeys, type PlaybackSource, type VideoMediaUrl, type VideoSyncStatus } from "../lib/video_sync";
+import { exitVideoPictureInPicture, isVideoInPictureInPicture, restoreVideoPictureInPicture } from "../lib/video_picture_in_picture";
 import type { DownloadCourse } from "../lib/downloads";
 
 function playbackURL(url: string, port: number, source: CanvasVideo["source"]): string {
@@ -30,10 +39,11 @@ function playbackURL(url: string, port: number, source: CanvasVideo["source"]): 
 }
 
 type PlayerProps = {
-  course?: DownloadCourse;
+  course?: DownloadCourse; account?: string; syncStatus?: VideoSyncStatus; initialSource?: PlaybackSource;
   session: VideoSession; initialKey: string; seconds?: number; seekRequest?: string; compact?: boolean; visible?: boolean;
-  onMiniChange?: (mini: boolean) => void; onActiveChange?: (key: string) => void; topics?: Record<string, string>;
+  onActiveChange?: (key: string) => void; topics?: Record<string, string>;
   onTopicChange?: (key: string, topic: string) => void; onClose: () => void; onSummarize?: (video: CanvasVideo) => void;
+  onDownload?: (video: CanvasVideo, track: number) => void;
   onAsk?: (video: CanvasVideo, timeMs: number) => boolean;
 };
 
@@ -46,19 +56,60 @@ export default function VideoLibraryPlayer(props: PlayerProps) {
   return <PlayerSession key={JSON.stringify([course?.id, session.id, session.videos.map(recordingKey)])} {...props} />;
 }
 
-function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, compact, visible = true, onMiniChange, onActiveChange, topics = {}, onTopicChange, onClose, onSummarize, onAsk }: PlayerProps) {
-  const [mini, setMini] = useState(false);
-  const [active, setActive] = useState(() => session.videos.some((v) => recordingKey(v) === initialKey) ? initialKey : recordingKey(session.videos.find((v) => v.playable || v.alternatives?.some((a) => a.playable)) ?? session.videos[0]));
+type PlaybackPrompt = { key: string; kind: "leading" | "trailing" | "ended" | "tail"; until?: number; position?: number };
+const subtitleLabels = { canvas: "Canvas 原始字幕", canvasAi: "Canvas AI+", local: "AI 精校字幕" };
+const emptyPlayback = { paused: true, time: 0, duration: 0, buffered: [] as { start: number; end: number }[] };
+
+function PlayerSession({ session, course, account, syncStatus, initialSource, initialKey, seconds = 0, seekRequest, compact, visible = true, onActiveChange, topics = {}, onTopicChange, onClose, onSummarize, onDownload, onAsk }: PlayerProps) {
+  const [active, setActive] = useState(() => session.videos.some((v) => recordingKey(v) === initialKey) ? initialKey : recordingKey(session.videos.find((v) => canPlayRecording(v, syncStatus)) ?? session.videos[0]));
   useEffect(() => { onActiveChange?.(active); }, [active, onActiveChange]);
   const [tracks, setTracks] = useState<VideoPlayInfo[]>([]);
   const [downloadNotice, setDownloadNotice] = useState("");
-  const playbackStates = useRef(new Map<number, { time: number; rate: number; paused: boolean }>());
-  const [urls, setUrls] = useState<string[]>([]);
+  const [download, setDownload] = useState<{ video: CanvasVideo; track: VideoPlayInfo; index: number }>();
+  const downloadTitleId = useId();
+  const [sourceNotice, setSourceNotice] = useState("");
+  const playbackStates = useRef(new Map<number, { time: number; paused: boolean }>());
+  const [onlineUrls, setOnlineUrls] = useState<string[]>([]);
+  const [mediaKey, setMediaKey] = useState(initialKey);
+  const [media, setMedia] = useState<VideoMediaUrl[]>([]);
+  const [preferredSource, setPreferredSource] = useState(initialSource);
+  const [failedUrls, setFailedUrls] = useState<string[]>([]);
+  const [rate, setRate] = useState(() => {
+    const saved = Number(localStorage.getItem("video-playback-rate"));
+    return saved >= 0.0625 && saved <= 16 ? saved : 1;
+  });
+  const rateRef = useRef(rate);
+  const cancelRateWatch = useRef<() => void>();
+  rateRef.current = rate;
+  const [audioChoices, setAudioChoices] = useState<Record<string, number>>({});
+  const [mix, setMix] = useState(false);
+  const [quietUrl, setQuietUrl] = useState("");
+  const [offsets, setOffsets] = useState<Record<string, number>>({});
   const [main, setMain] = useState(0);
   const [secondary, setSecondary] = useState(-1);
   const [sync, setSync] = useState(true);
   const [continuous, setContinuous] = useState(true);
-  const [settings, setSettings] = useState(false);
+  const [autoSkipEdges, setAutoSkipEdges] = useState(() => localStorage.getItem("video-auto-skip-edges") !== "false");
+  const [captions, setCaptions] = useState(true);
+  const [volume, setVolume] = useState(1);
+  const lastAudibleVolume = useRef(1);
+  const [muted, setMuted] = useState(false);
+  const [playback, setPlayback] = useState(emptyPlayback);
+  const [controlsAwake, setControlsAwake] = useState(true);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [panel, setPanel] = useState<{ key: PlayerPanel; anchor: HTMLButtonElement }>();
+  const panelId = useId();
+  const stageRef = useRef<HTMLDivElement>(null);
+  const stopResize = useRef<() => void>();
+  const clickTimer = useRef<number>();
+  const idleTimer = useRef<number>();
+  const [prompt, setPrompt] = useState<PlaybackPrompt>();
+  const [clock, setClock] = useState(0);
+  const leadingHandled = useRef(new Set<string>());
+  const trailingHandled = useRef(new Set<string>());
+  const advanceSuppressed = useRef(new Set<string>());
+  const manualSeeks = useRef(new Map<string, number>());
+  const citationKeys = useRef(new Set<string>(seconds > 0 ? [initialKey] : []));
   const [size, setSize] = useState(25);
   const [opacity, setOpacity] = useState(0.9);
   const [subtitle, setSubtitle] = useState<string>();
@@ -67,8 +118,7 @@ function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, 
   const [showChatter, setShowChatter] = useState(false);
   const subtitleChoices = useRef(new Map<string, VideoSubtitleTrack["source"]>());
   const [subtitleSource, setSubtitleSource] = useState<VideoMaterial["subtitleSource"]>();
-  const localProofread = subtitleSource === "local";
-  const selectedSubtitle = subtitleVersions.find((track) => track.source === subtitleSource);
+  const selectedSubtitle = mediaKey === active ? subtitleVersions.find((track) => track.source === subtitleSource) : undefined;
   const [subtitleLoading, setSubtitleLoading] = useState(true);
   const [subtitleError, setSubtitleError] = useState(false);
   const [proofreading, setProofreading] = useState<{ key: string; running: boolean; message: string; error?: boolean }>();
@@ -81,10 +131,66 @@ function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, 
   const [retry, setRetry] = useState(0);
   const { ref: mainRef, attach: attachMain } = useMediaElement();
   const { ref: subRef, attach: attachSub } = useMediaElement();
+  const { ref: audioRef, attach: attachAudio } = useMediaElement();
   const overlayRef = useRef<HTMLDivElement>(null);
   const seek = useRef(seconds);
   const pendingSeeks = useRef(new WeakMap<HTMLVideoElement, { seconds: number; issued: boolean }>());
   const video = session.videos.find((v) => recordingKey(v) === active)!;
+  const [chapterData, setChapterData] = useState<{ video: CanvasVideo; chapters: VideoChapterSegment[] }>();
+  const chapters = chapterData?.video === video ? chapterData.chapters : [];
+  const offsetKey = "video-audio-offset:" + JSON.stringify([account, course?.id, video.classroomName]);
+  const offset = offsets[offsetKey] ?? audioOffset(Number(localStorage.getItem(offsetKey)));
+  const changeOffset = (value: number) => {
+    const next = audioOffset(value);
+    localStorage.setItem(offsetKey, String(next));
+    setOffsets((previous) => ({ ...previous, [offsetKey]: next }));
+  };
+  const sourcesFor = (index: number) => ({
+    online: onlineUrls[index],
+    local: media.find((entry) => entry.target === "local" && entry.asset.kind === "video" && entry.asset.track === index + 1)?.url,
+    cloud: media.find((entry) => entry.target === "cloud" && entry.asset.kind === "video" && entry.asset.track === index + 1)?.url,
+  });
+  const availableFor = (index: number, includeFailed = false) => playbackSources.filter((source) => {
+    const url = sourcesFor(index)[source];
+    return !!url && (includeFailed || !failedUrls.includes(url));
+  });
+  const sourceFor = (index: number) => bestPlaybackSource(availableFor(index), preferredSource)
+    ?? bestPlaybackSource(availableFor(index, true), preferredSource);
+  const cameraIndices = [...new Set([
+    ...onlineUrls.flatMap((url, i) => url ? [i] : []),
+    ...media.filter((entry) => entry.asset.kind === "video").map((entry) => entry.asset.track - 1),
+  ])].sort((a, b) => a - b);
+  const primarySource = sourceFor(main);
+  const mainUrl = mediaKey === active && primarySource ? sourcesFor(main)[primarySource] : undefined;
+  const chapterPlaybackReady = !!mainUrl;
+  useEffect(() => {
+    if (!chapterPlaybackReady || [video, ...(video.alternatives ?? [])].every((candidate) => candidate.source === "legacy")) return;
+    let current = true;
+    void invoke<VideoChapterSegment[]>("get_video_chapters", { request: recordingRequest(video) })
+      .then((segments) => { if (current && Array.isArray(segments)) setChapterData({ video, chapters: segments }); })
+      .catch(() => {});
+    return () => { current = false; };
+  }, [chapterPlaybackReady, video]);
+  const cameraUrl = (index: number) => {
+    const source = bestPlaybackSource(availableFor(index), preferredSource);
+    return source ? sourcesFor(index)[source] : undefined;
+  };
+  const secondaryUrl = mediaKey === active ? cameraUrl(secondary) : undefined;
+  const choiceKey = active + ":" + main;
+  const fallbackUrl = cameraUrl(0);
+  const cloudFile = syncStatus?.[active]?.find((entry) => entry.target === "cloud" && entry.asset.kind === "video" && entry.asset.track === main + 1);
+  const autoAudio = main > 0 && !!fallbackUrl && (primarySource === "online"
+    ? suggestedAudioTrack(main, true, tracks[main]) === 0
+    : media.some((entry) => entry.url === mainUrl && entry.needsAudio));
+  const chosenAudio = audioChoices[choiceKey] ?? (autoAudio ? 0 : -1);
+  const audioUrl = mediaKey === active && chosenAudio !== main ? cameraUrl(chosenAudio) : undefined;
+  const useSecondaryAudio = !!audioUrl && chosenAudio === secondary;
+  const probeSilence = main > 0 && !!fallbackUrl && primarySource === "online" && !!mainUrl?.startsWith("http://localhost:")
+    && !audioUrl && !hasKnownAudio(tracks[main]?.rtmpUrlHdv);
+  const chooseAudio = (index: number) => {
+    remember();
+    setAudioChoices((previous) => ({ ...previous, [choiceKey]: index }));
+  };
   const askAtCurrentTime = () => {
     const element = mainRef.current;
     if (!element || !Number.isFinite(element.currentTime)) return;
@@ -92,7 +198,6 @@ function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, 
     if (onAsk?.(video, timeMs) && !element.paused) element.pause();
   };
 
-  useEffect(() => { onMiniChange?.(false); }, [onMiniChange]);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const proofread = async () => {
     if (proofreading?.running) return;
@@ -110,7 +215,7 @@ function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, 
         setProofreading({ key, running: false, message: `${report.cached ? "已复用精校结果" : `精校完成 · ${(report.elapsedMs / 1000).toFixed(1)} 秒`} · 修改 ${report.changedLines} 句${report.topic ? ` · ${report.topic}` : ""}${material.warnings?.length ? `；${material.warnings.join("；")}` : " · 已保存"}` });
       }
     } catch (error) {
-      if (mounted.current) setProofreading({ key, running: false, message: `字幕精校失败：${error}；继续使用原字幕。`, error: true });
+      if (mounted.current) setProofreading({ key, running: false, message: `字幕精校失败：${videoErrorMessage(error)}；继续使用当前字幕。`, error: true });
     }
   };
 
@@ -149,184 +254,791 @@ function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, 
     applyPendingSeek(element);
   };
 
-  useEffect(() => {
-    if (!subtitleSrt) { setSubtitle(undefined); return; }
-    const url = URL.createObjectURL(new Blob([srtToVtt(subtitleSrt)], { type: "text/vtt" }));
-    setSubtitle(url);
-    return () => URL.revokeObjectURL(url);
-  }, [subtitleSrt]);
+  const vtt = useMemo(() => subtitleSrt ? srtToVtt(subtitleSrt) : "", [subtitleSrt]);
+  const cues = useMemo(() => subtitleCues(vtt), [vtt]);
+  const cueText = captions && mediaKey === active
+    ? cues.filter(({ start, end }) => playback.time >= start && playback.time < end).map(({ text }) => text).join("\n")
+    : "";
 
   useEffect(() => {
+    if (!vtt) { setSubtitle(undefined); return; }
+    const url = URL.createObjectURL(new Blob([vtt], { type: "text/vtt" }));
+    setSubtitle(url);
+    return () => URL.revokeObjectURL(url);
+  }, [vtt]);
+
+  useEffect(() => {
+    if (seconds > 0) citationKeys.current.add(initialKey);
+    setPrompt(undefined);
+    if (initialSource && active === initialKey && mainUrl && seconds === 0) {
+      remember();
+      setError("");
+      setPreferredSource(initialSource);
+      setFailedUrls([]);
+      return;
+    }
+    setPreferredSource(initialSource);
+    setFailedUrls([]);
     seek.current = seconds;
     playbackStates.current.clear();
     if (session.videos.some((v) => recordingKey(v) === initialKey)) setActive(initialKey);
     if (active === initialKey) {
       seekElement(mainRef.current, seconds);
-      if (sync) seekElement(subRef.current, seconds);
+      if (sync || useSecondaryAudio) seekElement(subRef.current, alignedTime(seconds, useSecondaryAudio ? offset : 0, subRef.current?.duration ?? Infinity));
+      seekElement(audioRef.current, alignedTime(seconds, offset, audioRef.current?.duration ?? Infinity));
     }
     // A new citation may target the current recording at a different timestamp.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialKey, seconds, seekRequest]);
+  }, [initialKey, initialSource, seconds, seekRequest]);
 
   useEffect(() => {
     if (visible) return;
+    setPanel(undefined);
     mainRef.current?.pause();
     subRef.current?.pause();
-  }, [visible, mainRef, subRef]);
+    audioRef.current?.pause();
+  }, [visible, mainRef, subRef, audioRef]);
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true); setSubtitleLoading(true); setSubtitleError(false); setSubtitleSource(undefined); setError(""); setProxyError(undefined); setDownloadNotice(""); setTracks([]); setUrls([]); setSubtitle(undefined); setSubtitleSrt(""); setSubtitleVersions([]); setShowChatter(false); setMain(0); setSecondary(-1);
+    setMediaKey(active);
+    setPlayback(emptyPlayback);
+    setPanel(undefined);
+    setLoading(true); setSubtitleLoading(true); setSubtitleError(false); setSubtitleSource(undefined); setError(""); setProxyError(undefined); setDownloadNotice(""); setSourceNotice(""); setTracks([]); setOnlineUrls([]); setMedia([]); setFailedUrls([]); setSubtitle(undefined); setSubtitleSrt(""); setSubtitleVersions([]); setShowChatter(false); setMain(0); setSecondary(-1);
     void (async () => {
+      let cached: VideoMediaUrl[] = [];
+      let config: Awaited<ReturnType<typeof getConfig>>;
       try {
-        const [{ info, source }, config] = await Promise.all([resolveRecording(video), getConfig()]);
+        config = await getConfig();
+        if (account) {
+          const entries = await invoke<VideoMediaUrl[]>("get_video_media", { account, keys: videoSyncKeys(video) }).catch(() => []);
+          if (Array.isArray(entries)) cached = entries;
+        }
+        if (cached.length) await preparePlaybackProxy(config.proxy_port);
         if (cancelled) return;
+        setMedia(cached);
+        const first = cached.find((entry) => entry.target === (initialSource ?? "local") && entry.asset.kind === "video");
+        if (first) {
+          setMain(cached.some((entry) => entry.target === first.target && entry.asset.kind === "video" && entry.asset.track === 1) ? 0 : first.asset.track - 1);
+          setLoading(false);
+        }
+        const { info, source } = await resolveRecording(video);
         const next = info.videoPlayResponseVoList.map((track) => playbackURL(track.rtmpUrlHdv, config.proxy_port, source));
-        if (next.some((url) => url.startsWith(`http://localhost:${config.proxy_port}/`))) {
+        if (next.some((url) => url.startsWith("http://localhost:" + config.proxy_port + "/"))) {
           await preparePlaybackProxy(config.proxy_port);
         }
         if (cancelled) return;
-        setUrls(next); setTracks(info.videoPlayResponseVoList); setLoading(false);
-        try {
-          const versions = await invoke<VideoSubtitleVersions>("get_video_subtitle_versions", { request: recordingRequest(video) });
-          if (!Array.isArray(versions.tracks)) throw new Error("字幕版本响应无效");
-          if (!cancelled) {
-            setSubtitleVersions(versions.tracks);
-            const selected = versions.tracks.find((track) => track.source === subtitleChoices.current.get(recordingKey(video))) ?? versions.tracks[0];
-            if (selected) { setSubtitleSrt(selected.srt); setSubtitleSource(selected.source); }
-          }
-        } catch { if (!cancelled) setSubtitleError(true); }
-        finally { if (!cancelled) setSubtitleLoading(false); }
-      } catch (e) { if (!cancelled) { setError(String(e)); setProxyError(e instanceof PlaybackProxyError ? e : undefined); setLoading(false); setSubtitleLoading(false); } }
+        const savedVideos = cached.filter((entry) => entry.asset.kind === "video");
+        const onlineCamera = next.findIndex(Boolean);
+        if (onlineCamera < 0 && !savedVideos.length) throw new Error("暂无可播放机位");
+        setMain((index) => next[index] || savedVideos.some((entry) => entry.asset.track === index + 1)
+          ? index : onlineCamera >= 0 ? onlineCamera : Math.min(...savedVideos.map((entry) => entry.asset.track)) - 1);
+        setOnlineUrls(next); setTracks(info.videoPlayResponseVoList);
+      } catch (error) {
+        if (cancelled) return;
+        const videoFiles = cached.filter((entry) => entry.asset.kind === "video");
+        if (error instanceof PlaybackProxyError || !videoFiles.length) {
+          setError(videoErrorMessage(error)); setProxyError(error instanceof PlaybackProxyError ? error : undefined);
+        } else if (!videoFiles.some((entry) => entry.asset.track === 1)) {
+          setMain(Math.min(...videoFiles.map((entry) => entry.asset.track)) - 1);
+        }
+      } finally { if (!cancelled) setLoading(false); }
+      if (cancelled) return;
+      const availability = recordingMaterialAvailability(video, "subtitle");
+      let failed = false;
+      try {
+        if (availability !== "legacy" && availability !== "pending") {
+          try {
+            const versions = await invoke<VideoSubtitleVersions>("get_video_subtitle_versions", { request: recordingRequest(video) });
+            if (!Array.isArray(versions.tracks)) throw new Error("字幕版本响应无效");
+            if (!cancelled) {
+              setSubtitleVersions(versions.tracks);
+              const selected = versions.tracks.find((track) => track.source === subtitleChoices.current.get(recordingKey(video))) ?? versions.tracks[0];
+              if (selected) { setSubtitleSrt(selected.srt); setSubtitleSource(selected.source); return; }
+            }
+          } catch { failed = true; }
+        }
+        for (const source of ["local", "cloud"]) {
+          const saved = cached.find((entry) => entry.target === source && entry.asset.kind === "subtitle");
+          if (!saved || cancelled) continue;
+          try {
+            const response = await fetch(saved.url);
+            if (!response.ok) { failed = true; continue; }
+            const text = await response.text();
+            if (!cancelled && text.trim()) { setSubtitleSrt(text); return; }
+          } catch { failed = true; }
+        }
+        if (!cancelled) setSubtitleError(failed);
+      } finally {
+        if (!cancelled) setSubtitleLoading(false);
+      }
     })();
     return () => { cancelled = true; };
-  }, [video, retry]);
+    // The initial source can also change within the same recording without reloading its metadata.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [video, retry, account]);
 
   // The proxy is shared with classroom live playback; App stops it when exiting.
-  // Closing a recording must not stop a live player that is starting on the same port.
-
   useEffect(() => {
     const primary = mainRef.current;
-    const sub = subRef.current;
-    if (!primary || !sub || !sync) return;
-    const play = () => { void sub.play().catch(() => {}); };
-    const pause = () => sub.pause();
-    const synchronize = () => { sub.currentTime = primary.currentTime; sub.playbackRate = primary.playbackRate; };
-    const loaded = () => { synchronize(); if (!primary.paused) play(); };
-    primary.addEventListener("play", play); primary.addEventListener("pause", pause);
-    primary.addEventListener("seeked", synchronize); primary.addEventListener("ratechange", synchronize);
-    sub.addEventListener("loadedmetadata", loaded);
-    if (sub.readyState >= 1) loaded();
-    return () => {
-      primary.removeEventListener("play", play); primary.removeEventListener("pause", pause);
-      primary.removeEventListener("seeked", synchronize); primary.removeEventListener("ratechange", synchronize);
-      sub.removeEventListener("loadedmetadata", loaded);
-    };
-  }, [main, secondary, urls, sync, mainRef, subRef]);
+    if (!primary || !visible) return;
+    const followers: { element: HTMLVideoElement; offset: number }[] = [];
+    if (subRef.current && (sync || useSecondaryAudio)) followers.push({ element: subRef.current, offset: useSecondaryAudio ? offset : 0 });
+    if (audioRef.current) followers.push({ element: audioRef.current, offset });
+    return synchronizeMedia(primary, followers);
+  }, [mainUrl, secondaryUrl, audioUrl, sync, useSecondaryAudio, offset, visible, main, secondary, mainRef, subRef, audioRef]);
 
+  useEffect(() => {
+    const element = mainRef.current;
+    if (element && probeSilence && mainUrl) {
+      return observeSilentVideo(element, () => setQuietUrl(mainUrl));
+    }
+  }, [active, main, mainRef, mainUrl, probeSilence]);
+
+  useEffect(() => () => cancelRateWatch.current?.(), [active, main, mainUrl, probeSilence, visible]);
+
+  const changeRate = (next: number) => {
+    if (!Number.isFinite(next) || next <= 0 || next === rateRef.current) return;
+    cancelRateWatch.current?.();
+    rateRef.current = next;
+    localStorage.setItem("video-playback-rate", String(next));
+    setRate(next);
+    const primary = mainRef.current;
+    if (primary && primary.playbackRate !== next) primary.playbackRate = next;
+    for (const follower of [subRef.current, audioRef.current]) {
+      const followerRate = Math.min(4, next);
+      if (follower && follower.playbackRate !== followerRate) follower.playbackRate = followerRate;
+    }
+    if (primary) cancelRateWatch.current = watchPlaybackAfterRateChange(primary);
+  };
   const remember = () => {
     for (const [index, element] of [[main, mainRef.current], [secondary, subRef.current]] as const) {
-      if (element && index >= 0) playbackStates.current.set(index, { time: element.currentTime, rate: element.playbackRate, paused: element.paused });
+      if (element && index >= 0) playbackStates.current.set(index, { time: element.currentTime, paused: element.paused });
     }
   };
   const restore = (element: HTMLVideoElement | null, index: number) => {
     if (!element) return;
     const saved = playbackStates.current.get(index);
     seekElement(element, saved?.time ?? seek.current);
-    element.playbackRate = saved?.rate ?? 1;
+    element.playbackRate = rateRef.current;
     if (!visible || (saved ? saved.paused : compact)) element.pause();
     else void element.play().catch(() => {});
   };
   const changeMain = (next: number) => {
     remember(); seek.current = mainRef.current?.currentTime ?? 0;
+    setError("");
+    setSourceNotice("");
+    setProxyError(undefined);
     if (next === secondary) setSecondary(main);
     setMain(next);
   };
-  const switchVideo = (key: string) => { if (key === active) return; playbackStates.current.clear(); seek.current = 0; setActive(key); };
-  const playable = (v: CanvasVideo) => v.playable || v.alternatives?.some((a) => a.playable);
-  const nextVideo = () => {
-    const index = session.videos.findIndex((v) => recordingKey(v) === active);
-    const next = session.videos.slice(index + 1).find(playable);
-    if (continuous && next) switchVideo(recordingKey(next));
+  const switchVideo = useCallback((key: string) => {
+    if (key === active) return;
+    setPrompt(undefined);
+    playbackStates.current.clear();
+    seek.current = 0;
+    setActive(key);
+  }, [active]);
+  const playable = (v: CanvasVideo) => canPlayRecording(v, syncStatus);
+  const sectionIndex = session.videos.indexOf(video);
+  const nextIndex = session.videos.findIndex((item, index) => index > sectionIndex && playable(item));
+  const nextKey = nextIndex < 0 ? undefined : recordingKey(session.videos[nextIndex]);
+  const edges = recordingEdges(selectedSubtitle, autoSkipEdges && !showChatter);
+  const seekAll = (time: number) => {
+    seekElement(mainRef.current, time);
+    if (subRef.current && (sync || useSecondaryAudio)) {
+      seekElement(subRef.current, alignedTime(time, useSecondaryAudio ? offset : 0, subRef.current.duration));
+    }
+    if (audioRef.current) seekElement(audioRef.current, alignedTime(time, offset, audioRef.current.duration));
   };
-  return <Card sx={{ ...surfaceCardSx, minWidth: 0, ...(mini ? { position: "fixed", bottom: 16,
-    right: "calc(16px + var(--canvas-agent-dock-width, 0px))", width: { xs: "calc(100vw - 32px)", sm: 380 }, zIndex: 1100, boxShadow: 8 } : {}) }}>
-    {!compact && <Box sx={{ p: 1.5 }}><Stack direction="row" alignItems="center" justifyContent="space-between" gap={1}>
-      <Typography fontWeight={700} noWrap title={session.title} sx={{ minWidth: 0, flex: 1 }}>{session.title}</Typography><Stack direction="row"><Button onClick={() => { setMini(!mini); onMiniChange?.(!mini); }}>{mini ? "展开" : "迷你播放"}</Button><Button onClick={onClose}>关闭播放</Button></Stack>
-    </Stack></Box>}
-    <CardContent sx={{ pt: 0, p: mini || compact ? 1 : 2 }}>
-      <Box sx={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 2 }}>
-        <Stack spacing={1.5} sx={{ minWidth: 0 }}>
-          {error && (proxyError
-            ? <PlaybackProxyAlert error={proxyError} onRetry={() => setRetry((v) => v + 1)} />
-            : <Alert severity="error" action={<Button onClick={() => setRetry((v) => v + 1)}>重试</Button>}>{error}</Alert>)}
-          <Box sx={{ bgcolor: "#000", aspectRatio: "16/9", position: "relative", overflow: "hidden", borderRadius: "8px" }}>
-            {loading && <CircularProgress sx={{ position: "absolute", top: "45%", left: "48%" }} />}
-            {urls[main] && <video key={`${active}:${main}`} ref={attachMain} src={urls[main]} controls autoPlay={!compact && visible} preload="auto"
-              onLoadedMetadata={() => restore(mainRef.current, main)}
+  const manualSeek = (time: number) => {
+    const target = alignedTime(time, 0, mainRef.current?.duration ?? Infinity);
+    manualSeeks.current.set(active, Math.min(target, manualSeeks.current.get(active) ?? Infinity));
+    if (prompt?.kind === "trailing" && edges.end !== undefined && target < edges.end) trailingHandled.current.delete(active);
+    setPrompt(undefined);
+    seekAll(target);
+    setPlayback((previous) => ({ ...previous, time: target }));
+  };
+  const startPrompt = (kind: PlaybackPrompt["kind"], seconds?: number, position?: number) => {
+    const now = Date.now();
+    setClock(now);
+    setPrompt({ key: active, kind, until: seconds === undefined ? undefined : now + seconds * 1000, position });
+  };
+  const checkEdges = (element: HTMLVideoElement) => {
+    if (!visible || element.paused || element.seeking) return;
+    const { start, end } = edges;
+    if (start !== undefined && element.currentTime < start - 1 && !citationKeys.current.has(active)
+      && !leadingHandled.current.has(active) && (manualSeeks.current.get(active) ?? Infinity) >= start + 1) {
+      leadingHandled.current.add(active);
+      seekAll(start);
+      startPrompt("leading", 4, start);
+      return;
+    }
+    if (end !== undefined && element.currentTime >= end
+      && (!Number.isFinite(element.duration) || element.duration - end >= 5) && !trailingHandled.current.has(active)
+      && !advanceSuppressed.current.has(active)) {
+      trailingHandled.current.add(active);
+      if (continuous && nextKey) startPrompt("trailing", 4);
+      else startPrompt("tail");
+    }
+  };
+  const updatePlayback = (element: HTMLVideoElement) => {
+    const ranges = element.buffered;
+    setPlayback({
+      paused: element.paused, time: element.currentTime,
+      duration: Number.isFinite(element.duration) ? element.duration : 0,
+      buffered: Array.from({ length: ranges.length }, (_, index) => ({ start: ranges.start(index), end: ranges.end(index) })),
+    });
+    checkEdges(element);
+  };
+  useEffect(() => {
+    if (mainRef.current) checkEdges(mainRef.current);
+    // Existing playback may already be running when the subtitle boundaries arrive.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [edges.start, edges.end, mainUrl, visible]);
+
+  const nextPrompt = prompt?.kind === "trailing" || prompt?.kind === "ended";
+  const currentPrompt = visible && prompt?.key === active && (!nextPrompt || continuous && nextKey)
+    && (prompt.kind === "ended" || (prompt.kind === "leading" ? edges.start !== undefined : edges.end !== undefined)) ? prompt : undefined;
+  useEffect(() => {
+    if (!currentPrompt) {
+      if (prompt) setPrompt(undefined);
+      return;
+    }
+    if (currentPrompt.until === undefined) return;
+    const until = currentPrompt.until;
+    const tick = window.setInterval(() => setClock(Date.now()), 200);
+    const finish = window.setTimeout(() => {
+      setPrompt(undefined);
+      if (nextPrompt && nextKey) switchVideo(nextKey);
+    }, Math.max(0, until - Date.now()));
+    return () => { window.clearInterval(tick); window.clearTimeout(finish); };
+  }, [currentPrompt, nextPrompt, nextKey, prompt, switchVideo]);
+
+  const ended = (element: HTMLVideoElement) => {
+    updatePlayback(element);
+    if (visible && continuous && nextKey && !advanceSuppressed.current.has(active) && !nextPrompt) startPrompt("ended", 3);
+  };
+  const wake = useCallback(() => {
+    setControlsAwake(true);
+    window.clearTimeout(idleTimer.current);
+    idleTimer.current = window.setTimeout(() => setControlsAwake(false), 2500);
+  }, []);
+  useEffect(() => () => {
+    window.clearTimeout(idleTimer.current);
+    window.clearTimeout(clickTimer.current);
+    stopResize.current?.();
+  }, [active]);
+  useEffect(() => {
+    const onFullscreen = () => { setFullscreen(document.fullscreenElement === stageRef.current); wake(); };
+    document.addEventListener("fullscreenchange", onFullscreen);
+    return () => document.removeEventListener("fullscreenchange", onFullscreen);
+  }, [wake]);
+
+  const toggleFullscreen = async () => {
+    const stage = stageRef.current;
+    try {
+      if (document.fullscreenElement === stage) await document.exitFullscreen?.();
+      else await stage?.requestFullscreen?.();
+    } catch (error) { setSourceNotice(videoErrorMessage(error)); }
+  };
+  const togglePlay = () => {
+    wake();
+    const element = mainRef.current;
+    if (!element) return;
+    if (element.paused) void element.play().catch(() => {});
+    else element.pause();
+  };
+  const changeVolume = (next: number) => {
+    const level = Math.round(Math.max(0, Math.min(1, next)) * 100) / 100;
+    if (level > 0) lastAudibleVolume.current = level;
+    setVolume(level);
+    setMuted(false);
+  };
+  const toggleMute = () => {
+    if (volume === 0) changeVolume(lastAudibleVolume.current);
+    else setMuted((previous) => !previous);
+  };
+  useEffect(() => {
+    for (const element of [mainRef.current, subRef.current, audioRef.current]) {
+      if (element) element.volume = volume;
+    }
+  }, [volume, mainUrl, secondaryUrl, audioUrl, mainRef, subRef, audioRef]);
+
+  useEffect(() => {
+    if (!visible) return;
+    const key = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable]:not([contenteditable=false]), [role=textbox], [role=combobox], [role=slider], [role=menu]")) return;
+      const shortcut = event.code === "Space" ? " " : event.key.toLowerCase();
+      if (shortcut === " " && event.target instanceof Element && event.target.closest("button, a")) return;
+      const element = mainRef.current;
+      if (!element) return;
+      switch (shortcut) {
+        case " ": case "k": togglePlay(); break;
+        case "arrowleft": manualSeek(element.currentTime - 5); break;
+        case "arrowright": manualSeek(element.currentTime + 5); break;
+        case "arrowup": changeVolume(volume + 0.1); break;
+        case "arrowdown": changeVolume(volume - 0.1); break;
+        case "[": case "]": {
+          const next = shortcut === "]" ? videoRates.find((speed) => speed > rateRef.current) : [...videoRates].reverse().find((speed) => speed < rateRef.current);
+          if (next !== undefined) changeRate(next);
+          break;
+        }
+        case "f": void toggleFullscreen(); break;
+        case "m": toggleMute(); break;
+        case "c": setCaptions((previous) => !previous); break;
+        default: return;
+      }
+      wake();
+      event.preventDefault();
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  });
+  const pictureInPicture = async () => {
+    const element = mainRef.current;
+    if (!element) return;
+    try {
+      if (isVideoInPictureInPicture(element)) await exitVideoPictureInPicture(element);
+      else await restoreVideoPictureInPicture(element);
+    } catch (error) { setSourceNotice(videoErrorMessage(error)); }
+  };
+  useEffect(() => {
+    if (!downloadNotice) return;
+    const timer = window.setTimeout(() => setDownloadNotice(""), 3500);
+    return () => window.clearTimeout(timer);
+  }, [downloadNotice]);
+  useEffect(() => {
+    if (!sourceNotice) return;
+    const timer = window.setTimeout(() => setSourceNotice(""), 3500);
+    return () => window.clearTimeout(timer);
+  }, [sourceNotice]);
+  useEffect(() => {
+    if (mainUrl && preferredSource && primarySource && preferredSource !== primarySource) {
+      setSourceNotice(`当前机位已切换至${sourceLabels[primarySource]}播放`);
+    }
+  }, [mainUrl, preferredSource, primarySource]);
+
+  const switchSource = (source: PlaybackSource) => {
+    remember();
+    setFailedUrls((urls) => urls.filter((url) => url !== sourcesFor(main)[source]));
+    setError("");
+    setSourceNotice("");
+    setPreferredSource(source);
+  };
+  const mediaError = (index: number, url: string) => {
+    remember();
+    setFailedUrls((previous) => [...previous, url]);
+    if (index !== main) return;
+    setProxyError(undefined);
+    if (availableFor(index).some((source) => sourcesFor(index)[source] !== url)) {
+      setError("");
+      setSourceNotice("当前播放源暂不可用，已尝试切换");
+    } else {
+      setError("视频加载失败，请重试或切换机位");
+    }
+  };
+  const controlsShown = controlsAwake || playback.paused || !!panel;
+  const markedEdges = selectedSubtitle?.source === "local" && !showChatter ? selectedSubtitle : undefined;
+  const popupContainer = () => fullscreen ? stageRef.current : document.body;
+  const timeLabel = (item: CanvasVideo) => item.courseBeginTime.split(/[ T]/)[1]?.slice(0, 5) || item.videoName;
+  const topic = recordingTopic(video, topics);
+  const quietSuggestion = main > 0 && !!fallbackUrl && quietUrl === mainUrl && chosenAudio < 0 && audioChoices[choiceKey] === undefined;
+  const choice = (label: string, selected: boolean, action: () => void, centered = false) =>
+    <Button key={label} size="small" color="inherit" aria-pressed={selected} onClick={action} sx={{
+      justifyContent: centered ? "center" : "flex-start", minWidth: 0, px: 1, py: 0.4, borderRadius: "6px",
+      fontSize: 12.5, fontWeight: selected ? 600 : 500, fontVariantNumeric: "tabular-nums", textTransform: "none",
+      bgcolor: selected ? "primary.main" : "rgba(255,255,255,.08)",
+      color: selected ? "#fff" : "rgba(255,255,255,.88)",
+      "&:hover": { bgcolor: selected ? "primary.dark" : "rgba(255,255,255,.16)" },
+    }}>{label}</Button>;
+  const listChoice = (label: string, selected: boolean, action: () => void) =>
+    <Button key={label} size="small" color="inherit" fullWidth aria-pressed={selected} onClick={action} sx={{
+      justifyContent: "space-between", minWidth: 0, px: 1, py: 0.5, borderRadius: "6px", fontSize: 12.5,
+      fontWeight: selected ? 600 : 400, textTransform: "none",
+      bgcolor: selected ? "rgba(255,255,255,.14)" : "transparent",
+      color: selected ? "#fff" : "rgba(255,255,255,.82)",
+      "&:hover": { bgcolor: "rgba(255,255,255,.12)" },
+    }}>
+      <span>{label}</span>
+      {selected && <CheckRoundedIcon sx={{ fontSize: 15, ml: 1 }} />}
+    </Button>;
+  const subtleAction = (label: string, action: () => void, disabled = false, title?: string) =>
+    <Button size="small" color="inherit" disabled={disabled} title={title} onClick={action} sx={{
+      minWidth: 0, px: 1, py: 0.35, borderRadius: "6px", fontSize: 12, textTransform: "none",
+      bgcolor: "rgba(255,255,255,.1)", color: "rgba(255,255,255,.92)",
+      "&:hover": { bgcolor: "rgba(255,255,255,.18)" },
+      "&.Mui-disabled": { color: "rgba(255,255,255,.38)", bgcolor: "rgba(255,255,255,.05)" },
+    }}>{label}</Button>;
+  const panelDivider = <Divider sx={{ borderColor: "rgba(255,255,255,.1)", my: 0.25 }} />;
+  const panelHeading = (label: string) => <Typography sx={{ fontSize: 11.5, fontWeight: 600, color: "rgba(255,255,255,.58)", letterSpacing: "0.02em" }}>{label}</Typography>;
+  const darkSliderSx = { color: "#fff", py: 0.75, "& .MuiSlider-rail": { opacity: 0.24 }, "& .MuiSlider-thumb": { width: 12, height: 12 } };
+  const toggle = (label: string, checked: boolean, change: (checked: boolean) => void) =>
+    <FormControlLabel label={label} labelPlacement="start" sx={{
+      m: 0, width: "100%", justifyContent: "space-between", gap: 1,
+      "& .MuiFormControlLabel-label": { fontSize: 12.5, color: "rgba(255,255,255,.9)" },
+    }} control={<Switch size="small" checked={checked}
+      slotProps={{ input: { role: "switch" } }} onChange={(_, value) => change(value)} />} />;
+  const startSecondaryResize = (event: ReactPointerEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const stageWidth = stageRef.current?.getBoundingClientRect().width ?? 0;
+    const overlayWidth = overlayRef.current?.getBoundingClientRect().width ?? 0;
+    if (stageWidth <= 0) return;
+    const startX = event.clientX;
+    const startWidth = overlayWidth > 0 ? overlayWidth : stageWidth * (size / 100);
+    stopResize.current?.();
+    const onMove = (move: PointerEvent) => {
+      const next = Math.round(Math.max(12, Math.min(60, ((startWidth + (move.clientX - startX)) / stageWidth) * 100)));
+      setSize(next);
+    };
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      if (stopResize.current === cleanup) stopResize.current = undefined;
+    };
+    stopResize.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
+  };
+  const changeSecondary = (index: number) => { remember(); setSecondary(index); };
+  const borrowAudio = (index: number) => { chooseAudio(index); setPanel(undefined); };
+  const promptButton = (text: string, action: () => void) =>
+    <Button size="small" color="inherit" onClick={action} sx={{ px: 0.75, py: 0, minWidth: 0 }}>{text}</Button>;
+  const stopAdvance = () => { advanceSuppressed.current.add(active); setPrompt(undefined); };
+  const autoAdvance = () => { if (nextKey) switchVideo(nextKey); };
+  const labels: Record<PlayerPanel, string> = { speed: "倍速", camera: "机位与播放源", subtitle: "字幕", settings: "播放设置", chapters: "视频分段" };
+  const subtitleAvailability = recordingMaterialAvailability(video, "subtitle");
+  const subtitleStatus = subtitleLoading ? "正在读取字幕" : subtitleError ? "字幕读取失败"
+    : subtitleAvailability === "legacy" ? "旧版课堂视频来源不提供字幕"
+    : subtitleAvailability === "pending" ? videoMaterialMessages.subtitlePending
+    : "暂无播放字幕";
+  const hideNativeCaptions = (track: HTMLTrackElement | null) => {
+    if (track?.track) track.track.mode = "hidden";
+  };
+  const activeProofread = proofreading?.key === active ? proofreading : undefined;
+  const alerts = <>
+    {error && (proxyError
+      ? <PlaybackProxyAlert error={proxyError} onRetry={() => setRetry((value) => value + 1)} />
+      : <Alert severity="error" action={<Button onClick={() => setRetry((value) => value + 1)}>重试</Button>}>{error}</Alert>)}
+    {activeProofread && (activeProofread.running || activeProofread.error) && <Alert
+      severity={activeProofread.error ? "error" : "info"} icon={activeProofread.running ? <CircularProgress size={18} /> : undefined}>{activeProofread.message}</Alert>}
+  </>;
+  const popoverContent: Record<PlayerPanel, ReactNode> = {
+    chapters: chapters.map((chapter) => {
+      const current = chapterAt(chapters, playback.time) === chapter;
+      return <Button key={`${chapter.startSec}:${chapter.endSec}`} color="inherit" aria-current={current || undefined}
+        onClick={() => { manualSeek(chapter.startSec); setPanel(undefined); wake(); }}
+        sx={{ justifyContent: "flex-start", textAlign: "left", bgcolor: current ? "rgba(255,255,255,.16)" : undefined }}>
+        <Stack minWidth={0}>
+          <Typography variant="caption" color="inherit" sx={{ opacity: 0.75 }}>{playbackTime(chapter.startSec)}–{playbackTime(chapter.endSec)}</Typography>
+          <Typography variant="body2" fontWeight={600}>{chapter.title}</Typography>
+          {chapter.overview && <Typography variant="caption" sx={{ display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden", opacity: 0.75 }}>{chapter.overview}</Typography>}
+        </Stack>
+      </Button>;
+    }),
+    speed: <>
+      {panelHeading("倍速")}
+      <Box sx={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 0.5 }}>
+        {[...new Set([...videoRates, rate])].sort((a, b) => a - b).map((speed) =>
+          choice(`${Number.isInteger(speed) ? speed.toFixed(1) : speed}x`, rate === speed, () => { changeRate(speed); setPanel(undefined); }, true))}
+      </Box>
+    </>,
+    camera: <>
+      {panelHeading("主机位")}
+      <Stack direction="row" flexWrap="wrap" gap={0.5}>{cameraIndices.map((index) =>
+        choice(`机位 ${index + 1}`, main === index, () => { if (main !== index) changeMain(index); }))}</Stack>
+      {cameraIndices.length > 1 && <>
+        {panelDivider}
+        {panelHeading("副屏")}
+        <Stack direction="row" flexWrap="wrap" gap={0.5}>
+          {choice("关闭副屏", secondary < 0, () => changeSecondary(-1))}
+          {cameraIndices.filter((index) => main !== index).map((index) =>
+            choice(`副屏机位 ${index + 1}`, secondary === index, () => changeSecondary(index)))}
+        </Stack>
+        {secondary >= 0 && subtleAction("交换主副屏", () => changeMain(secondary))}
+      </>}
+      {availableFor(main, true).length > 1 && <>
+        {panelDivider}
+        {panelHeading("播放源")}
+        <Stack direction="row" flexWrap="wrap" gap={0.5}>{availableFor(main, true).map((source) =>
+          choice(sourceLabels[source], primarySource === source, () => switchSource(source)))}</Stack>
+      </>}
+      {(audioUrl || quietSuggestion || (!audioUrl && main > 0 && fallbackUrl)) && panelDivider}
+      {audioUrl && <Stack direction="row" flexWrap="wrap" alignItems="center" justifyContent="space-between" gap={0.5}>
+        <Typography sx={{ fontSize: 12, color: "rgba(255,255,255,.72)" }}>已借用机位 {chosenAudio + 1} 声音</Typography>
+        {subtleAction("恢复当前机位原声", () => borrowAudio(-1))}
+      </Stack>}
+      {quietSuggestion && subtleAction("检测到无声 · 借用机位 1 声音", () => borrowAudio(0))}
+      {!quietSuggestion && !audioUrl && main > 0 && fallbackUrl &&
+        subtleAction("借用机位 1 声音", () => borrowAudio(0))}
+    </>,
+    subtitle: <>
+      {toggle("显示字幕", captions, setCaptions)}
+      {subtitleVersions.length > 0 && <>
+        {panelDivider}
+        <Stack spacing={0.25}>
+          {subtitleVersions.map((track) => listChoice(subtitleLabels[track.source], track.source === subtitleSource, () => chooseSubtitle(track.source)))}
+        </Stack>
+      </>}
+      {!!selectedSubtitle?.chatterCount && <>
+        {panelDivider}
+        {toggle("显示课前课后字幕", showChatter, (checked) => {
+          setShowChatter(checked);
+          setSubtitleSrt(checked ? selectedSubtitle.fullSrt : selectedSubtitle.srt);
+        })}
+      </>}
+      {!subtitleSrt && <Typography sx={{ fontSize: 12, color: "rgba(255,255,255,.58)" }}>
+        {subtitleStatus}
+      </Typography>}
+      {!!subtitleSrt && !subtitleVersions.some((track) => track.source === "canvasAi") && <>
+        {panelDivider}
+        {subtleAction(
+          proofreading?.running ? "精校中…" : subtitleVersions.some((track) => track.source === "local") ? "重新精校字幕" : "AI 精校字幕",
+          () => void proofread(),
+          loading || !!proofreading?.running,
+          "将当前小节字幕发送至设置中的模型服务，精校后更新播放字幕并生成课程主题。",
+        )}
+      </>}
+    </>,
+    settings: <>
+      {cameraIndices.length > 1 && <>
+        {panelHeading("伴音来源")}
+        <Stack direction="row" flexWrap="wrap" gap={0.5}>
+          {choice("当前机位原声", !audioUrl, () => chooseAudio(-1))}
+          {cameraIndices.filter((index) => index !== main).map((index) =>
+            choice(`借用机位 ${index + 1} 声音`, !!audioUrl && chosenAudio === index, () => chooseAudio(index)))}
+        </Stack>
+      </>}
+      {audioUrl && <>
+        {toggle("保留当前机位原声（混音）", mix, setMix)}
+        <Stack spacing={0.25}>
+          <Typography sx={{ fontSize: 12, fontVariantNumeric: "tabular-nums", color: "rgba(255,255,255,.82)" }}>
+            伴音偏移 {offset > 0 ? "+" : ""}{offset.toFixed(2)} 秒
+          </Typography>
+          <Box sx={{ px: "6px" }}>
+            <Slider size="small" aria-label="伴音偏移" value={offset} min={-5} max={5} step={0.05} sx={darkSliderSx} onChange={(_, value) => changeOffset(value as number)} />
+          </Box>
+          <Stack direction="row" gap={0.5} flexWrap="wrap">
+            {subtleAction("-0.5 秒", () => changeOffset(offset - 0.5))}
+            {subtleAction("+0.5 秒", () => changeOffset(offset + 0.5))}
+            {subtleAction("重置为 0", () => changeOffset(0))}
+          </Stack>
+        </Stack>
+      </>}
+      {cameraIndices.length > 1 && panelDivider}
+      {panelHeading("播放衔接")}
+      {toggle("自动跳过课前课后片段", autoSkipEdges, (checked) => {
+        localStorage.setItem("video-auto-skip-edges", String(checked));
+        setAutoSkipEdges(checked);
+      })}
+      {toggle("连续播放下一节", continuous, setContinuous)}
+      {secondary >= 0 && <>
+        {panelDivider}
+        {panelHeading("副屏")}
+        {toggle("双屏同步", sync, setSync)}
+        <Stack spacing={0.25}>
+          <Stack direction="row" justifyContent="space-between" alignItems="center">
+            <Typography sx={{ fontSize: 12, color: "rgba(255,255,255,.72)" }}>副屏大小</Typography>
+            <Typography sx={{ fontSize: 12, fontVariantNumeric: "tabular-nums", color: "#fff" }}>{size}%</Typography>
+          </Stack>
+          <Box sx={{ px: "6px" }}>
+            <Slider size="small" aria-label="副屏大小" value={size} min={0} max={60} sx={darkSliderSx} onChange={(_, value) => setSize(value as number)} />
+          </Box>
+          <Stack direction="row" justifyContent="space-between" alignItems="center">
+            <Typography sx={{ fontSize: 12, color: "rgba(255,255,255,.72)" }}>副屏透明度</Typography>
+            <Typography sx={{ fontSize: 12, fontVariantNumeric: "tabular-nums", color: "#fff" }}>{Math.round(opacity * 100)}%</Typography>
+          </Stack>
+          <Box sx={{ px: "6px" }}>
+            <Slider size="small" aria-label="副屏透明度" value={opacity} min={0.1} max={1} step={0.05} sx={darkSliderSx} onChange={(_, value) => setOpacity(value as number)} />
+          </Box>
+        </Stack>
+      </>}
+    </>,
+  };
+
+  return <Card sx={{ ...surfaceCardSx, minWidth: 0, p: 1 }}>
+    <Stack spacing={0.75}>
+      {!fullscreen && alerts}
+      <Box ref={stageRef} aria-label="录像播放画面" onPointerMove={wake} onPointerDown={wake} onKeyDown={wake} sx={{
+        bgcolor: "#000", aspectRatio: "16/9", position: "relative", overflow: "hidden", borderRadius: "8px", containerType: "inline-size",
+        cursor: controlsShown ? undefined : "none", "&:fullscreen": { width: "100%", height: "100%", borderRadius: 0 },
+      }}>
+        {loading && <CircularProgress sx={{ position: "absolute", top: "45%", left: "48%" }} />}
+        {mainUrl && <video key={`${active}:${main}:${mainUrl}:${probeSilence}`} ref={attachMain} src={mainUrl}
+          crossOrigin={mainUrl.startsWith("http://localhost:") ? "anonymous" : undefined} playsInline autoPlay={!compact && visible} preload="auto"
+          onLoadedMetadata={(event) => { setError(""); setProxyError(undefined); restore(mainRef.current, main); updatePlayback(event.currentTarget); }}
+          onCanPlay={(event) => { applyPendingSeek(event.currentTarget); updatePlayback(event.currentTarget); }}
+          onProgress={(event) => { applyPendingSeek(event.currentTarget); updatePlayback(event.currentTarget); }}
+          onSeeked={(event) => { applyPendingSeek(event.currentTarget, false); updatePlayback(event.currentTarget); }}
+          onTimeUpdate={(event) => updatePlayback(event.currentTarget)}
+          onPlay={(event) => { wake(); updatePlayback(event.currentTarget); }}
+          onPause={(event) => updatePlayback(event.currentTarget)}
+          onClick={(event) => {
+            wake();
+            if (event.detail > 1) return;
+            window.clearTimeout(clickTimer.current);
+            clickTimer.current = window.setTimeout(togglePlay, 230);
+          }}
+          onDoubleClick={() => { window.clearTimeout(clickTimer.current); void toggleFullscreen(); }}
+          muted={muted || !!audioUrl && !mix} onRateChange={(event) => changeRate(event.currentTarget.playbackRate)}
+          onEnded={(event) => ended(event.currentTarget)} onError={() => mediaError(main, mainUrl)}
+          style={{ width: "100%", height: "100%", display: "block", objectFit: "contain" }}>
+          {subtitle && <track ref={hideNativeCaptions} key={subtitle} kind="subtitles" label="中文字幕" srcLang="zh" src={subtitle} default
+            onLoad={(event) => hideNativeCaptions(event.currentTarget)} />}
+        </video>}
+        {secondary >= 0 && secondaryUrl && <Draggable nodeRef={overlayRef} bounds="parent" cancel="button, .pip-resize-handle">
+          <Box ref={overlayRef} sx={{
+            position: "absolute", top: 12, left: 12, width: `${size}%`, opacity, visibility: size === 0 ? "hidden" : "visible",
+            cursor: controlsShown ? "move" : "none", borderRadius: "6px", overflow: "hidden",
+            boxShadow: "0 2px 12px rgba(0,0,0,.55)", border: "1px solid rgba(255,255,255,.22)",
+            "&:hover .camera-controls, &:focus-within .camera-controls": { opacity: 1 },
+          }}>
+            <video key={`${active}:${secondary}:${secondaryUrl}`} ref={attachSub} src={secondaryUrl} playsInline
+              crossOrigin={secondaryUrl.startsWith("http://localhost:") ? "anonymous" : undefined}
+              onLoadedMetadata={() => restore(subRef.current, secondary)}
               onCanPlay={(event) => applyPendingSeek(event.currentTarget)}
               onProgress={(event) => applyPendingSeek(event.currentTarget)}
               onSeeked={(event) => applyPendingSeek(event.currentTarget, false)}
-              onEnded={nextVideo} onError={() => { setProxyError(undefined); setError("视频加载失败，请重试或切换机位"); }}
-              style={{ width: "100%", height: "100%", objectFit: "contain" }}>
-              {subtitle && <track key={subtitle} kind="subtitles" label="中文字幕" srcLang="zh" src={subtitle} default />}
-            </video>}
-            {secondary >= 0 && urls[secondary] && <Draggable nodeRef={overlayRef} bounds="parent" handle=".video-drag-handle">
-              <div ref={overlayRef} style={{ position: "absolute", top: 12, left: 12, width: `${size}%`, opacity, visibility: size === 0 ? "hidden" : "visible" }}>
-                <div className="video-drag-handle" style={{ background: "#222", color: "white", fontSize: 12, cursor: "move", padding: 3 }}>拖动副屏</div>
-                <video key={`${active}:${secondary}`} ref={attachSub} src={urls[secondary]} onLoadedMetadata={() => restore(subRef.current, secondary)}
-                  onCanPlay={(event) => applyPendingSeek(event.currentTarget)}
-                  onProgress={(event) => applyPendingSeek(event.currentTarget)}
-                  onSeeked={(event) => applyPendingSeek(event.currentTarget, false)}
-                  muted controls style={{ width: "100%", display: "block" }} />
-              </div>
-            </Draggable>}
-          </Box>
-          <Stack direction="row" flexWrap="wrap" gap={1} alignItems="center" sx={{ display: mini && !onAsk ? "none" : "flex" }}>
-            {onAsk && <Button size="small" startIcon={<ChatBubbleOutlineRoundedIcon />} onClick={askAtCurrentTime}
-              disabled={loading || !urls[main] || !!error} title="引用当前位置并提问">问 Agents</Button>}
-            {!mini && <>
-              {urls.length > 0 && <WorkspaceSelect size="small" label="主机位" value={main} sx={{ minWidth: 120 }} onChange={(e) => changeMain(+e.target.value)}>{urls.map((_, i) => <MenuItem key={i} value={i}>机位 {i + 1}</MenuItem>)}</WorkspaceSelect>}
-              {urls.length > 1 && <WorkspaceSelect size="small" label="副屏" value={secondary} sx={{ minWidth: 120 }} onChange={(e) => { remember(); setSecondary(+e.target.value); }}>
-                <MenuItem value={-1}>关闭</MenuItem>{urls.map((_, i) => i !== main && <MenuItem key={i} value={i}>机位 {i + 1}</MenuItem>)}
-              </WorkspaceSelect>}
-              {secondary >= 0 && <Button onClick={() => changeMain(secondary)}>交换主副屏</Button>}
-              {!compact && tracks[main] && <Button onClick={() => { enqueueVideoTrack(video, tracks[main], main, course); setDownloadNotice(`机位 ${main + 1} 已加入下载任务`); }}>下载当前机位</Button>}
-              <Button onClick={() => setSettings(!settings)}>播放设置</Button>
-              {onSummarize && <Button variant="contained" disabled={!canSummarizeRecording(video)} onClick={() => onSummarize(video)}>总结当前小节</Button>}
-            </>}
-          </Stack>
-          {!mini && <Stack spacing={1} sx={{ p: 1.5, bgcolor: "action.hover", borderRadius: 1 }}>
-            <Stack direction="row" flexWrap="wrap" gap={1} alignItems="center">
-              <Typography variant="body2">当前小节 · {video.courseBeginTime.split(/[ T]/)[1]?.slice(0, 5) || video.videoName}</Typography>
-              {subtitleVersions.length < 2 && <Chip size="small" color={localProofread || subtitleSource === "canvasAi" ? "success" : "default"} label={subtitleLoading ? "正在读取字幕" : localProofread ? "本地 AI 精校" : subtitleSource === "canvasAi" ? "Canvas AI+" : subtitleSrt ? "Canvas 字幕" : subtitleError ? "字幕读取失败" : "暂无播放字幕"} />}
-              {!compact && subtitleSrt && !subtitleVersions.some((track) => track.source === "canvasAi") && <Button size="small" title="将当前小节字幕发送至设置中的模型服务，精校后更新播放字幕并生成课程主题。" disabled={loading || !!proofreading?.running} onClick={() => void proofread()}>{proofreading?.key === active && proofreading.running ? "精校中…" : "AI 精校字幕"}</Button>}
-              {subtitleVersions.length > 1 && <WorkspaceSelect size="small" label="播放字幕" value={subtitleSource ?? ""} disabled={!!proofreading?.running} onChange={(event) => chooseSubtitle(event.target.value as VideoSubtitleTrack["source"])}>
-                {subtitleVersions.map((track) => <MenuItem key={track.source} value={track.source}>{{ canvas: "Canvas 原始字幕", canvasAi: "Canvas AI+", local: "AI 精校字幕" }[track.source]}</MenuItem>)}
-              </WorkspaceSelect>}
+              muted={muted || !useSecondaryAudio} onError={() => mediaError(secondary, secondaryUrl)} style={{ width: "100%", display: "block" }} />
+            <Stack className="camera-controls" direction="row" alignItems="center" sx={{
+              position: "absolute", inset: "0 0 auto", color: "white", px: 0.5, opacity: 0,
+              transition: "opacity 180ms", background: "linear-gradient(rgba(0,0,0,.85), transparent)",
+            }}>
+              <Typography variant="caption" noWrap sx={{ mr: "auto" }}>机位 {secondary + 1}</Typography>
+              <PlayerIcon label="交换主副屏" onClick={() => changeMain(secondary)}><SwapHorizRoundedIcon /></PlayerIcon>
+              <PlayerIcon label="关闭副屏" onClick={() => changeSecondary(-1)}><CloseRoundedIcon /></PlayerIcon>
             </Stack>
-            {recordingTopic(video, topics) && <Typography variant="body2">{recordingTopic(video, topics)}</Typography>}
-          </Stack>}
-          {downloadNotice && <Alert severity="success" onClose={() => setDownloadNotice("")}>{downloadNotice}</Alert>}
-          {proofreading?.key === active && <Alert severity={proofreading.error ? "error" : proofreading.running ? "info" : "success"} icon={proofreading.running ? <CircularProgress size={18} /> : undefined}>{proofreading.message}</Alert>}
-          <Collapse in={settings && !mini}><Stack spacing={1}>
-            {!!selectedSubtitle?.chatterCount && <FormControlLabel label="显示片头片尾闲聊" control={<Switch checked={showChatter} onChange={(_, checked) => { setShowChatter(checked); setSubtitleSrt(checked ? selectedSubtitle.fullSrt : selectedSubtitle.srt); }} />} />}
-            <FormControlLabel label="连续播放列表" control={<Switch checked={continuous} onChange={(_, value) => setContinuous(value)} />} />
-            {secondary >= 0 && <>
-              <FormControlLabel label="双屏同步" control={<Switch checked={sync} onChange={(_, value) => setSync(value)} />} />
-              <Typography variant="caption">副屏大小 {size}%</Typography><Slider aria-label="副屏大小" value={size} min={0} max={50} onChange={(_, v) => setSize(v as number)} />
-              <Typography variant="caption">副屏透明度</Typography><Slider aria-label="副屏透明度" value={opacity} min={0.1} max={1} step={0.05} onChange={(_, v) => setOpacity(v as number)} />
-            </>}
-          </Stack></Collapse>
+            <Box className="pip-resize-handle" role="separator" aria-label="调整副屏大小" title="拖动调整副屏大小"
+              onPointerDown={startSecondaryResize} sx={{
+                position: "absolute", right: 0, bottom: 0, width: 16, height: 16, cursor: "nwse-resize", touchAction: "none",
+                "&::after": {
+                  content: '""', position: "absolute", right: 3, bottom: 3, width: 7, height: 7,
+                  borderRight: "2px solid rgba(255,255,255,.78)", borderBottom: "2px solid rgba(255,255,255,.78)",
+                  borderBottomRightRadius: "1px",
+                },
+              }} />
+          </Box>
+        </Draggable>}
+        {audioUrl && !useSecondaryAudio && <video key={audioUrl} ref={attachAudio} src={audioUrl} preload="auto" hidden muted={muted}
+          onLoadedMetadata={(event) => { event.currentTarget.playbackRate = rateRef.current; }}
+          onError={() => mediaError(chosenAudio, audioUrl)} />}
+        {cueText && <Box aria-label="中文字幕" sx={{
+          position: "absolute", bottom: 62, left: 0, right: 0, px: 2, textAlign: "center", pointerEvents: "none",
+          "@container (width < 480px)": { bottom: 84 },
+        }}><Typography component="span" sx={{
+          whiteSpace: "pre-wrap", boxDecorationBreak: "clone", px: 0.75, py: 0.3, borderRadius: "4px",
+          bgcolor: "rgba(0,0,0,.82)", color: "white", fontSize: "clamp(12px, 2.8cqi, 26px)", lineHeight: 1.5,
+        }}>{cueText}</Typography></Box>}
+        <Stack sx={{ position: "absolute", top: 8, right: 8, left: 8, pointerEvents: "none", alignItems: "flex-end" }} spacing={0.5}>
+          {fullscreen && <Stack spacing={0.5} sx={{ pointerEvents: "auto" }}>{alerts}</Stack>}
+          {sourceNotice && <PlayerPill onDismiss={() => setSourceNotice("")}>{sourceNotice}</PlayerPill>}
+          {downloadNotice && <PlayerPill onDismiss={() => setDownloadNotice("")}>{downloadNotice}</PlayerPill>}
+          {activeProofread && !activeProofread.running && !activeProofread.error &&
+            <PlayerPill onDismiss={() => setProofreading(undefined)}>{activeProofread.message}</PlayerPill>}
         </Stack>
-        {(!compact || session.videos.length > 1) && <Stack spacing={0.5} sx={{ display: mini ? "none" : "flex", gridColumn: "1 / -1" }}>
-          <Typography variant="subtitle2" sx={{ mb: 1 }}>播放列表 · {session.videos.length} 小节</Typography>
-          {session.videos.map((item, i) => <Button key={recordingKey(item)} variant={recordingKey(item) === active ? "contained" : "text"}
-            disabled={!playable(item)} onClick={() => switchVideo(recordingKey(item))} sx={{ justifyContent: "flex-start", textAlign: "left" }}>
-            第 {i + 1} 小节 · {item.courseBeginTime.split(/[ T]/)[1]?.slice(0, 5) || item.videoName}
-          </Button>)}
-        </Stack>}
+        {currentPrompt && <Box sx={{
+          position: "absolute", bottom: cueText ? 112 : 61, right: 8, left: 8, display: "flex", justifyContent: "flex-end", pointerEvents: "none",
+          "@container (width < 480px)": { bottom: cueText ? 110 : 83 },
+        }}>
+          {currentPrompt.kind === "leading" ? <PlayerPill action={promptButton("回到开头", () => manualSeek(0))}>
+            已跳过课前非授课片段（00:00–{playbackTime(currentPrompt.position ?? 0)}）
+          </PlayerPill> : currentPrompt.kind === "tail" ? <PlayerPill action={promptButton("知道了", () => setPrompt(undefined))}>
+            本节授课已结束（剩余为课后录像）
+          </PlayerPill> : <PlayerPill action={<>
+            {promptButton("立即播放", autoAdvance)}{promptButton("留在本节", stopAdvance)}
+          </>}>
+            {currentPrompt.kind === "trailing" ? "本节授课已结束" : "本节播放结束"} · {Math.max(1, Math.ceil(((currentPrompt.until ?? clock) - clock) / 1000))} 秒后播放第 {nextIndex + 1} 节
+          </PlayerPill>}
+        </Box>}
+        {mainUrl && <VideoPlayerControls key={active} {...playback} chapters={chapters} shown={controlsShown} muted={muted || volume === 0} volume={volume}
+          start={markedEdges?.hasLeadingExcluded && markedEdges.contentStartMs !== undefined ? markedEdges.contentStartMs / 1000 : undefined}
+          end={markedEdges?.hasTrailingExcluded && markedEdges.contentEndMs !== undefined ? markedEdges.contentEndMs / 1000 : undefined}
+          next={nextKey ? autoAdvance : undefined} rate={rate} camera={`机位 ${main + 1}${secondary >= 0 ? " · 双屏" : ""}`}
+          captions={captions} pictureInPicture={typeof mainRef.current?.requestPictureInPicture === "function" && document.pictureInPictureEnabled !== false
+            ? () => void pictureInPicture() : undefined}
+          fullscreen={fullscreen} toggleFullscreen={() => void toggleFullscreen()} togglePlay={togglePlay} toggleMute={toggleMute}
+          changeVolume={changeVolume} seek={manualSeek} openPanel={(key, anchor) => setPanel({ key, anchor })} panel={panel?.key} wake={wake} />}
+        <Popover open={visible && !!panel} anchorEl={panel?.anchor} onClose={() => { setPanel(undefined); wake(); }}
+          container={popupContainer} disableScrollLock anchorOrigin={{ vertical: "top", horizontal: "right" }}
+          transformOrigin={{ vertical: "bottom", horizontal: "right" }}
+          slotProps={{
+            paper: {
+              role: "dialog",
+              "aria-labelledby": panelId,
+              sx: {
+                mt: "-8px",
+                overflow: "hidden",
+                width: panel?.key === "chapters" ? 340 : panel?.key === "speed" ? 216 : panel?.key === "settings" ? 280 : 256,
+                maxWidth: "calc(100% - 16px)",
+                bgcolor: "rgba(20, 22, 26, 0.94)",
+                backdropFilter: "blur(14px)",
+                color: "#f3f4f6",
+                border: "1px solid rgba(255,255,255,.14)",
+                borderRadius: "10px",
+                boxShadow: "0 10px 30px rgba(0,0,0,.45)",
+              },
+            },
+          }}>
+          {panel && <>
+            <Box id={panelId} sx={{ position: "absolute", top: 0, left: 0, width: 1, height: 1, overflow: "hidden", clipPath: "inset(50%)" }}>{labels[panel.key]}</Box>
+            <Box sx={{ maxHeight: "min(75vh, 480px)", overflowY: "auto", overflowX: "hidden", scrollbarWidth: "thin" }}>
+              <Stack sx={{ gap: "7px", p: "10px" }}>
+                {popoverContent[panel.key]}
+              </Stack>
+            </Box>
+          </>}
+        </Popover>
       </Box>
-    </CardContent>
+      <Stack direction="row" alignItems="center" gap={0.75} flexWrap="wrap" sx={{ px: 0.25 }}>
+        <Stack direction="row" alignItems="center" gap={0.5} flexWrap="wrap" sx={{ minWidth: 0, flex: "1 1 200px" }}>
+          {(!compact || session.videos.length > 1) && <Stack direction="row" gap={0.5} aria-label="播放列表"
+            sx={{ overflowX: "auto", minWidth: 0, maxWidth: "100%" }}>
+            {session.videos.map((item, index) => <Button key={recordingKey(item)} size="small" variant={recordingKey(item) === active ? "contained" : "outlined"}
+              aria-current={recordingKey(item) === active || undefined} disabled={!playable(item)} onClick={() => switchVideo(recordingKey(item))}
+              sx={{ whiteSpace: "nowrap", flexShrink: 0, borderRadius: "6px", py: 0.2, px: 1, minHeight: 26 }}>第 {index + 1} 节 · {timeLabel(item)}</Button>)}
+          </Stack>}
+          {topic && <Tooltip title={topic} slotProps={{ popper: { container: popupContainer } }}>
+            <Typography variant="caption" noWrap sx={{ minWidth: 0, color: "text.secondary" }}>{topic}</Typography>
+          </Tooltip>}
+          {primarySource && primarySource !== "online" && <Chip size="small" label={sourceLabels[primarySource]} sx={{ height: 22 }} />}
+          {audioUrl && <Typography variant="caption" color="text.secondary" noWrap>已借用机位 {chosenAudio + 1} 声音</Typography>}
+          {quietSuggestion && <Button size="small" onClick={() => chooseAudio(0)}>检测到无声 · 借用机位 1 声音</Button>}
+        </Stack>
+        <Stack direction="row" alignItems="center" gap={0.25} flexWrap="wrap" sx={{ ml: "auto" }}>
+          {onAsk && <Button size="small" startIcon={<ChatBubbleOutlineRoundedIcon />} onClick={askAtCurrentTime}
+            disabled={loading || !mainUrl || !!error} title="引用当前位置并提问">问 Agents</Button>}
+          {onSummarize && <Button size="small" startIcon={<AutoAwesomeRoundedIcon />} disabled={!canSummarizeRecording(video)} onClick={() => onSummarize(video)}>总结当前小节</Button>}
+          {tracks[main] && <Button size="small" startIcon={<DownloadRoundedIcon />}
+            onClick={() => setDownload({ video, track: tracks[main], index: main })}>下载当前小节</Button>}
+          {primarySource === "cloud" && cloudFile && <Button size="small" onClick={() => {
+            void openVideoCloudFile(cloudFile.path).catch((error) => setSourceNotice(`打开云盘文件失败：${videoErrorMessage(error)}`));
+          }}>在浏览器打开云盘视频</Button>}
+          <IconButton size="small" aria-label="关闭播放" title="关闭播放" onClick={onClose}><CloseRoundedIcon fontSize="small" /></IconButton>
+        </Stack>
+      </Stack>
+    </Stack>
+    <Dialog open={visible && !!download} container={popupContainer} onClose={() => setDownload(undefined)}
+      fullWidth maxWidth="xs" aria-labelledby={downloadTitleId}>
+      <DialogTitle id={downloadTitleId}>下载当前小节</DialogTitle>
+      {download && <>
+        <DialogContent>{download.video.videoName} · 机位 {download.index + 1}</DialogContent>
+        <DialogActions>
+          {onDownload && <Button sx={{ mr: "auto" }} onClick={() => {
+            setDownload(undefined);
+            onDownload(download.video, download.index + 1);
+          }}>更多下载选项</Button>}
+          <Button onClick={() => setDownload(undefined)}>取消</Button>
+          <Button variant="contained" onClick={() => {
+            enqueueVideoTrack(download.video, download.track, download.index, course);
+            setDownloadNotice(`机位 ${download.index + 1} 已加入下载任务`);
+            setDownload(undefined);
+          }}>确认下载</Button>
+        </DialogActions>
+      </>}
+    </Dialog>
   </Card>;
 }

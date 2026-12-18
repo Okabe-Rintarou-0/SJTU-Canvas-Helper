@@ -2,16 +2,10 @@
 use crate::error::Result;
 #[cfg(test)]
 use std::fs;
-use std::fs::File;
-use std::io::{Seek, SeekFrom, Write};
+#[cfg(test)]
+use std::{fs::File, io::Write};
 #[cfg(test)]
 use uuid::Uuid;
-
-pub fn write_file_at_offset(file: &mut File, data: &[u8], offset: u64) -> std::io::Result<()> {
-    file.seek(SeekFrom::Start(offset))?;
-    file.write_all(data)?;
-    Ok(())
-}
 
 pub fn get_file_name(file_path: &str) -> String {
     file_path

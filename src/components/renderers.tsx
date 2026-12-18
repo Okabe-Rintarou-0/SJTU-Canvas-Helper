@@ -5,6 +5,7 @@ import { VideoRenderer, type DocRenderer, type DocRendererProps } from "@cyntler
 import AudioRenderer from "./audio_renderer";
 import ImageRenderer from "./img_renderer";
 import MovRenderer from "./mov_renderer";
+import { ARCHIVE_PREVIEW_TYPES } from "./preview_file_loader";
 
 function lazyRenderer(
     load: () => Promise<{ default: ComponentType<DocRendererProps> }>,
@@ -32,7 +33,7 @@ const PdfRenderer = lazyRenderer(() => import("./pdf_renderer"), ['pdf'], 1, com
 const PptxRenderer = lazyRenderer(() => import("./pptx_renderer"), ["pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"], 1, completeFileLoad);
 const CodeRenderer = lazyRenderer(() => import("./code_renderer"), CODE_LIKE_EXTENSIONS);
 const DocxRenderer = lazyRenderer(() => import("./docx_renderer"), ["docx"]);
-const ArchiveRenderer = lazyRenderer(() => import("./archive_renderer"), ["zip", "rar", "tar", "7z", "gz"], 1, completeFileLoad);
+const ArchiveRenderer = lazyRenderer(() => import("./archive_renderer"), ARCHIVE_PREVIEW_TYPES, 1, completeFileLoad);
 const XlsxRenderer = lazyRenderer(() => import("./xlsx_renderer"), ["xlsx", "xls"]);
 const CsvRenderer = lazyRenderer(() => import("./csv_renderer"), ["csv"]);
 const JupiterNotebookRenderer = lazyRenderer(() => import("./ipynb_renderer"), ['ipynb']);
