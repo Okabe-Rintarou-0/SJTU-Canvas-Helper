@@ -364,13 +364,13 @@ describe("video library workflows", () => {
     await waitFor(() => expect(picker).toBeEnabled());
     fireEvent.mouseDown(picker);
     const spaceOption = await screen.findByRole("option", { name: /视频空间课程/ });
-    await screen.findByRole("button", { name: /^取消收藏 视频空间课程 / });
+    await screen.findByRole("button", { name: /^取消收藏 视频空间课程/ });
     expect(within(screen.getByRole("listbox")).getAllByRole("option")[0]).toBe(spaceOption);
     fireEvent.click(spaceOption);
     await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("get_video_space_videos", { teachingClassId: spaceCourse.id }));
     expect((picker as HTMLInputElement).value).toContain(spaceCourse.name);
     fireEvent.mouseDown(picker);
-    await screen.findByRole("button", { name: new RegExp("^取消收藏 " + testCourse.name + " ") });
+    await screen.findByRole("button", { name: new RegExp("^取消收藏 " + testCourse.name) });
     fireEvent.click(await screen.findByRole("option", { name: new RegExp(testCourse.name) }));
     await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("get_canvas_videos", { courseId: testCourse.id }));
   });

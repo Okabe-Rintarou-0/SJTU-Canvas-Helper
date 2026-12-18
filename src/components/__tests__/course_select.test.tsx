@@ -60,18 +60,18 @@ it("persists the pinned order across pages with different course lists", async (
   fireEvent.mouseDown(input);
   fireEvent.change(input, { target: { value: "课程 3" } });
   const firstList = within(screen.getByRole("listbox"));
-  const star = firstList.getByRole("button", { name: /^收藏 课程 3 / });
+  const star = firstList.getByRole("button", { name: /^收藏 课程 3\b/ });
   await waitFor(() => expect(star).toBeEnabled());
   fireEvent.mouseDown(star);
   fireEvent.click(star);
-  expect(await firstList.findByRole("button", { name: /^取消收藏 课程 3 / })).toHaveAttribute("aria-pressed", "true");
+  expect(await firstList.findByRole("button", { name: /^取消收藏 课程 3\b/ })).toHaveAttribute("aria-pressed", "true");
   expect(input).toHaveValue("课程 3");
   fireEvent.change(input, { target: { value: "" } });
   expect(firstList.getAllByRole("option")[0]).toHaveTextContent("课程 3");
 
   fireEvent.keyDown(input, { key: "End" });
   fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
-  await firstList.findByRole("button", { name: /^取消收藏 课程 4 / });
+  await firstList.findByRole("button", { name: /^取消收藏 课程 4\b/ });
   expect(onChange).not.toHaveBeenCalled();
 
   firstPage.unmount();
@@ -83,7 +83,7 @@ it("persists the pinned order across pages with different course lists", async (
   );
   fireEvent.mouseDown(screen.getByRole("combobox"));
   const list = within(screen.getByRole("listbox"));
-  await list.findByRole("button", { name: /^取消收藏 课程 4 / });
+  await list.findByRole("button", { name: /^取消收藏 课程 4\b/ });
   const pinnedOptions = list.getAllByRole("option").slice(0, 2);
   expect(pinnedOptions[0]).toHaveTextContent("课程 3");
   expect(pinnedOptions[1]).toHaveTextContent("课程 4");
@@ -99,11 +99,11 @@ it("allows a tenth favorite and frees a slot when a course is unstarred", async 
   render(<CourseFavoritesProvider><CourseSelect courses={courses.slice(0, 11)} /></CourseFavoritesProvider>);
   fireEvent.mouseDown(screen.getByRole("combobox"));
   const list = within(screen.getByRole("listbox"));
-  const tenth = list.getByRole("button", { name: /^收藏 课程 10 / });
-  const eleventh = list.getByRole("button", { name: /^收藏 课程 11 / });
+  const tenth = list.getByRole("button", { name: /^收藏 课程 10\b/ });
+  const eleventh = list.getByRole("button", { name: /^收藏 课程 11\b/ });
   await waitFor(() => expect(tenth).toBeEnabled());
   fireEvent.click(tenth);
-  const unstar = await list.findByRole("button", { name: /^取消收藏 课程 10 / });
+  const unstar = await list.findByRole("button", { name: /^取消收藏 课程 10\b/ });
   expect(eleventh).toBeDisabled();
   fireEvent.click(unstar);
   await waitFor(() => expect(eleventh).toBeEnabled());
@@ -113,7 +113,7 @@ it("displays a summer term in Chinese and finds it by its original name", () => 
   const summerCourse = { ...courses[0], term: { ...courses[0].term, name: "2026-2027 Summer" } };
   render(<CourseSelect courses={[summerCourse, courses[1]]} value={summerCourse.id} />);
   const input = screen.getByRole("combobox");
-  expect(input).toHaveValue("课程 1 | 2026-2027 夏 | 未知教师");
+  expect(input).toHaveValue("课程 1（2026-2027 夏 · 未知教师）");
   fireEvent.mouseDown(input);
   fireEvent.change(input, { target: { value: "summer" } });
   expect(screen.getByRole("option", { name: /课程 1 2026-2027 夏/ })).toBeVisible();

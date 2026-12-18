@@ -65,13 +65,13 @@ export default memo(function CourseSelect({
       .slice(0, 2)
       .join("、") || "未知教师";
     const sourceLabel = getSourceLabel?.(course);
-    const label = [course.name, termLabel, teacherLabel].join(" | ");
+    const details = [termLabel, teacherLabel, sourceLabel].filter(Boolean).join(" · ");
     return {
       ...course,
       termLabel,
       teacherLabel,
       sourceLabel,
-      label: sourceLabel ? `${label} | ${sourceLabel}` : label,
+      label: `${course.name}（${details}）`,
     };
   }), [courses, getSourceLabel]);
 
