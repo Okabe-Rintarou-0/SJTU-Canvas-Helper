@@ -233,6 +233,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub experimental_video_topics: bool,
     #[serde(default)]
+    pub experimental_campus_schedule: bool,
+    #[serde(default)]
     pub color_primary: Option<String>,
     #[serde(default)]
     pub mcp_enabled: bool,
@@ -283,6 +285,7 @@ impl Default for AppConfig {
             experimental_task_center_only: false,
             experimental_ppt_cleanup: false,
             experimental_video_topics: false,
+            experimental_campus_schedule: false,
             color_primary: Default::default(),
             mcp_enabled: Default::default(),
             mcp_port: 3100,

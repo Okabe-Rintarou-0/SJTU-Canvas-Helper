@@ -9,6 +9,7 @@ use crate::{
 pub mod academic_calendar;
 pub mod annual;
 pub mod basic;
+pub mod campus_schedule;
 pub mod data;
 pub mod downloads;
 pub mod file_sync;

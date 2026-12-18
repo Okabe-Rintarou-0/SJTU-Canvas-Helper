@@ -1117,6 +1117,11 @@ async fn list_calendar_events(
 }
 
 #[tauri::command]
+async fn get_campus_schedule(start_date: String, end_date: String) -> app::campus_schedule::CampusSchedule {
+    APP.get_campus_schedule(&start_date, &end_date).await
+}
+
+#[tauri::command]
 async fn list_calendar_assignments_with_only_lock_dates(
     context_codes: Vec<String>,
     student_course_ids: Vec<i64>,
@@ -1718,6 +1723,7 @@ async fn main() -> Result<()> {
             list_folder_folders,
             list_calendar_events,
             list_calendar_assignments_with_only_lock_dates,
+            get_campus_schedule,
             test_token,
             upload_submission_file,
             submit_assignment,

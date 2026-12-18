@@ -350,6 +350,7 @@ export interface AppConfig {
     llm_active_api_key: string;
     video_summary_prompt?: string | null;
     experimental_video_topics?: boolean;
+    experimental_campus_schedule?: boolean;
     theme: Theme;
     compact_mode: boolean;
     file_preview_mode?: "canvas" | "inline";

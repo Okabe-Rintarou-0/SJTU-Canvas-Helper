@@ -771,7 +771,10 @@ impl App {
         let mut proxy_handle = self.handle.write().await;
         let mut current = self.config.write().await;
         let port_changed = current.proxy_port != config.proxy_port;
-        if current.token != config.token || current.account_type != config.account_type {
+        if current.token != config.token || current.account_type != config.account_type
+            || current.ja_auth_cookie != config.ja_auth_cookie
+            || current.experimental_campus_schedule != config.experimental_campus_schedule
+        {
             self.invalidate_cache()?;
         }
         let previous = std::mem::replace(&mut *current, config);

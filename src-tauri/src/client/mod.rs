@@ -8,6 +8,7 @@ use tokio::sync::RwLock;
 pub mod ai;
 pub mod annual;
 pub mod basic;
+pub mod campus_schedule;
 mod common;
 mod canvas_session;
 pub mod constants;

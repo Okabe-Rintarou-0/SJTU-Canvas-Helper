@@ -512,6 +512,7 @@ export default function SettingsPage() {
         experimental_task_center_only: config.experimental_task_center_only ?? false,
         experimental_ppt_cleanup: config.experimental_ppt_cleanup ?? false,
         experimental_video_topics: config.experimental_video_topics ?? false,
+        experimental_campus_schedule: config.experimental_campus_schedule ?? false,
         mcp_enabled: config.mcp_enabled ?? false,
         mcp_port: config.mcp_port || 3100,
         proxy_port: config.proxy_port || DEFAULT_PROXY_PORT,
@@ -1844,6 +1845,10 @@ export default function SettingsPage() {
                       <Typography variant="body2" color="text.secondary">
                         默认关闭，保存后生效。
                       </Typography>
+                    </Box>
+                    <Box>
+                      <FormControlLabel label="日程管理中显示课表和考试" control={<Switch size="small" checked={formData?.experimental_campus_schedule ?? false} onChange={(event) => updateField("experimental_campus_schedule", event.target.checked)} />} />
+                      <Typography variant="body2" color="text.secondary">使用当前账号的额外 jAccount 登录态，从交大日历及教务系统读取个人课程与考试安排。请在账号设置中连接额外登录态。默认关闭。</Typography>
                     </Box>
                     <Box>
                       <FormControlLabel label="生成课堂主题" control={<Switch size="small" checked={formData?.experimental_video_topics ?? false} onChange={(event) => updateField("experimental_video_topics", event.target.checked)} />} />
