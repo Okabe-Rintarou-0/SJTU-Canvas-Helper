@@ -109,6 +109,17 @@ it("allows a tenth favorite and frees a slot when a course is unstarred", async 
   await waitFor(() => expect(eleventh).toBeEnabled());
 });
 
+it("displays a summer term in Chinese and finds it by its original name", () => {
+  const summerCourse = { ...courses[0], term: { ...courses[0].term, name: "2026-2027 Summer" } };
+  render(<CourseSelect courses={[summerCourse, courses[1]]} value={summerCourse.id} />);
+  const input = screen.getByRole("combobox");
+  expect(input).toHaveValue("课程 1 | 2026-2027 夏 | 未知教师");
+  fireEvent.mouseDown(input);
+  fireEvent.change(input, { target: { value: "summer" } });
+  expect(screen.getByRole("option", { name: /课程 1 2026-2027 夏/ })).toBeVisible();
+  expect(screen.getAllByRole("option")).toHaveLength(1);
+});
+
 it("preserves the open course list and scroll position across parent updates with a selected course", () => {
   const value = 1;
   const onChange = vi.fn();

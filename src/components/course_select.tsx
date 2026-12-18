@@ -14,6 +14,7 @@ import { alpha, useTheme } from "@mui/material/styles";
 import { memo, useContext, useMemo, useRef, type HTMLAttributes } from "react";
 
 import { COURSE_FAVORITE_LIMIT, CourseFavoritesContext, EMPTY_COURSE_FAVORITES } from "../lib/course_favorites";
+import { translateCourseTermSeasons } from "../lib/course_terms";
 import { Course } from "../lib/model";
 import { useWorkspacePopup } from "../lib/workspace_activity";
 
@@ -57,7 +58,7 @@ export default memo(function CourseSelect({
 
   // Keep the selected option stable while favorites reorder the filtered list.
   const formattedCourses = useMemo(() => courses.map((course) => {
-    const termLabel = course.term.name.replace("Spring", "春").replace("Fall", "秋");
+    const termLabel = translateCourseTermSeasons(course.term.name);
     const teacherLabel = course.teachers
       ?.filter((teacher) => teacher?.display_name)
       .map((teacher) => teacher.display_name)
