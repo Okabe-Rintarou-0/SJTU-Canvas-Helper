@@ -1,26 +1,58 @@
-import { getSlides, loadPresentation } from "@office-kit/pptx";
+import { getSlideAt, getSlideCount, getSlideSize, loadPresentation } from "@office-kit/pptx";
 import { renderSlideToSvg } from "@office-kit/pptx-preview";
+import { downloadPresentation } from "./pptx_preview_download";
 
-export type SlideRequest = { uri: string } | { data: ArrayBuffer } | { index: number };
-export type SlideResponse = { index: number; svg: string; total: number } | { failed: true };
+export type SlideRequest = { uri: string; size?: number } | { data: ArrayBuffer } | { index: number };
+export type SlidePhase = "download" | "unpack" | "parse" | "render";
+export type PresentationTiming = {
+  bytes: number;
+  source: "local" | "network" | "parallel";
+  downloadMs: number;
+  unpackMs: number;
+  metadataMs: number;
+};
+export type SlideTiming = { parseMs: number; renderMs: number };
+export type SlideResponse = { type: "progress"; phase: SlidePhase }
+  | { type: "ready"; total: number; ratio: number; timing: PresentationTiming }
+  | { type: "slide"; index: number; svg: string; timing: SlideTiming }
+  | { type: "error"; index?: number };
 
 let presentation: Awaited<ReturnType<typeof loadPresentation>> | undefined;
 const context = typeof OffscreenCanvas === "undefined" ? null : new OffscreenCanvas(1, 1).getContext("2d");
 
-async function render(request: SlideRequest): Promise<SlideResponse> {
-  if ("data" in request) {
-    presentation = await loadPresentation(request.data);
-  } else if ("uri" in request) {
-    const response = await fetch(request.uri);
-    if (!response.ok) return { failed: true };
-    presentation = await loadPresentation(await response.arrayBuffer());
-  }
-  if (!presentation) return { failed: true };
-  const index = "index" in request ? request.index : 0;
-  const slides = getSlides(presentation);
-  const slide = slides[index];
-  if (!slide) return { failed: true };
+function progress(phase: SlidePhase) {
+  self.postMessage({ type: "progress", phase } satisfies SlideResponse);
+}
 
+async function render(request: SlideRequest): Promise<SlideResponse> {
+  if (!("index" in request)) {
+    const start = performance.now();
+    if ("uri" in request) progress("download");
+    const { data, source } = "data" in request
+      ? { data: request.data, source: "local" as const }
+      : await downloadPresentation(request.uri, request.size);
+    const downloaded = performance.now();
+    progress("unpack");
+    presentation = await loadPresentation(data);
+    const unpacked = performance.now();
+    const size = getSlideSize(presentation);
+    const ratio = size && size.width > 0 && size.height > 0 ? size.height / size.width : 9 / 16;
+    const total = getSlideCount(presentation);
+    const timing: PresentationTiming = {
+      bytes: data.byteLength, source, downloadMs: downloaded - start,
+      unpackMs: unpacked - downloaded, metadataMs: performance.now() - unpacked,
+    };
+    return total > 0 ? { type: "ready", total, ratio, timing } : { type: "error" };
+  }
+  if (!presentation) return { type: "error" };
+  const { index } = request;
+  progress("parse");
+  const started = performance.now();
+  const slide = getSlideAt(presentation, index);
+  if (!slide) return { type: "error", index };
+
+  const parsed = performance.now();
+  progress("render");
   const svg = renderSlideToSvg(presentation, slide, {
     textLayout: "svg",
     resolveFamily: (family) => family || "Arial",
@@ -29,11 +61,11 @@ async function render(request: SlideRequest): Promise<SlideResponse> {
       return { widthPx: context.measureText(text).width, approximate: false };
     } : undefined,
   });
-  return { index, svg, total: slides.length };
+  return { type: "slide", index, svg, timing: { parseMs: parsed - started, renderMs: performance.now() - parsed } };
 }
 
 self.addEventListener("message", (event: MessageEvent<SlideRequest>) => {
   void render(event.data)
     .then((response) => self.postMessage(response))
-    .catch(() => self.postMessage({ failed: true } satisfies SlideResponse));
+    .catch(() => self.postMessage({ type: "error", index: "index" in event.data ? event.data.index : undefined } satisfies SlideResponse));
 });
