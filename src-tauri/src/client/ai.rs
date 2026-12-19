@@ -1,4 +1,5 @@
 use super::Client;
+use super::file_parser::ExtractedFile;
 use crate::{error::Result, model::File};
 use std::path::Path;
 
@@ -9,7 +10,7 @@ impl Client {
             .await
     }
 
-    pub(crate) async fn read_file_content(&self, file: &File) -> Result<String> {
+    pub(crate) async fn read_file_content(&self, file: &File) -> Result<ExtractedFile> {
         let path = Path::new(&file.display_name);
         let ext = path
             .extension()

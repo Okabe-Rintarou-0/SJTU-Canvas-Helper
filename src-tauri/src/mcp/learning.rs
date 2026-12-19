@@ -23,15 +23,19 @@ pub(super) struct FileTextArgs {
     pub(super) file_id: i64,
     /// Canvas course ID, when known.
     pub(super) course_id: Option<i64>,
-    /// True for an external PDF or DOCX attached from a Canvas module. Requires course_id.
+    /// True for an external PDF, DOCX, or PPTX attached from a Canvas module. Requires course_id.
     #[serde(default)]
     pub(super) module_item: bool,
     /// Character offset. Continue with next_offset until it is null.
     #[serde(default)]
     pub(super) offset: usize,
+    /// First physical PDF page or PPTX slide (1-based). Omit for full document.
+    pub(super) start_page: Option<usize>,
+    /// Last physical PDF page or PPTX slide (inclusive). Use the same bounds when continuing.
+    pub(super) end_page: Option<usize>,
 }
 
-#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[derive(Clone, Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub(super) struct VideoListArgs {
     /// Canvas course ID from list_courses. Supply exactly one of course_id or teaching_class_id.

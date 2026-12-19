@@ -138,21 +138,25 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Read extracted text from a referenced Canvas PDF or DOCX by its file_id, using course_id when supplied. For an attachment marked module_item, include module_item=true and its course_id. Continue with next_offset until null.",
+        description = "Read extracted text from a referenced Canvas PDF, DOCX, or PPTX by its file_id, using course_id when supplied. PDF text is grouped by physical page; PPTX text and speaker notes are grouped by slide. Optionally select start_page and end_page (inclusive, 1-based). For an attachment marked module_item, include module_item=true and its course_id. Continue with next_offset using identical bounds until null.",
         annotations(read_only_hint = true)
     )]
     async fn read_course_file(
         &self,
-        Parameters(learning::FileTextArgs { file_id, course_id, module_item, offset }): Parameters<learning::FileTextArgs>,
+        Parameters(learning::FileTextArgs { file_id, course_id, module_item, offset, start_page, end_page }): Parameters<learning::FileTextArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         if file_id <= 0 || course_id.is_some_and(|id| id <= 0) {
             return Err(invalid("File and course IDs must be positive"));
         }
+        if start_page == Some(0) || end_page == Some(0) || start_page.zip(end_page).is_some_and(|(start, end)| start > end) {
+            return Err(invalid("Invalid page range"));
+        }
         let (file, contents) = APP.read_reference_file(file_id, course_id, module_item).await.map_err(internal)?;
-        let mut chars = contents.chars().skip(offset);
+        let text = contents.text(start_page, end_page).map_err(internal)?;
+        let mut chars = text.chars().skip(offset);
         let text: String = chars.by_ref().take(8000).collect();
         let next_offset = chars.next().map(|_| offset + text.chars().count());
-        Ok(tool_json(json!({ "file_id": file.id, "display_name": file.display_name, "text": text, "next_offset": next_offset })))
+        Ok(tool_json(json!({ "file_id": file.id, "display_name": file.display_name, "page_count": contents.page_count(), "text": text, "next_offset": next_offset })))
     }
 
     #[tool(

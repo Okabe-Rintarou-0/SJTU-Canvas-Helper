@@ -9982,6 +9982,7 @@ dependencies = [
  "reqwest 0.11.27",
  "rig",
  "rmcp",
+ "roxmltree 0.20.0",
  "rust_xlsxwriter",
  "select",
  "serde",
@@ -10003,6 +10004,7 @@ dependencies = [
  "urlencoding",
  "uuid",
  "windows-sys 0.61.2",
+ "zip 4.3.0",
 ]
 
 [[package]]

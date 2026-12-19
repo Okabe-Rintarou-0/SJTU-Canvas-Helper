@@ -1,4 +1,4 @@
-use super::FileParser;
+use super::{ExtractedFile, FileParser};
 use crate::error::Result;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -26,16 +26,19 @@ fn read_children(node: &Value, text: &mut String) {
 
 #[async_trait]
 impl FileParser for DocxParser {
-    async fn parse(&self, data: Bytes) -> Result<String> {
-        let docx = read_docx(&data)?;
-        let data: Value = serde_json::from_str(&docx.json())?;
-        let mut text = String::new();
-        if let Some(children) = data["document"]["children"].as_array() {
-            children
-                .iter()
-                .for_each(|node| read_children(node, &mut text));
-        }
-        Ok(text)
+    async fn parse(&self, data: Bytes) -> Result<ExtractedFile> {
+        tokio::task::spawn_blocking(move || {
+            let docx = read_docx(&data)?;
+            let data: Value = serde_json::from_str(&docx.json())?;
+            let mut text = String::new();
+            if let Some(children) = data["document"]["children"].as_array() {
+                children
+                    .iter()
+                    .for_each(|node| read_children(node, &mut text));
+            }
+            Ok(ExtractedFile::Text(text))
+        })
+        .await?
     }
 }
 
