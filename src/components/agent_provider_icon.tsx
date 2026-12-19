@@ -6,7 +6,13 @@ import { SUMMARY_KIND_LABELS } from "../lib/agent_summaries";
 import type { ExternalAgentProvider } from "../lib/external_agents";
 import LlmBrandIcon from "./llm_brand_icon";
 
-const agentBrand = { "claude-code": "claude", "grok-build": "grok", codex: "codex", opencode: "opencode" } satisfies Record<ExternalAgentProvider, string>;
+const agentBrand = {
+  "claude-code": "claude",
+  "grok-build": "grok",
+  codex: "codex",
+  dsh: "dsh",
+  opencode: "opencode",
+} satisfies Record<ExternalAgentProvider, string>;
 
 export default function AgentProviderIcon({ provider, size = 18 }: { provider: "canvas" | ExternalAgentProvider; size?: number }) {
   if (provider === "canvas") return <PsychologyRoundedIcon sx={{ fontSize: size }} />;

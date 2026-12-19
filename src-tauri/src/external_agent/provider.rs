@@ -11,14 +11,16 @@ pub(crate) enum Provider {
     Codex,
     GrokBuild,
     ClaudeCode,
+    Dsh,
 }
 
 impl Provider {
-    pub(super) const ALL: [Self; 4] = [
+    pub(super) const ALL: [Self; 5] = [
         Self::OpenCode,
         Self::Codex,
         Self::GrokBuild,
         Self::ClaudeCode,
+        Self::Dsh,
     ];
 
     pub(crate) fn deserialize_config_list<'de, D: Deserializer<'de>>(
@@ -55,6 +57,7 @@ impl Provider {
             Self::Codex => "Codex CLI",
             Self::GrokBuild => "Grok Build",
             Self::ClaudeCode => "Claude Code CLI",
+            Self::Dsh => "DeepSeek Harness",
         }
     }
 
@@ -64,6 +67,7 @@ impl Provider {
             Self::Codex => &["codex"],
             Self::GrokBuild => &["grok"],
             Self::ClaudeCode => &["claude-agent-acp"],
+            Self::Dsh => &["dsh"],
         }
     }
 
@@ -137,6 +141,9 @@ impl Provider {
             }
             Self::GrokBuild => {
                 command.args(["--no-auto-update", "agent", "stdio"]);
+            }
+            Self::Dsh => {
+                command.arg("acp");
             }
             Self::Codex => {
                 command.args([

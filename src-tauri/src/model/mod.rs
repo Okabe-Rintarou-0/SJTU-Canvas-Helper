@@ -319,7 +319,7 @@ mod onboarding_tests {
         use crate::external_agent::Provider;
 
         let config: AppConfig = serde_json::from_str(
-            r#"{"token":"existing-token","disabled_external_agents":["opencode","codex-acp"],"enabled_additional_external_agents":["antigravity","pi","grok-build","future-agent"]}"#,
+            r#"{"token":"existing-token","disabled_external_agents":["opencode","codex-acp"],"enabled_additional_external_agents":["antigravity","pi","qoder","grok-build","future-agent"]}"#,
         )
         .unwrap();
         assert_eq!(config.token, "existing-token");
