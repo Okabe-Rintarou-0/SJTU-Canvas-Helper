@@ -279,46 +279,9 @@ impl Client {
             {
                 continue;
             }
-            let result = match method {
-                VideoAuthMethod::CanvasToken => {
-                    match super::canvas_session::connect(&base, &auth.canvas_token).await {
-                        Ok(browser) => self
-                            .follow_video_launch(&browser, launch.as_str())
-                            .await
-                            .map(|token| (browser, token)),
-                        Err(error) => Err(error),
-                    }
-                }
-                VideoAuthMethod::ExtraLogin => {
-                    let jar = Arc::new(Jar::default());
-                    for host in [AUTH_URL, MY_SJTU_URL] {
-                        jar.add_cookie_str(
-                            &format!("JAAuthCookie={}", auth.ja_auth_cookie),
-                            &Url::parse(host).unwrap(),
-                        );
-                    }
-                    let browser = reqwest::Client::builder()
-                        .timeout(Duration::from_secs(15))
-                        .redirect(Policy::none())
-                        .cookie_provider(jar.clone())
-                        .build()?;
-                    let sso = reqwest::Client::builder()
-                        .timeout(Duration::from_secs(15))
-                        .redirect(Policy::limited(16))
-                        .cookie_provider(jar)
-                        .build()?;
-                    match sso.get(sso_url).send().await {
-                        Ok(response)
-                            if response.status().is_success()
-                                && response.url().origin() == launch.origin() =>
-                        {
-                            self.follow_video_launch(&browser, launch.as_str())
-                                .await
-                                .map(|token| (browser, token))
-                        }
-                        _ => Err(AppError::LoginError),
-                    }
-                }
+            let result = match Self::connect_video_browser(auth, method, &base, &launch, sso_url).await {
+                Ok(browser) => self.follow_video_launch(&browser, launch.as_str()).await.map(|token| (browser, token)),
+                Err(error) => Err(error),
             };
             match result {
                 Ok((client, token)) => {
@@ -334,6 +297,65 @@ impl Client {
             }
         }
         Err(login_error())
+    }
+
+    async fn connect_video_browser(
+        auth: &VideoBrowserSession,
+        method: VideoAuthMethod,
+        base: &Url,
+        destination: &Url,
+        sso_url: &str,
+    ) -> Result<reqwest::Client> {
+        match method {
+            VideoAuthMethod::CanvasToken => super::canvas_session::connect(base, &auth.canvas_token).await,
+            VideoAuthMethod::ExtraLogin => {
+                let jar = Arc::new(Jar::default());
+                for host in [AUTH_URL, MY_SJTU_URL] {
+                    jar.add_cookie_str(&format!("JAAuthCookie={}", auth.ja_auth_cookie), &Url::parse(host).unwrap());
+                }
+                let browser = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(15))
+                    .redirect(Policy::none())
+                    .cookie_provider(jar.clone())
+                    .build()?;
+                let sso = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(15))
+                    .redirect(Policy::limited(16))
+                    .cookie_provider(jar)
+                    .build()?;
+                match sso.get(sso_url).send().await {
+                    Ok(response) if response.status().is_success() && response.url().origin() == destination.origin() => Ok(browser),
+                    _ => Err(AppError::LoginError),
+                }
+            }
+        }
+    }
+
+    /// Legacy LTI needs the Canvas browser session even when no modern recording
+    /// has been loaded yet. Do not depend on issuing a modern video token first.
+    pub(super) async fn legacy_canvas_browser_client(&self) -> Result<reqwest::Client> {
+        let base = Url::parse(self.base_url.read().await.as_str()).map_err(|_| AppError::LoginError)?;
+        let sso_url = base.join("/login/openid_connect").map_err(|_| AppError::LoginError)?;
+        let mut auth = self.video_auth.browser.lock().await;
+        if let Some(client) = &auth.session {
+            return Ok(client.clone());
+        }
+        if auth.canvas_token.trim().is_empty() && auth.ja_auth_cookie.trim().is_empty() {
+            return Ok(self.cli.clone());
+        }
+        for method in [VideoAuthMethod::CanvasToken, VideoAuthMethod::ExtraLogin] {
+            if (method == VideoAuthMethod::CanvasToken && auth.canvas_token.trim().is_empty())
+                || (method == VideoAuthMethod::ExtraLogin && auth.ja_auth_cookie.trim().is_empty()) {
+                continue;
+            }
+            if let Ok(client) = Self::connect_video_browser(&auth, method, &base, &base, sso_url.as_str()).await {
+                tracing::info!(?method, "Legacy classroom Canvas authentication completed");
+                auth.session = Some(client.clone());
+                auth.method = Some(method);
+                return Ok(client);
+            }
+        }
+        Err(AppError::LoginError)
     }
 
     pub(super) async fn video_browser_client(&self) -> reqwest::Client {
