@@ -55,14 +55,13 @@ import {
   Typography,
 } from "@mui/material";
 import { alpha, useTheme } from "@mui/material/styles";
-import { useInRouterContext, useSearchParams } from "react-router-dom";
+import { useSearchParams } from "react-router-dom";
 import {
   lazy,
   Suspense,
   useCallback,
   useEffect,
   useMemo,
-  useRef,
   useState,
 } from "react";
 
@@ -208,45 +207,34 @@ const fileActionSx = {
 const fileActionLabelSx = { display: { xs: "none", xl: "inline" } };
 
 const PreviewModal = lazy(() => import("../components/preview_modal"));
-const FilePreviewContent = lazy(() => import("../components/preview_modal").then(({ FilePreviewContent }) => ({ default: FilePreviewContent })));
 
-function FileReferenceRoute() {
+function FileReferenceRoute({ courses }: { courses: readonly Course[] }) {
   const [params, setParams] = useSearchParams();
-  const { agentConversationId } = useReferenceLocation();
+  const { locationKey } = useReferenceLocation();
   const fileId = positiveReferenceId(params.get("fileId"));
   const courseId = positiveReferenceId(params.get("courseId"));
-  const { setSelectedCourseId } = useSelectedCourse();
-  const result = useReferencedFile(fileId, courseId, params.get("moduleItem") === "1");
+  const pdfPage = positiveReferenceId(params.get("pdfPage"));
+  const moduleItem = params.get("moduleItem") === "1";
+  const result = useReferencedFile(fileId, courseId, moduleItem);
   const files = useMemo(() => result?.data ? [result.data] : [], [result?.data]);
-  const inlinePreview = useRef<HTMLElement>(null);
-  useEffect(() => {
-    if (courseId && result?.data) setSelectedCourseId(courseId);
-  }, [courseId, result?.data, setSelectedCourseId]);
-  useEffect(() => {
-    inlinePreview.current?.scrollIntoView?.({ block: "start" });
-  }, [agentConversationId, fileId, result?.data]);
+  const course = courses.find(({ id }) => id === courseId);
+  const syncedSource = useMemo(() => course ? { course, format: "original" as const } : undefined, [course]);
   if (!fileId) return null;
   const close = () => {
     const next = new URLSearchParams(params);
     next.delete("fileId");
     next.delete("courseId");
     next.delete("moduleItem");
+    next.delete("pdfPage");
     setParams(next, { replace: true });
   };
   if (result?.error) return <Alert severity="error" onClose={close}>无法打开引用文件。{result.error}</Alert>;
   if (!files.length) return <Alert severity="info" onClose={close}>正在打开引用文件…</Alert>;
-  if (agentConversationId) return <Card component="section" ref={inlinePreview} aria-label="引用文件预览"
-    sx={{ ...surfaceCardSx, mb: 2, scrollMarginTop: 12 }}>
-    <Stack direction="row" alignItems="center" justifyContent="space-between" gap={1} sx={{ p: 1.5 }}>
-      <Typography variant="subtitle2" sx={{ overflowWrap: "anywhere" }}>{files[0].display_name}</Typography>
-      <Button size="small" aria-label="关闭引用文件预览" onClick={close} sx={{ flexShrink: 0 }}>关闭</Button>
-    </Stack>
-    <Suspense fallback={<Alert severity="info">正在加载文件预览…</Alert>}>
-      <FilePreviewContent files={files} bodyStyle={{ height: "clamp(300px, 65dvh, 720px)" }} />
-    </Suspense>
-  </Card>;
+  const pdfSource = { fileId, courseId: courseId ?? null, moduleItem };
+  const pageRequest = pdfPage ? { page: pdfPage, key: locationKey ?? String(pdfPage) } : undefined;
   return <Suspense fallback={<Alert severity="info">正在加载文件预览…</Alert>}>
-    <PreviewModal open files={files} title={files[0].display_name} handleCancelPreview={close} />
+    <PreviewModal open files={files} title={files[0].display_name} handleCancelPreview={close}
+      pdfSource={pdfSource} pageRequest={pageRequest} syncedSource={syncedSource} referenceLoadMs={result?.elapsedMs} />
   </Suspense>;
 }
 
@@ -260,7 +248,9 @@ function isExplainableFile(file: File) {
 }
 
 export default function FilesPage() {
-  const inRouter = useInRouterContext();
+  const { params: referenceParams, locationKey: referenceLocationKey } = useReferenceLocation();
+  const referenceFileId = positiveReferenceId(referenceParams.get("fileId"));
+  const referenceCourseId = positiveReferenceId(referenceParams.get("courseId"));
   const agentDock = useCanvasAgentDock();
   const theme = useTheme();
   const [section, setSection] = useState<typeof COURSE_FILES | typeof MY_FILES>(COURSE_FILES);
@@ -309,6 +299,14 @@ export default function FilesPage() {
   }, [localStatuses, selectedDownloadCourse]);
   const { previewer, onHoverEntry, onLeaveEntry, setPreviewEntry, setEntries } =
     usePreview(undefined, undefined, true, getSyncedSource);
+  useEffect(() => {
+    if (!referenceFileId) return;
+    setPreviewEntry(undefined);
+    if (referenceCourseId) {
+      setSection(COURSE_FILES);
+      setSelectedCourseId(referenceCourseId);
+    }
+  }, [referenceFileId, referenceCourseId, referenceLocationKey, setPreviewEntry, setSelectedCourseId]);
   const tasks = useTasks();
   const fileTasks = tasks.filter((task) => task.source === "files");
   const standaloneTasks = fileTasks.filter((task) => task.kind === "sync" || task.kind === "pdf-merge" || task.kind === "pdf-save");
@@ -705,8 +703,7 @@ export default function FilesPage() {
     <BasicLayout><CanvasAgentDock {...agentDock} courses={courses.data}
       priorityCourseId={section === COURSE_FILES && selectedCourseId > 0 ? selectedCourseId : undefined}>
       <DownloadCourseContext.Provider value={downloadCourse}>
-        {previewer}
-        {inRouter && <FileReferenceRoute />}
+        {referenceFileId ? <FileReferenceRoute courses={courses.data} /> : previewer}
       </DownloadCourseContext.Provider>
 
       {syncDialog && (

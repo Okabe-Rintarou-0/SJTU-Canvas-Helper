@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { useAccountTransitioning } from "./account_transition";
 import { useReferenceLocation } from "./agent_reference_location";
-import type { AgentReference } from "./agent_references";
-import { canvasAgentSession, type PrefilledDraftOptions } from "./canvas_agent_session";
+import type { AgentReference, PdfExcerptReference } from "./agent_references";
+import { canvasAgentSession, type VideoSummaryChoices, type VideoSummaryDraftOptions } from "./canvas_agent_session";
 import type { VideoSummaryCache } from "./video_summary_cache";
 
 function positionReferenceDragPreview(element: HTMLDivElement, { x, y }: { x: number; y: number }) {
@@ -15,6 +15,7 @@ function positionReferenceDragPreview(element: HTMLDivElement, { x, y }: { x: nu
 export function useCanvasAgentDock(active = true) {
   const [open, setOpen] = useState(false);
   const [showList, setShowList] = useState(false);
+  const [summaryChoices, setSummaryChoices] = useState<VideoSummaryChoices>();
   const [composerFocus, setComposerFocus] = useState(0);
   const [drag, setDrag] = useState<{ reference: AgentReference; target?: string }>();
   const cancelDrag = useRef<() => void>();
@@ -34,6 +35,7 @@ export function useCanvasAgentDock(active = true) {
     void (async () => {
       await canvasAgentSession.loadHistory();
       if (cancelled || !canvasAgentSession.getSnapshot().conversations.some(({ id }) => id === agentConversationId)) return;
+      setSummaryChoices(undefined);
       setShowList(false);
       setOpen(true);
       await canvasAgentSession.selectConversation(agentConversationId, { sidebar: true, preservePending: true });
@@ -44,6 +46,7 @@ export function useCanvasAgentDock(active = true) {
     if (!changingAccount) return;
     setOpen(false);
     setShowList(false);
+    setSummaryChoices(undefined);
     setComposerFocus(0);
   }, [changingAccount]);
   useEffect(() => {
@@ -52,6 +55,7 @@ export function useCanvasAgentDock(active = true) {
   }, [available]);
   const hide = useCallback(() => {
     setOpen(false);
+    setSummaryChoices(undefined);
     setComposerFocus(0);
   }, []);
 
@@ -100,6 +104,7 @@ export function useCanvasAgentDock(active = true) {
       const selection = { sidebar: true, reference, preservePending: true };
       if (target === "draft") canvasAgentSession.newConversation(undefined, selection);
       else void canvasAgentSession.selectConversation(target, selection);
+      setSummaryChoices(undefined);
       setShowList(false);
       setOpen(true);
     };
@@ -121,6 +126,7 @@ export function useCanvasAgentDock(active = true) {
     active: available,
     open: available && open,
     showList,
+    summaryChoices,
     composerFocus,
     showConversationList: () => setShowList(true),
     referenceDrag: available ? drag : undefined,
@@ -137,8 +143,9 @@ export function useCanvasAgentDock(active = true) {
     isReferenceDragClick: (element: HTMLElement) => dragOrigin.current === element,
     show(reference?: AgentReference) {
       if (!available) return;
+      if (reference) setSummaryChoices(undefined);
       if (reference && !open) {
-        void canvasAgentSession.openSidebarReferenceDraft(reference).then((opened) => {
+        void canvasAgentSession.openReferenceDraft(reference, true).then((opened) => {
           if (!opened) return;
           setShowList(false);
           setOpen(true);
@@ -152,25 +159,39 @@ export function useCanvasAgentDock(active = true) {
     },
     askAboutVideo(reference: Extract<AgentReference, { kind: "video" }>) {
       if (!available || canvasAgentSession.getSnapshot().managingData) return false;
+      setSummaryChoices(undefined);
       setOpen(true);
-      void canvasAgentSession.openVideoQuestion(reference).then((destination) => {
+      void canvasAgentSession.openSidebarQuestion(reference).then((destination) => {
         if (destination === "unavailable") return;
         setShowList(destination === "list");
         if (destination === "composer") setComposerFocus((value) => value + 1);
       });
       return true;
     },
-    showPrefilledDraft(input: string, references: AgentReference[], courseId?: number, options?: PrefilledDraftOptions) {
+    async askAboutPdf(reference: PdfExcerptReference) {
+      if (!available) return false;
+      const destination = await canvasAgentSession.openSidebarQuestion(reference, open && !showList ? "active" : "draft");
+      if (destination === "unavailable") return false;
+      setSummaryChoices(undefined);
+      setShowList(destination === "list");
+      setOpen(true);
+      if (destination === "composer") setComposerFocus((value) => value + 1);
+      return true;
+    },
+    showVideoSummaryForRecordings(references: AgentReference[], courseId: number | undefined, options: VideoSummaryDraftOptions) {
       if (!available || canvasAgentSession.getSnapshot().managingData) return;
-      void canvasAgentSession.openPrefilledDraft(input, references, courseId, { sidebar: true }, options).then((opened) => {
-        if (!opened) return;
-        setShowList(false);
+      void canvasAgentSession.openVideoSummaryForRecordings(references, courseId, options).then((destination) => {
+        if (!destination) return;
+        const choices = typeof destination === "object" ? destination : undefined;
+        setSummaryChoices(choices);
+        setShowList(!!choices);
         setOpen(true);
-        setComposerFocus((value) => value + 1);
+        if (destination === "draft") setComposerFocus((value) => value + 1);
       });
     },
     restoreVideoSummary(entry: VideoSummaryCache, account: string) {
       if (!available) return;
+      setSummaryChoices(undefined);
       setShowList(false);
       setOpen(true);
       void canvasAgentSession.openVideoSummary(entry, account, { sidebar: true });
@@ -179,11 +200,17 @@ export function useCanvasAgentDock(active = true) {
       if (!available) return;
       setShowList(false);
       setOpen(true);
-      void canvasAgentSession.selectConversation(id, { sidebar: true });
+      void canvasAgentSession.selectConversation(id, { sidebar: true, preservePending: !!summaryChoices });
     },
     startConversation() {
       if (!available) return;
-      canvasAgentSession.newConversation(undefined, { sidebar: true });
+      if (summaryChoices) {
+        if (!summaryChoices.openDraft()) return;
+        setSummaryChoices(undefined);
+        setComposerFocus((value) => value + 1);
+      } else {
+        canvasAgentSession.newConversation(undefined, { sidebar: true });
+      }
       setShowList(false);
       setOpen(true);
     },

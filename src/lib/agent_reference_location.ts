@@ -7,5 +7,6 @@ export function useReferenceLocation() {
   const params = useMemo(() => new URLSearchParams(search), [search]);
   const agentConversationId = location?.state?.agentConversationId as unknown;
   return { params, locationKey: location?.key, pathname: location?.pathname,
+    focusAgentComposer: location?.state?.focusAgentComposer === true,
     agentConversationId: typeof agentConversationId === "string" && agentConversationId ? agentConversationId : undefined };
 }

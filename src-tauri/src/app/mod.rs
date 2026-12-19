@@ -33,6 +33,7 @@ pub struct App {
     handle: RwLock<Option<JoinHandle<()>>>,
     mcp_handle: RwLock<Option<JoinHandle<()>>>,
     cache: Cache,
+    agent_transcriptions: video_library::AgentTranscriptions,
 }
 
 #[cfg(test)]

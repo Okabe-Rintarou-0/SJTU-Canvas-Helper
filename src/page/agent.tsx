@@ -29,9 +29,13 @@ import { Link as RouterLink, useInRouterContext } from "react-router-dom";
 
 import BasicLayout from "../components/layout";
 import AgentTurnActivity from "../components/agent_turn_activity";
+import AgentInteractionCard from "../components/agent_interaction_card";
+import SyncRoundedIcon from "@mui/icons-material/SyncRounded";
 import AgentReferencePanel, { type ReferenceWindow } from "../components/agent_reference_panel";
 import AgentReferencePicker from "../components/agent_reference_picker";
 import AgentConversationPicker from "../components/agent_conversation_picker";
+import AgentMessageInput, { type AgentMessageInputHandle } from "../components/agent_message_input";
+import AgentReplySelectionAction from "../components/agent_reply_selection_action";
 import AgentModelMenu from "../components/agent_model_menu";
 import MarkdownContent from "../components/markdown_content";
 import InlineCitation from "../components/inline_citation";
@@ -47,8 +51,9 @@ import { externalAgentEnabled, EXTERNAL_AGENT_NAMES, type ExternalAgentProvider 
 import { useConfigSelector } from "../lib/hooks";
 import { useAppMessage } from "../lib/message";
 import { DEFAULT_LLM_BASE_URL, normalizeLlmModel } from "../lib/llm_config";
-import type { CanvasAgentChatMessage } from "../lib/model";
+import type { AgentInteraction, CanvasAgentChatMessage } from "../lib/model";
 import { referenceWindowKey, resolveReferenceLink, type AgentReference } from "../lib/agent_references";
+import { useReferenceLocation } from "../lib/agent_reference_location";
 import { formatVideoTimestamp, parseVideoCitation } from "../lib/video_library";
 import { useAgentCourses } from "../lib/use_agent_courses";
 import { validConversationUpdate } from "../lib/agent_presentation";
@@ -64,9 +69,9 @@ function missingCourseLabel(courseId: number) {
   return `Canvas 课程 ${courseId}`;
 }
 const SUGGESTIONS = [
-  "列出当前课程，并标出最需要关注的几门。",
-  "整理未来 7 天截止的作业。",
-  "总结我还没提交的作业。",
+  "结合各门课的教学大纲和作业截止时间，安排本周学习计划。",
+  "梳理最近的课堂录像和相关课件，帮我整理复习重点并附上引用。",
+  "看看我有哪些未提交的作业，结合课程资料给出完成建议。",
 ];
 
 const chatWidth = 760;
@@ -105,22 +110,24 @@ const ReferenceContext = createContext<{
   references: ReadonlyMap<string, AgentReference>; open: (reference: AgentReference) => void;
 } | null>(null);
 
-function ReferenceLink({ href, children }: { href: string; children: React.ReactNode }) {
+function ReferenceLink({ href, children, ...props }: React.ComponentPropsWithoutRef<"a">) {
   const context = useContext(ReferenceContext);
   const legacyVideo = parseVideoCitation(href);
   const recording = legacyVideo && [...(context?.references.values() ?? [])].find((ref): ref is Extract<AgentReference, { kind: "video" }> =>
     ref.kind === "video" && ref.recordingKey === legacyVideo.key);
-  const reference = context && (recording && legacyVideo
+  const reference = href && context && (recording && legacyVideo
     ? { ...recording, timeMs: legacyVideo.seconds * 1000 } : resolveReferenceLink(href, context.references));
-  if (!context || !reference) return <>{children}</>;
+  if (!context || !reference) {
+    if (href?.startsWith("#ref=") || href?.startsWith("#video=") || /^r-[a-f0-9]{32}(?:&|$)/i.test(href ?? "")) return <>{children}</>;
+    return <a href={href} {...props}>{children}</a>;
+  }
   const seekLabel = legacyVideo ? `跳转到 ${reference.label} · ${formatVideoTimestamp(legacyVideo.seconds)}` : undefined;
   return <InlineCitation title={seekLabel ?? reference.label} ariaLabel={seekLabel}
     onClick={() => context.open(reference)}>{children}</InlineCitation>;
 }
 
 const replyMarkdown: Components = {
-  a: ({ node: _node, href, children, ...props }) => href && (href.startsWith("#ref=") || href.startsWith("#video="))
-    ? <ReferenceLink href={href}>{children}</ReferenceLink> : <a href={href} {...props}>{children}</a>,
+  a: ({ node: _node, ...props }) => <ReferenceLink {...props} />,
   table: ({ children }: { children?: React.ReactNode }) => (
     <Box sx={{
       overflowX: "auto",
@@ -162,7 +169,9 @@ function ReplyActivity({ progress, canStop }: { progress: ReplyProgress; canStop
 const AssistantText = memo(function AssistantText({ content, pending }: {
   content: string; pending?: boolean;
 }) {
-  return <MarkdownContent components={replyMarkdown} recoverWrappedMath renderMermaid={!pending}>{content}</MarkdownContent>;
+  return <MarkdownContent components={replyMarkdown} recoverWrappedMath renderMermaid={!pending} highlightCode={!pending}>
+    {content}
+  </MarkdownContent>;
 });
 
 function MessageReferences({ references, onOpenReference, afterText = false }: {
@@ -194,32 +203,45 @@ function CopyReplyButton({ content }: { content: string }) {
 }
 
 const Message = memo(function Message({ message, progress, canStop, onOpenReference,
-  proposedCourseName, changesDisabled, onResolveUpdate }: {
+  proposedCourseName, changesDisabled, onResolveUpdate, onEdit, pendingInteractions, agent }: {
   message: CanvasAgentChatMessage; progress?: ReplyProgress; canStop: boolean;
   onOpenReference: (reference: AgentReference) => void;
   proposedCourseName?: string; changesDisabled: boolean;
   onResolveUpdate: (messageId: string, accept: boolean) => void;
+  onEdit?: (message: CanvasAgentChatMessage) => void;
+  pendingInteractions?: AgentInteraction[];
+  agent: string;
 }) {
   if (message.role === "user") {
     return (
-      <Box sx={{
-        alignSelf: "flex-end", maxWidth: { xs: "94%", sm: "82%" }, px: 1.75, py: 1,
-        borderRadius: "6px", bgcolor: "action.hover", whiteSpace: "pre-wrap", overflowWrap: "anywhere",
-      }}>
-        {message.content}
-        <MessageReferences references={message.references} onOpenReference={onOpenReference} afterText={!!message.content} />
-      </Box>
+      <Stack sx={{ alignSelf: "flex-end", maxWidth: { xs: "94%", sm: "82%" }, minWidth: 0, alignItems: "flex-end" }}>
+        <Box sx={{ px: 1.75, py: 1, borderRadius: "6px", bgcolor: "action.hover", whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxWidth: "100%" }}>
+          {message.content}
+          <MessageReferences references={message.references} onOpenReference={onOpenReference} afterText={!!message.content} />
+        </Box>
+        {onEdit && <Tooltip title="编辑并重发">
+          <IconButton size="small" aria-label="编辑并重发" onClick={() => onEdit(message)} sx={{ mt: 0.25, color: "text.secondary" }}>
+            <EditOutlinedIcon sx={{ fontSize: 16 }} />
+          </IconButton>
+        </Tooltip>}
+      </Stack>
     );
   }
   const update = validConversationUpdate(message.conversationUpdate) ? message.conversationUpdate : undefined;
+  const interactionCards = [...message.interactions ?? [], ...(pendingInteractions ?? []).map((request) => ({ ...request, response: undefined }))];
   return (
-    <Box sx={{ minWidth: 0, overflowWrap: "anywhere", "& p:first-of-type": { mt: 0 }, "& pre": { overflow: "auto" } }}>
+    <Box sx={{ minWidth: 0, overflowWrap: "anywhere", "& p:first-of-type": { mt: 0 },
+      "& pre": { overflow: "auto", bgcolor: "action.hover", borderRadius: "6px", p: 1.25, fontSize: "0.875em" },
+    }}>
       <AgentTurnActivity message={message} />
       {message.content && (
-        <Box sx={{ color: message.error ? "error.main" : "text.primary" }}>
+        <Box data-agent-reply={message.pending || message.error ? undefined : ""} sx={{ color: message.error ? "error.main" : "text.primary" }}>
           <AssistantText content={message.content} pending={message.pending} />
         </Box>
       )}
+      {!!interactionCards.length && <Stack spacing={1} sx={{ my: 1.5 }}>
+        {interactionCards.map((request) => <AgentInteractionCard key={request.id} request={request} agent={agent} response={request.response} />)}
+      </Stack>}
       {update && <Alert severity="info" variant="outlined" icon={false} sx={{ mt: 1.5 }}>
         <Stack spacing={0.5}>
           <Typography variant="subtitle2">Agent 建议更新当前会话</Typography>
@@ -250,7 +272,8 @@ type ReferenceWorkspace = { windows: ReferenceWindow[]; activeKey: string; visib
 const emptyWorkspace: ReferenceWorkspace = { windows: [], activeKey: "", visible: false };
 
 export default function CanvasAgentPage() {
-  return <BasicLayout fillHeight><CanvasAgentWorkspace /></BasicLayout>;
+  const { focusAgentComposer } = useReferenceLocation();
+  return <BasicLayout fillHeight><CanvasAgentWorkspace composerFocus={focusAgentComposer ? 1 : 0} /></BasicLayout>;
 }
 
 export function CanvasAgentWorkspace({ embedded = false, visible = true, composerFocus = 0, onVideoCitation, onBackToConversations, headerAction }: { embedded?: boolean;
@@ -272,13 +295,14 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
   const [menuAnchor, setMenuAnchor] = useState<HTMLElement | null>(null);
   const [modelAnchor, setModelAnchor] = useState<HTMLElement | null>(null);
   const [dialog, setDialog] = useState<"rename" | "remove" | "terminal" | "course">();
+  const [editingPrompt, setEditingPrompt] = useState<{ id: string; content: string }>();
   const [title, setTitle] = useState("");
   const [collapsedCourses, setCollapsedCourses] = useState(() => new Set<string>());
   const [courseToBind, setCourseToBind] = useState(UNBOUND_COURSE);
   const [referencePicker, setReferencePicker] = useState<{ kind: "canvas" | "conversation"; query: string; range?: [number, number] }>();
   const [workspace, setWorkspace] = useState(emptyWorkspace);
   const bodyRef = useRef<HTMLDivElement>(null);
-  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const composerRef = useRef<AgentMessageInputHandle>(null);
   const handledComposerFocus = useRef(0);
   const modelButtonRef = useRef<HTMLButtonElement>(null);
   const canvasModelInputRef = useRef<{ focus(): void }>(null);
@@ -324,6 +348,11 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
   const lastReply = messages[messages.length - 1];
   const lastPrompt = messages[messages.length - 2];
   const failedPrompt = lastReply?.error && lastPrompt?.role === "user" ? lastPrompt : undefined;
+  const editablePrompt = currentId && !busy && provider === "canvas" && lastReply?.role === "assistant" && !lastReply.pending
+    && lastPrompt?.role === "user" ? lastPrompt : undefined;
+  const editOpen = !!editingPrompt && editablePrompt?.id === editingPrompt.id && visible;
+  const openEditPrompt = useCallback((item: CanvasAgentChatMessage) => setEditingPrompt({ id: item.id, content: item.content }), []);
+  useEffect(() => { if (editingPrompt && !editOpen) setEditingPrompt(undefined); }, [editingPrompt, editOpen]);
   const modelProfiles = config?.llm_api_keys ?? [];
   const canvasModels = modelProfiles.filter(({ key }) => !!key.trim()).map(({ name, model, base_url }) => ({
     name, model: normalizeLlmModel(model.trim() || config?.llm_model || "",
@@ -354,8 +383,9 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
   const selectedEffort = effortOptions.find(({ value }) => value === details?.effort);
   const effortLabel = selectedEffort?.label ?? "推理档位";
   const timedVideoDraft = draftReferences.some((reference) => reference.kind === "video" && reference.timeMs != null);
+  const pdfQuestionDraft = draftReferences.some((reference) => reference.kind === "pdfExcerpt");
   const generateRecordingTopics = draftGenerateVideoTopics && recordingTopicKeys(draftReferences).length > 0;
-  const canSend = !!input.trim() || !!draftInstruction?.trim() || (!timedVideoDraft && draftReferences.length > 0);
+  const canSend = !!input.trim() || !!draftInstruction?.trim() || (!timedVideoDraft && !pdfQuestionDraft && draftReferences.length > 0);
   const knownReferences = useMemo(() => {
     const references = new Map<string, AgentReference>();
     for (const item of messages) {
@@ -376,11 +406,12 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
     const timed = reference.kind === "video" && reference.timeMs != null;
     if (timed && onVideoCitation?.(reference)) return;
     const key = referenceWindowKey(reference);
-    const seekRequest = timed ? crypto.randomUUID() : undefined;
+    const pageSpecific = reference.kind === "pdfExcerpt" || reference.kind === "file" && reference.page !== undefined;
+    const seekRequest = timed || pageSpecific ? crypto.randomUUID() : undefined;
     setWorkspace((previous) => {
       const index = previous.windows.findIndex((window) => window.key === key);
       const nextWindow = { key, reference, seekRequest };
-      const windows = index === -1 ? [...previous.windows, nextWindow] : timed
+      const windows = index === -1 ? [...previous.windows, nextWindow] : seekRequest || previous.windows[index].reference.kind === "pdfExcerpt"
         ? previous.windows.map((item, position) => position === index ? nextWindow : item)
         : previous.windows;
       return { windows, activeKey: key, visible: true };
@@ -398,10 +429,10 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
   useEffect(() => {
     if (!changingAccount) void session.loadHistory();
   }, [changingAccount]);
-  useLayoutEffect(() => {
+  useEffect(() => {
     if (!visible || composerFocus <= handledComposerFocus.current) return;
     handledComposerFocus.current = composerFocus;
-    composerRef.current?.focus({ preventScroll: true });
+    composerRef.current?.focus();
   }, [composerFocus, visible]);
   useEffect(() => {
     let active = true;
@@ -433,7 +464,7 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
   useLayoutEffect(() => {
     const body = bodyRef.current;
     if (body && visible && stickToBottom.current) body.scrollTo?.({ top: body.scrollHeight, behavior: "instant" });
-  }, [messages, progress?.steps, workspace.visible, showHistory, visible]);
+  }, [messages, progress?.steps, state.interactions, workspace.visible, showHistory, visible]);
 
   const start = () => {
     const preferred = session.preferredProvider();
@@ -447,10 +478,9 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
     stickToBottom.current = true;
     void session.send(input, config?.agent_auto_title ?? true);
   };
-  const changeInput = (event: React.ChangeEvent<HTMLTextAreaElement | HTMLInputElement>) => {
-    const { value, selectionStart } = event.target;
+  const changeInput = (value: string, selectionStart?: number) => {
     session.update({ input: value });
-    if (busy || selectionStart == null || (event.nativeEvent instanceof InputEvent && event.nativeEvent.isComposing)) return;
+    if (busy || selectionStart === undefined) return;
     const mention = /(?:^|[^a-z0-9_@$\\])([@$])([^\s@$]*)$/i.exec(value.slice(0, selectionStart));
     if (!mention) return;
     const [, trigger, query] = mention;
@@ -481,6 +511,13 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
   };
   const referencePanel = !!workspace.windows.length && <AgentReferencePanel {...workspace} overlay={embedded}
     conversationId={currentId} onClose={closeReference} onHide={() => setWorkspace((previous) => ({ ...previous, visible: false }))}
+    onAskAboutPdf={(reference) => {
+      if (navigationDisabled || state.managingData) return false;
+      session.addDraftReference(reference);
+      setWorkspace((previous) => ({ ...previous, visible: false }));
+      composerRef.current?.focus();
+      return true;
+    }}
     onSelect={(activeKey) => setWorkspace((previous) => ({ ...previous, activeKey }))} />;
 
   return (
@@ -495,9 +532,9 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
         {!embedded && <Stack component="aside" aria-label="会话历史" sx={{
           display: { xs: showHistory ? "flex" : "none", md: "flex" }, minHeight: 0,
           borderStyle: "solid", borderWidth: { xs: 0, md: "0 1px 0 0" },
-          borderColor: "divider", pr: { md: 1.5 },
+          borderColor: "divider",
         }}>
-          <Stack direction="row" alignItems="center" gap={0.5} sx={{ pl: 1, pb: 1 }}>
+          <Stack direction="row" alignItems="center" gap={0.5} sx={{ pl: 1, pb: 1, pr: { md: 1.5 } }}>
             <Typography variant="subtitle2" color="text.secondary" sx={{ flex: 1 }}>会话</Typography>
             <Button size="small" color="inherit" onClick={() => setShowHistory(false)} sx={{ display: { md: "none" } }}>返回会话</Button>
             <Button size="small" startIcon={<AddRoundedIcon />} onClick={() => start()} disabled={navigationDisabled}
@@ -507,7 +544,8 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
           {!state.historyLoading && !courseGroups.length && (
             <Typography variant="body2" color="text.secondary" sx={{ px: 2, pt: 1 }}>还没有历史会话</Typography>
           )}
-          <List dense disablePadding sx={{ minHeight: 0, overflow: "auto", overscrollBehaviorY: "none", pb: 1, scrollbarGutter: "stable" }}>
+          <List dense disablePadding sx={{ minHeight: 0, overflowY: "auto", overflowX: "hidden", overscrollBehaviorY: "none",
+            pb: 1, pr: { md: 0.5 }, scrollbarGutter: "stable" }}>
             {courseGroups.map(({ key, name, courseName, subtitle, label, chats }) => {
               const collapsed = collapsedCourses.has(key);
               const listId = `${historyId}-${key}`;
@@ -538,11 +576,8 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
                       sx={{ gap: 0.75, mb: 0.25, px: 0.75, py: 0.5, minHeight: 30, borderRadius: "6px" }}
                     >
                       <AgentConversationProvider provider={item.provider} agentLabel={AGENT_NAMES[item.provider]} />
-                      <ListItemText primary={<AgentConversationTitle title={title} summaryKind={summaryKind} />} sx={{ m: 0 }} slotProps={{
-                        primary: { title, fontWeight: currentId === item.id ? 600 : 400, sx: {
-                          lineHeight: 1.35, display: "-webkit-box", WebkitBoxOrient: "vertical", WebkitLineClamp: 2,
-                          overflow: "hidden", overflowWrap: "anywhere",
-                        } },
+                      <ListItemText primary={<AgentConversationTitle title={title} summaryKind={summaryKind} />} sx={{ m: 0, minWidth: 0 }} slotProps={{
+                        primary: { title, noWrap: true, fontWeight: currentId === item.id ? 600 : 400, sx: { lineHeight: 1.35 } },
                       }} />
                       {state.runningIds.includes(item.id) && <CircularProgress size={13} aria-label="会话进行中" sx={{ flexShrink: 0 }} />}
                     </ListItemButton>;
@@ -554,7 +589,7 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
         </Stack>}
 
         <Box sx={{ display: { xs: showHistory ? "none" : "grid", md: "grid" }, position: embedded ? "relative" : undefined,
-          gridTemplateRows: "auto auto minmax(0, 1fr) auto", minWidth: 0, minHeight: 0 }}>
+          gridTemplateColumns: "minmax(0, 1fr)", gridTemplateRows: "auto auto minmax(0, 1fr) auto", minWidth: 0, minHeight: 0 }}>
           <Stack component="header" direction="row" alignItems="center" spacing={0.75} sx={{ pl: embedded ? 0.5 : { xs: 0, md: 2.5 }, pr: 0.5,
             pt: embedded ? 0.5 : 0, pb: embedded ? 0.25 : 1, minHeight: 40, minWidth: 0 }}>
             {visible && !showHistory && <Tooltip title="返回会话列表">
@@ -601,6 +636,9 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
                       <ListItemIcon><TerminalRoundedIcon fontSize="small" /></ListItemIcon>在终端继续
                     </MenuItem>
                   )}
+                  {current.nativeSessionId && <MenuItem onClick={() => { setMenuAnchor(null); void session.refreshNativeHistory(); }}>
+                    <ListItemIcon><SyncRoundedIcon fontSize="small" /></ListItemIcon>同步原生会话
+                  </MenuItem>}
                   <MenuItem onClick={() => { setMenuAnchor(null); setTitle(current.title); setDialog("rename"); }}>
                     <ListItemIcon><EditOutlinedIcon fontSize="small" /></ListItemIcon>重命名会话
                   </MenuItem>
@@ -617,6 +655,7 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
           </Stack>
           <Box>
             {state.historyError && <Alert severity="warning">{state.historyError}</Alert>}
+            {state.nativeHistoryNotice && <Alert severity="warning">{state.nativeHistoryNotice}</Alert>}
             {state.preferencesError && <Alert severity="warning">{state.preferencesError}</Alert>}
             {providerDisabled ? <Alert severity="info">此 Agent 已停用，可在设置中重新启用。</Alert>
               : state.connectionError && <Alert severity="error">{state.connectionError}</Alert>}
@@ -631,15 +670,17 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
                 currentTarget.scrollTo?.({ top: currentTarget.scrollHeight, behavior: "instant" });
               }
             }}
-            sx={{ overflowY: "auto", overscrollBehaviorY: "none", px: { xs: 0.5, md: 3 }, py: { xs: 1.5, md: 3 }, scrollbarGutter: "stable" }}
+            sx={{ position: "relative", overflowY: "auto", overscrollBehaviorY: "none", px: { xs: 0.5, md: 3 }, py: { xs: 1.5, md: 3 }, scrollbarGutter: "stable" }}
           >
             {messages.length ? (
               <ReferenceContext.Provider value={{ references: knownReferences, open: openReference }}>
                 <Stack spacing={3} sx={{ maxWidth: chatWidth, mx: "auto" }}>
                   {messages.map((item) => <Message key={item.id} message={item} progress={item.pending ? progress : undefined}
                     canStop={!!item.pending && state.canStop} onOpenReference={openReference}
+                    agent={AGENT_NAMES[provider]} pendingInteractions={item.pending ? state.interactions : undefined}
                     proposedCourseName={knownCourses.get(String(item.conversationUpdate?.courseId))?.name}
-                    changesDisabled={busy || connecting} onResolveUpdate={session.resolveConversationUpdate} />)}
+                    changesDisabled={busy || connecting} onResolveUpdate={session.resolveConversationUpdate}
+                    onEdit={item.id === editablePrompt?.id ? openEditPrompt : undefined} />)}
                   {failedPrompt && canChangeModel && !providerDisabled && (
                     <Button size="small" disabled={busy} onClick={changeModelAndRetry} sx={{ alignSelf: "flex-start" }}>
                       换模型重试
@@ -649,7 +690,7 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
               </ReferenceContext.Provider>
             ) : (
               <Stack justifyContent="center" sx={{ minHeight: "100%", mx: "auto", maxWidth: 460, px: { xs: 1, sm: 2 } }}>
-                <Typography component="h2" variant="h5" fontWeight={650} sx={{ mb: 2 }}>想了解哪些课程或作业？</Typography>
+                <Typography component="h2" variant="h5" fontWeight={650} sx={{ mb: 2 }}>今天想学习些什么？</Typography>
                 <Stack sx={{ "& > :first-of-type": { borderTop: 1, borderColor: "divider" } }}>
                   {SUGGESTIONS.map((text) => (
                     <Button key={text} size="small" color="inherit" disabled={busy} endIcon={<NorthWestRoundedIcon />}
@@ -660,10 +701,12 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
                 </Stack>
               </Stack>
             )}
+            {visible && messages.length > 0 && <AgentReplySelectionAction key={currentId} containerRef={bodyRef}
+              onQuote={(text) => composerRef.current?.appendQuote(text)} />}
           </Box>
 
           <Box component="form" onSubmit={(event) => { event.preventDefault(); send(); }} sx={{
-            px: { xs: 0, md: 3 }, pt: 1,
+            minWidth: 0, px: { xs: 0, md: 3 }, pt: 1,
           }}>
             {!currentId && <Box sx={{ maxWidth: chatWidth, mx: "auto", mb: 0.5 }}>
               <Select input={<InputBase />} inputProps={{ "aria-label": "Agent" }} MenuProps={{ disableScrollLock: embedded }}
@@ -697,10 +740,14 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
               "&:focus-within": { borderColor: "text.secondary" },
             }}>
               {!!draftReferences.length && <Stack direction="row" flexWrap="wrap" gap={0.5} aria-label="已添加的引用"
-                sx={{ maxHeight: 96, overflowY: "auto", alignContent: "flex-start", scrollbarWidth: "thin" }}>
+                sx={{ minWidth: 0, maxHeight: 96, overflowY: "auto", alignContent: "flex-start", scrollbarWidth: "thin" }}>
                 {draftReferences.map((reference) => <Chip key={reference.id} size="small" variant="outlined"
                   icon={reference.kind === "conversation" ? <ChatBubbleOutlineRoundedIcon sx={{ fontSize: 14 }} /> : undefined}
-                  label={reference.label} title={reference.label} sx={{ maxWidth: "100%", borderRadius: "4px", height: 22 }} onClick={() => openReference(reference)}
+                  label={reference.label} title={reference.label} sx={{
+                    minWidth: 0, maxWidth: "100%", borderRadius: "4px", height: 22,
+                    "& .MuiChip-label": { minWidth: 0 },
+                    "& .MuiChip-icon, & .MuiChip-deleteIcon": { flexShrink: 0 },
+                  }} onClick={() => openReference(reference)}
                   onDelete={() => session.removeDraftReference(reference.id)} />)}
               </Stack>}
               {(draftInstruction !== undefined || generateRecordingTopics) && (
@@ -724,30 +771,14 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
                     onDelete={() => session.update({ draftGenerateVideoTopics: false })} />}
                 </Stack>
               )}
-              <InputBase
+              <AgentMessageInput
                 inputRef={composerRef}
                 value={input} onChange={changeInput}
-                onKeyDown={(event) => {
-                  if (event.key !== "Enter" || event.shiftKey || event.altKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
-                  const modified = event.ctrlKey || event.metaKey;
-                  if (modified === !!config?.agent_send_with_modifier) {
-                    event.preventDefault();
-                    if (!event.repeat) send();
-                    return;
-                  }
-                  if (!modified || !composerRef.current) return;
-                  event.preventDefault();
-                  const composer = composerRef.current;
-                  const { selectionStart, selectionEnd } = composer;
-                  const next = input.slice(0, selectionStart) + "\n" + input.slice(selectionEnd);
-                  session.update({ input: next });
-                  requestAnimationFrame(() => {
-                    if (document.activeElement === composer && composer.value === next) composer.setSelectionRange(selectionStart + 1, selectionStart + 1);
-                  });
-                }}
-                multiline minRows={2} maxRows={6} fullWidth disabled={changingAccount} sx={{ p: 0.5, typography: "body2" }}
-                placeholder={timedVideoDraft ? "想问这个时间点附近的什么？" : "描述你的需求，@ 引用资料，$ 引用会话"}
-                inputProps={{ "aria-label": "消息" }}
+                historyKey={currentId ?? `draft:${provider}`}
+                onSend={send} sendWithModifier={!!config?.agent_send_with_modifier}
+                disabled={changingAccount}
+                placeholder={pdfQuestionDraft ? "想问这段 PDF 摘录的什么？" : timedVideoDraft
+                  ? "想问这个时间点附近的什么？" : "描述你的需求，@ 引用资料，$ 引用会话"}
               />
               <Stack direction="row" flexWrap="wrap" alignItems="center" gap={0.5}>
                 <Tooltip title="添加引用（@）">
@@ -844,6 +875,26 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
       {referencePicker?.kind === "conversation" && <AgentConversationPicker initialQuery={referencePicker.query} conversations={conversations}
         currentId={currentId} courseId={currentCourseId} courses={knownCourses} onSelect={attachReference}
         onClose={() => setReferencePicker(undefined)} disableScrollLock={embedded} />}
+      <Dialog open={editOpen} onClose={() => setEditingPrompt(undefined)} disableScrollLock={embedded} fullWidth maxWidth="sm">
+        {editingPrompt && <Box component="form" onSubmit={(event) => {
+          event.preventDefault();
+          if (!editOpen) return;
+          stickToBottom.current = true;
+          void session.send(editingPrompt.content, false, editingPrompt.id);
+          setEditingPrompt(undefined);
+        }}>
+          <DialogTitle>编辑最后一次提问</DialogTitle>
+          <DialogContent>
+            <TextField value={editingPrompt.content} onChange={(event) => setEditingPrompt({ ...editingPrompt, content: event.target.value })}
+              label="提问" autoFocus margin="dense" multiline minRows={3} maxRows={12} fullWidth />
+            <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>重发后将替换原有提问及回复，保留原提问中的资料引用。</Typography>
+          </DialogContent>
+          <DialogActions>
+            <Button onClick={() => setEditingPrompt(undefined)}>取消</Button>
+            <Button type="submit" disabled={!editingPrompt.content.trim() && !editablePrompt?.references?.length}>重发</Button>
+          </DialogActions>
+        </Box>}
+      </Dialog>
       <Dialog open={!!dialog} onClose={() => setDialog(undefined)} disableScrollLock={embedded} fullWidth maxWidth="sm">
         {dialog === "rename" && current && (
           <Box component="form" onSubmit={(event) => { event.preventDefault(); void session.renameConversation(current.id, title); setDialog(undefined); }}>

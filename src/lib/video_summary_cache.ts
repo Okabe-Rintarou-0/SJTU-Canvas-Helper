@@ -14,6 +14,9 @@ export interface VideoSummaryCache {
   title: string;
   provider?: ExternalAgentProvider;
   nativeSessionId?: string;
+  manualTitle?: boolean;
+  titleSyncPending?: boolean;
+  nativeTitle?: string;
   selectionKey?: string;
   scopes: VideoSession[];
   organization: string;

@@ -1,4 +1,4 @@
-function installCanvasPreviewLinks(nativePreview) {
+function installCanvasPreviewLinks() {
   function externalUrl(href, base = location.href) {
     if (!/^https?:$/.test(location.protocol)) return;
 
@@ -20,18 +20,16 @@ function installCanvasPreviewLinks(nativePreview) {
       openLink(url);
     }
 
-    if (nativePreview) {
-      const open = window.open;
-      window.open = function (url, target) {
-        if (((typeof url === "string" && url.length > 0) || url instanceof URL) &&
-            (!target || /^_blank$/i.test(target)) &&
-            navigator.userActivation?.isActive) {
-          // This popup also goes to the WebView's external-link handler.
-          openedUrl = externalUrl(url, document.baseURI);
-        }
-        return open.apply(this, arguments);
-      };
-    }
+    const open = window.open;
+    window.open = function (url, target) {
+      if (((typeof url === "string" && url.length > 0) || url instanceof URL) &&
+          (!target || /^_blank$/i.test(target)) &&
+          navigator.userActivation?.isActive) {
+        // This popup also goes to the WebView's external-link handler.
+        openedUrl = externalUrl(url, document.baseURI);
+      }
+      return open.apply(this, arguments);
+    };
 
     const followLink = (event) => {
       if (!event.isTrusted || event.defaultPrevented ||
@@ -79,30 +77,7 @@ function installCanvasPreviewLinks(nativePreview) {
     });
   }
 
-  if (nativePreview) {
-    // The WebView's new-window handler opens the URL in the system browser.
-    const open = window.open.bind(window);
-    listenForLinks((url) => open(url, "_blank", "noopener,noreferrer"));
-    return;
-  }
-
-  if (window === window.top) return;
-  // The main page enables this only for frames contained in a mounted Canvas preview.
-  const enable = (event) => {
-    if (event.source !== window.top || event.data?.type !== "canvas-preview-links:enable") return;
-    removeEventListener("message", enable);
-    listenForLinks((url) => window.top.postMessage({ type: "canvas-preview-links:open", url }, event.origin));
-  };
-  addEventListener("message", enable);
-  const notifyReady = () => {
-    if (/^https?:$/.test(location.protocol)) {
-      window.top.postMessage({ type: "canvas-preview-links:ready" }, "*");
-    }
-  };
-  // A nested viewer can still report about:blank when its startup script runs.
-  if (/^https?:$/.test(location.protocol)) {
-    notifyReady();
-  } else if (document.readyState === "loading") {
-    addEventListener("DOMContentLoaded", notifyReady, { once: true });
-  }
+  // The WebView's new-window handler opens the URL in the system browser.
+  const open = window.open.bind(window);
+  listenForLinks((url) => open(url, "_blank", "noopener,noreferrer"));
 }

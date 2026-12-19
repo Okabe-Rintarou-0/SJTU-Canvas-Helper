@@ -27,9 +27,13 @@ use uuid::Uuid;
 use crate::{canvas_agent::activity::ToolActivity, APP};
 use crate::canvas_agent::conversation_history::{self, HistoryAccess};
 use crate::canvas_agent::presentation::{self, TurnTools};
+use crate::canvas_agent::interaction;
 
 mod learning;
 pub(crate) use learning::built_in_tools;
+pub(crate) fn transcription_tool(interactions: crate::canvas_agent::interaction::Interactions) -> Box<dyn rig::tool::ToolDyn> {
+    Box::new(learning::TranscriptionTool(interactions))
+}
 use learning::{VideoListArgs, VideoMaterialArgs};
 
 #[derive(Clone)]
@@ -179,11 +183,11 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Read the best available classroom video subtitles: AI+, locally proofread, then original captions. Optionally pass start_ms and end_ms to read cues overlapping a playback window. If no captions exist, return a saved untimed transcript or report whether transcription is available. Continue with next_offset using the same window. Cite timed cues in milliseconds and never invent timestamps for untimed text.",
+        description = "Read the best available classroom video subtitles: AI+, locally proofread, then original captions. Pass start_ms and end_ms to read a playback window. If no captions exist, return a saved untimed transcript or check transcription status. If a transcription request timed out, check this tool: transcription_status=not_started with authorization_status=interrupted means the approval request ended before authorization; no task started. pending means waiting for approval, declined or cancelled means the user declined or cancelled, and granted means authorization was accepted but no task has started yet. running, completed and failed describe the actual backend task; if failed, report transcription_error. When running, this call waits briefly for completion. Continue with next_offset using the same window. Cite timed cues in milliseconds and never invent timestamps for untimed text.",
         annotations(read_only_hint = true)
     )]
     async fn get_course_video_subtitles(&self, Parameters(args): Parameters<VideoMaterialArgs>) -> Result<CallToolResult, ErrorData> {
-        learning::subtitles(args, false).await
+        learning::subtitles(args, true).await
     }
 
     #[tool(
@@ -205,11 +209,15 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Start SJTU AI transcription only when the user explicitly asks to transcribe or confirms an upload and no captions exist. Sends the recording's extracted audio to the campus transcription service and saves the result. Read further pages with get_course_video_subtitles.",
+        description = "Start SJTU AI transcription in the background if no captions or saved transcript exist. The application asks the user for approval before uploading audio to the campus transcription service. Returns transcription_status=running while the task continues independently. Use get_course_video_subtitles with the same course and recording key to check progress and read results or further pages. If this request times out, check transcription and authorization status with get_course_video_subtitles before reporting or retrying. Do not start the same transcription repeatedly.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn transcribe_course_video(&self, Parameters(args): Parameters<VideoMaterialArgs>) -> Result<CallToolResult, ErrorData> {
-        learning::subtitles(args, true).await
+        let reply = learning::subtitles(args, false).await?;
+        if reply.content.first().and_then(|content| content.as_text()).and_then(|text| serde_json::from_str::<Value>(&text.text).ok()).is_some_and(|result| result["transcription_available"] == true) {
+            return Err(invalid("Starting transcription requires an active Agents conversation to obtain user approval"));
+        }
+        Ok(reply)
     }
 
     #[tool(description = "Get the current user's profile information")]
@@ -464,12 +472,70 @@ impl ServerHandler for McpServer {
     }
 }
 
+#[derive(Clone)]
+struct PublicTools;
+
+impl ServerHandler for PublicTools {
+    fn get_info(&self) -> ServerInfo { McpServer.get_info().with_protocol_version(ProtocolVersion::LATEST) }
+    fn get_tool(&self, name: &str) -> Option<Tool> { McpServer.get_tool(name) }
+    async fn list_tools(&self, request: Option<PaginatedRequestParams>, context: RequestContext<RoleServer>) -> Result<ListToolsResult, ErrorData> {
+        McpServer.list_tools(request, context).await
+    }
+    async fn call_tool(&self, request: CallToolRequestParams, context: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
+        if request.name != "transcribe_course_video" {
+            let _account = crate::external_agent::ACCOUNT_CHANGE.read().await;
+            return McpServer.call_tool(request, context).await;
+        }
+        let args: VideoMaterialArgs = serde_json::from_value(Value::Object(request.arguments.unwrap_or_default())).map_err(invalid)?;
+        let scope = args.course.scope()?;
+        let (title, account, config, authorization) = {
+            let _account = crate::external_agent::ACCOUNT_CHANGE.read().await;
+            let account = crate::app::App::read_account_info().map_err(internal)?.current_account;
+            let config = APP.get_config().await;
+            let existing = APP.agent_recording_subtitles(scope, &args.recording_key, args.offset, false, args.time_window()?).await.map_err(internal)?;
+            if existing["transcription_available"] != true { return Ok(tool_json(existing)); }
+            if !context.peer.supported_elicitation_modes().contains(&rmcp::service::ElicitationMode::Form) {
+                return Err(invalid("This MCP client cannot request user authorization. Start transcription from Agents in the app."));
+            }
+            let authorization = APP.begin_transcription_authorization(scope, &args.recording_key).await
+                .ok_or_else(|| invalid("Transcription authorization or processing is already in progress. Check get_course_video_subtitles."))?;
+            let title = existing["title"].as_str().unwrap_or("课堂录像").to_owned();
+            (title, account, config, authorization)
+        };
+        let schema = ElicitationSchema::builder().required_bool("confirm").build().map_err(invalid)?;
+        let approval = context.peer.create_elicitation(CreateElicitationRequestParams::FormElicitationParams {
+            meta: None, message: format!("是否将「{title}」的录像音频上传至 SJTU AI 校内转录服务？"), requested_schema: schema,
+        });
+        let reply = tokio::select! {
+            biased;
+            _ = context.ct.cancelled() => return Err(invalid("Transcription request cancelled")),
+            reply = approval => reply.map_err(internal)?,
+        };
+        if reply.action == ElicitationAction::Cancel {
+            authorization.resolve("cancel");
+            return Err(invalid("Transcription authorization was cancelled. No transcription was started."));
+        }
+        if reply.action != ElicitationAction::Accept || !reply.content.is_some_and(|content| content["confirm"] == true) {
+            authorization.resolve("decline");
+            return Err(invalid("User declined transcription authorization. No transcription was started."));
+        }
+        authorization.resolve("accept");
+        let _account = crate::external_agent::ACCOUNT_CHANGE.read().await;
+        let current = APP.get_config().await;
+        if context.ct.is_cancelled() || crate::app::App::read_account_info().map_err(internal)?.current_account != account
+            || current.token != config.token || current.ja_auth_cookie != config.ja_auth_cookie || current.account_type != config.account_type {
+            return Err(invalid("Transcription request expired after an account change or cancellation"));
+        }
+        APP.start_agent_transcription(scope, &args.recording_key, args.offset).await.map(tool_json).map_err(internal)
+    }
+}
+
 pub fn start_mcp_server(port: u16) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let ct = CancellationToken::new();
 
         let service = StreamableHttpService::new(
-            || Ok(McpServer),
+            || Ok(PublicTools),
             LocalSessionManager::default().into(),
             StreamableHttpServerConfig::default()
                 .with_sse_keep_alive(Some(std::time::Duration::from_secs(15)))
@@ -519,13 +585,14 @@ impl ServerHandler for AgentTools {
         McpServer.get_info()
             .with_protocol_version(ProtocolVersion::LATEST)
             .with_instructions(format!(
-                "Canvas course, assignment, file, discussion, calendar, submission, syllabus and recording queries. Only call transcribe_course_video if the user explicitly requests transcription or confirms sending audio to the SJTU AI transcription service. {} {}",
+                "Canvas course, assignment, file, discussion, calendar, submission, syllabus and recording queries. When missing subtitles are important, transcribe_course_video obtains the user's authorization before sending audio to the SJTU AI transcription service. Use ask_user for necessary task clarifications. {} {}",
                 crate::agent_reference::INSTRUCTIONS,
                 presentation::INSTRUCTIONS,
             ))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
+        if name == interaction::TOOL_NAME { return Some(interaction::definition()); }
         if name == presentation::METADATA_TOOL {
             return Some(presentation::definition());
         }
@@ -552,6 +619,7 @@ impl ServerHandler for AgentTools {
         result.tools.push(presentation::definition());
         result.tools.push(presentation::recording_topics_definition());
         result.tools.push(conversation_history::definition());
+        result.tools.push(interaction::definition());
         Ok(result)
     }
 
@@ -563,7 +631,8 @@ impl ServerHandler for AgentTools {
         let is_presentation = request.name == presentation::METADATA_TOOL;
         let is_recording_topics = request.name == presentation::RECORDING_TOPICS_TOOL;
         let is_history = request.name == conversation_history::NAME;
-        if !is_presentation && !is_recording_topics && !is_history && !agent_tool_allowed(&request.name) {
+        let is_question = request.name == interaction::TOOL_NAME;
+        if !is_presentation && !is_recording_topics && !is_history && !is_question && !agent_tool_allowed(&request.name) {
             return Err(invalid("This tool is unavailable in an external Agent session"));
         }
         let cancelled = context.ct.clone();
@@ -591,6 +660,25 @@ impl ServerHandler for AgentTools {
                     biased;
                     _ = turn.closed.cancelled() => Err(invalid("This tool requires an active app reply")),
                     result = history.read(&arguments) => result.map(tool_json).map_err(invalid),
+                };
+            }
+            if is_question {
+                let turn = turn.ok_or_else(|| invalid("This tool requires an active app reply"))?;
+                let interactions = turn.interactions.ok_or_else(|| invalid("Interaction is unavailable"))?;
+                return tokio::select! {
+                    biased;
+                    _ = turn.closed.cancelled() => Err(invalid("Agent turn ended")),
+                    result = interactions.ask(input["message"].as_str().unwrap_or_default(), input["requestedSchema"].clone()) => result.map(tool_json).map_err(invalid),
+                };
+            }
+            if name == "transcribe_course_video" {
+                let turn = turn.ok_or_else(|| invalid("Transcription requires an active app reply"))?;
+                let interactions = turn.interactions.ok_or_else(|| invalid("Transcription approval is unavailable"))?;
+                let args = serde_json::from_value(input.clone()).map_err(invalid)?;
+                return tokio::select! {
+                    biased;
+                    _ = turn.closed.cancelled() => Err(invalid("Agent turn ended")),
+                    result = learning::transcription(args, &interactions) => result,
                 };
             }
             let _account = crate::external_agent::ACCOUNT_CHANGE.read().await;
@@ -654,6 +742,7 @@ struct AgentTurn {
     presentation: TurnTools,
     history: Option<HistoryAccess>,
     closed: CancellationToken,
+    interactions: Option<crate::canvas_agent::interaction::Interactions>,
 }
 
 type AgentTurnState = Arc<Mutex<Option<AgentTurn>>>;
@@ -673,8 +762,8 @@ impl AgentMcp {
         self.activity.subscribe()
     }
 
-    pub(crate) fn begin_turn(&self, presentation: TurnTools, history: Option<HistoryAccess>) -> ActiveAgentTurn {
-        *self.turn.lock().expect("active Agent turn") = Some(AgentTurn { presentation, history, closed: self.closed.child_token() });
+    pub(crate) fn begin_turn(&self, presentation: TurnTools, history: Option<HistoryAccess>, interactions: Option<crate::canvas_agent::interaction::Interactions>) -> ActiveAgentTurn {
+        *self.turn.lock().expect("active Agent turn") = Some(AgentTurn { presentation, history, closed: self.closed.child_token(), interactions });
         ActiveAgentTurn(self.turn.clone())
     }
 }
@@ -811,7 +900,7 @@ mod tests {
         let access = serde_json::from_value(json!({"account": "unused", "references": [{
             "refId": "attached", "collection": "canvas-agent", "key": "source", "throughMessageId": "last",
         }]})).unwrap();
-        let active = server.begin_turn(turn.clone(), Some(access));
+        let active = server.begin_turn(turn.clone(), Some(access), None);
         let attached = suggest_title().send().await.unwrap().text().await.unwrap();
         assert!(attached.contains("Proposal received for this reply."));
         assert_eq!(serde_json::to_value(turn.artifacts()).unwrap()["update"]["title"], "Demo");

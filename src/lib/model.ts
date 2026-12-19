@@ -134,12 +134,27 @@ export interface CanvasAgentChatMessage {
     createdAt: string;
     pending?: boolean;
     activities?: CanvasAgentActivity[];
+    interactions?: AgentInteractionRecord[];
     references?: AgentReference[];
+    generateRecordingTopics?: boolean;
     stopped?: boolean;
     stopSource?: "app" | "agent";
     conversationUpdate?: import("./agent_presentation").ConversationUpdate;
     error?: boolean;
+    nativeTurnId?: string;
 }
+
+type TitledChoice = { const: string; title: string };
+export type AgentInteractionValue = string | number | boolean | string[];
+export type AgentInteractionField = { type: "string" | "boolean" | "number" | "integer" | "array"; title?: string; description?: string;
+    enum?: string[]; oneOf?: TitledChoice[]; items?: { enum?: string[]; anyOf?: TitledChoice[] };
+    default?: AgentInteractionValue; minLength?: number; maxLength?: number; minimum?: number; maximum?: number;
+    minItems?: number; maxItems?: number; format?: "email" | "uri" | "date" | "date-time" };
+export type AgentInteraction = { id: string; message: string; approval: boolean; schema: null | {
+    properties: Record<string, AgentInteractionField>; required?: string[];
+} };
+export type AgentInteractionResponse = { action: "accept" | "decline" | "cancel"; content?: Record<string, AgentInteractionValue>; reason?: "request_ended" };
+export type AgentInteractionRecord = AgentInteraction & { response: AgentInteractionResponse };
 
 export interface CanvasAgentToolCall {
     id: string;

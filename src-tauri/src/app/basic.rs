@@ -551,6 +551,8 @@ impl App {
         let config_path = App::get_config_path(account);
         let config = App::read_config_from_file(&config_path)?;
         let _agent_account = crate::external_agent::ACCOUNT_CHANGE.write().await;
+        self.agent_transcriptions.cancel_all().await;
+        crate::canvas_agent::stop_all();
         crate::external_agent::close_all().await;
         crate::diagnostics::protect_config(&config);
         let base_url = Self::get_base_url(&config.account_type);
@@ -615,6 +617,7 @@ impl App {
             handle: Default::default(),
             mcp_handle: Default::default(),
             cache: Default::default(),
+            agent_transcriptions: Default::default(),
         }
     }
 
@@ -1048,11 +1051,6 @@ impl App {
             .await
     }
 
-    pub async fn get_file_preview_url(&self, file_id: i64) -> Result<String> {
-        let token = self.config.read().await.token.clone();
-        self.client.get_file_preview_url(file_id, &token).await
-    }
-
     pub async fn list_course_images(&self, course_id: i64) -> Result<Vec<File>> {
         let token = self.config.read().await.token.clone();
         self.client.list_course_images(course_id, &token).await
@@ -1387,7 +1385,11 @@ impl App {
             let previous = self.config.read().await;
             previous.account_type != config.account_type || previous.token != config.token
         };
+        if agent_account_changed || self.config.read().await.ja_auth_cookie != config.ja_auth_cookie {
+            self.agent_transcriptions.cancel_all().await;
+        }
         if agent_account_changed {
+            crate::canvas_agent::stop_all();
             crate::external_agent::close_all().await;
         }
         crate::diagnostics::protect_config(&config);
@@ -2156,6 +2158,7 @@ pub(super) mod live_proxy_tests {
             current_account: Default::default(),
             config: RwLock::new(AppConfig { proxy_port: port, ..Default::default() }),
             handle: Default::default(), mcp_handle: Default::default(), cache: Default::default(),
+            agent_transcriptions: Default::default(),
         }
     }
 
@@ -2170,6 +2173,7 @@ pub(super) mod live_proxy_tests {
             handle: Default::default(),
             mcp_handle: Default::default(),
             cache: Default::default(),
+            agent_transcriptions: Default::default(),
         }
     }
 
@@ -2757,6 +2761,7 @@ pub(super) mod live_proxy_tests {
             client: Arc::new(Client::new_without_proxy("http://127.0.0.1", "", "", "", None)),
             current_account: Default::default(), config: Default::default(),
             handle: Default::default(), mcp_handle: Default::default(), cache: Default::default(),
+            agent_transcriptions: Default::default(),
         };
         app.config.write().await.proxy_port = port;
         let (live, recording) = tokio::join!(app.prepare_proxy(), app.prepare_proxy());

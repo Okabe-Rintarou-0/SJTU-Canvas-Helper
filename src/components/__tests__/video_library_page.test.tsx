@@ -1,3 +1,4 @@
+import { agentDraft, enterAgentDraft } from "../../test/agent_editor";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
@@ -13,7 +14,7 @@ import { taskManager } from "../../lib/task_manager";
 import { referenceRoute } from "../../lib/agent_references";
 
 import { videoTopicIndex } from "../../lib/video_topics";
-import type { VideoSummaryCache } from "../../lib/video_summary_cache";
+import { videoSummaryHistory, type VideoSummaryCache } from "../../lib/video_summary_cache";
 import type { AcademicCalendar } from "../../lib/academic_calendar";
 
 const mocks = vi.hoisted(() => ({ invoke: vi.fn(), exports: vi.fn(), open: vi.fn(), saveMaterial: vi.fn(),
@@ -112,7 +113,7 @@ it("opens a recording deep link at the exact cited timestamp", async () => {
   await waitFor(() => expect(input).toHaveFocus());
   expect(sidebar.getByRole("button", { name: "录像b · 00:02:05" })).toBeVisible();
   expect(mocks.invoke).not.toHaveBeenCalledWith("canvas_agent_chat", expect.anything());
-  fireEvent.change(input, { target: { value: "这里为什么要这样推导？" } });
+  enterAgentDraft(input, "这里为什么要这样推导？");
   fireEvent.click(sidebar.getByRole("button", { name: "发送" }));
   await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("canvas_agent_chat", expect.objectContaining({
     messages: [expect.objectContaining({ content: expect.stringContaining('"time_ms":125125') })],
@@ -208,7 +209,7 @@ it("resumes a legacy saved classroom summary from Canvas Agent with its original
 
 
 async function followUp(prompt: string) {
-  fireEvent.change(await screen.findByRole("textbox", { name: "消息" }), { target: { value: prompt } });
+  enterAgentDraft(await screen.findByRole("textbox", { name: "消息" }), prompt);
   fireEvent.click(screen.getByRole("button", { name: "发送" }));
 }
 
@@ -249,13 +250,13 @@ it("lets an installed Agent summarize the selected classroom recordings", async 
   await load();
   fireEvent.click(within(dayRow()).getByRole("button", { name: "AI 总结" }));
   const input = await screen.findByRole("textbox", { name: "消息" });
-  expect(input).toHaveValue("总结所附课堂录像。");
+  expect(agentDraft(input)).toBe("总结所附课堂录像。");
   const dock = within(screen.getByRole("complementary", { name: "Agents 侧栏" }));
-  fireEvent.change(input, { target: { value: "侧重解释课堂例题" } });
+  enterAgentDraft(input, "侧重解释课堂例题");
   const agent = screen.getByRole("combobox", { name: "Agent" });
   fireEvent.mouseDown(agent);
   fireEvent.click(await screen.findByRole("option", { name: "OpenCode" }));
-  expect(input).toHaveValue("侧重解释课堂例题");
+  expect(agentDraft(input)).toBe("侧重解释课堂例题");
   fireEvent.click(dock.getByText("已附加课堂总结提示词 · 随消息发送"));
   const instructions = dock.getByRole("textbox", { name: "本次课堂总结提示词" });
   expect(instructions).toHaveValue("按课堂例题组织");
@@ -274,6 +275,80 @@ it("lets an installed Agent summarize the selected classroom recordings", async 
   expect(request.prompt).toContain('"recording_key":"canvas:a"');
   expect(request.prompt).toContain('"recording_key":"canvas:b"');
   expect(canvasAgentSession.getSnapshot().conversations[0]).toMatchObject({ courseId: null, provider: "opencode" });
+  expect(mocks.invoke).not.toHaveBeenCalledWith("canvas_agent_chat", expect.anything());
+
+  const originalId = canvasAgentSession.getSnapshot().currentId;
+  fireEvent.click(dock.getByRole("button", { name: "收起 Agents 侧栏" }));
+  fireEvent.click(within(dayRow()).getByRole("button", { name: "AI 总结" }));
+  const reopened = within(await screen.findByRole("complementary", { name: "Agents 侧栏" }));
+  expect(within(reopened.getByRole("log")).getByText("OpenCode 课堂笔记")).toBeVisible();
+  expect(agentDraft(reopened.getByRole("textbox", { name: "消息" }))).toBe("");
+  expect(canvasAgentSession.getSnapshot().currentId).toBe(originalId);
+  expect(mocks.invoke.mock.calls.filter(([command]) => command === "prompt_external_agent")).toHaveLength(1);
+});
+
+it("reuses a saved classroom summary only for the same set of recordings", async () => {
+  await videoSummaryHistory.forAccount("test-account").set("saved-lesson", {
+    key: "saved-lesson", namespace: `${JSON.stringify(["test-account", 10])}:ppt-cleanup-v7=0`,
+    title: "上次课堂笔记", savedAt: "2026-09-28T00:00:00Z", organization: "combined", coverage: "已覆盖 2 / 2 小节",
+    text: "", scopes: [{ id: "saved-lesson", title: "课堂", videos: [1, 0].map((index) => ({
+      ...videos[index], source: "canvas", availability: "ready", weekDay: 1, lessonNumber: index + 1, dailyLessonNumber: index + 1,
+    })) }],
+    messages: [{ id: "reply", role: "assistant", content: "已经生成的课堂笔记", createdAt: "2026-09-28T00:00:00Z" }],
+  });
+  await load();
+  fireEvent.click(within(dayRow()).getByRole("button", { name: "AI 总结" }));
+  const dock = within(await screen.findByRole("complementary", { name: "Agents 侧栏" }));
+  expect(await dock.findByText("已经生成的课堂笔记")).toBeVisible();
+
+  fireEvent.click(screen.getByRole("button", { name: /展开日期 2026-09-28/ }));
+  const section = screen.getByRole("checkbox", { name: "选择小节 录像a" }).closest("tr")!;
+  fireEvent.click(within(section).getByRole("button", { name: "AI 总结" }));
+  await waitFor(() => expect(agentDraft(dock.getByRole("textbox", { name: "消息" }))).toBe("总结所附课堂录像。"));
+  expect(dock.queryByText("已经生成的课堂笔记")).not.toBeInTheDocument();
+  expect(mocks.invoke).not.toHaveBeenCalledWith("canvas_agent_chat", expect.anything());
+});
+
+it("highlights summaries that cover selected sections across days and can summarize that selection in a new chat", async () => {
+  for (const [key, title, sections] of [
+    ["exact", "跨天笔记", [2, 0]],
+    ["overlap", "当天笔记", [0, 1]],
+    ["unrelated", "另一节笔记", [1]],
+  ] as const) {
+    await videoSummaryHistory.forAccount("test-account").set(key, {
+      key, namespace: `${JSON.stringify(["test-account", 10])}:ppt-cleanup-v7=0`, title,
+      savedAt: "2026-09-28T00:00:00Z", organization: "combined", coverage: "", text: "",
+      scopes: [{ id: key, title, videos: sections.map((index) => ({
+        ...videos[index], source: "canvas", availability: "ready", weekDay: 1, lessonNumber: index + 1, dailyLessonNumber: index + 1,
+      })) }],
+      messages: [{ id: "reply", role: "assistant", content: `${title}正文`, createdAt: "2026-09-28T00:00:00Z" }],
+    });
+  }
+  await load();
+  fireEvent.click(screen.getByRole("button", { name: /展开日期 2026-09-28/ }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "选择小节 录像a" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "选择小节 录像c" }));
+  fireEvent.click(screen.getByRole("button", { name: "AI 总结…" }));
+
+  const dock = within(await screen.findByRole("complementary", { name: "Agents 侧栏" }));
+  expect(dock.getByRole("heading", { name: "选择会话" })).toBeVisible();
+  const [exact, overlap, unrelated] = within(dock.getByRole("list")).getAllByRole("button");
+  expect(exact).toHaveAccessibleName("跨天笔记 · 课堂总结");
+  expect(exact).toHaveAccessibleDescription(/范围相同/);
+  expect(overlap).toHaveAccessibleName("当天笔记 · 课堂总结");
+  expect(overlap).toHaveAccessibleDescription(/小节重合/);
+  expect(exact).toHaveClass("Mui-selected");
+  expect(overlap).toHaveClass("Mui-selected");
+  expect(unrelated).not.toHaveClass("Mui-selected");
+
+  fireEvent.click(overlap);
+  expect(await dock.findByText("当天笔记正文")).toBeVisible();
+  fireEvent.click(dock.getByRole("button", { name: "返回会话列表" }));
+  fireEvent.click(dock.getByRole("button", { name: "新建总结" }));
+  expect(agentDraft(await dock.findByRole("textbox", { name: "消息" }))).toBe("总结所附课堂录像。");
+  expect(canvasAgentSession.getSnapshot().draftReferences).toMatchObject([
+    { recordingKey: "canvas:a" }, { recordingKey: "canvas:c" },
+  ]);
   expect(mocks.invoke).not.toHaveBeenCalledWith("canvas_agent_chat", expect.anything());
 });
 

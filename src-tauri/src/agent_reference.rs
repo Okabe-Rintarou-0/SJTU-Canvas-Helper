@@ -8,7 +8,7 @@ use crate::{
     APP,
 };
 
-pub(crate) const INSTRUCTIONS: &str = "Cite Canvas sources using Markdown [short source label](#ref=REF_ID) with the exact ref_id returned by a Canvas tool or attached by the user. Keep citation links outside backticks and code blocks. To point to a time in a classroom recording, link to the recording itself with [short label and time](#ref=REF_ID&timeMs=12345), using the integer time_ms from its subtitle or OCR result. Use the recording link without a time for untimed material. Never invent reference IDs or timestamps.";
+pub(crate) const INSTRUCTIONS: &str = "Cite Canvas sources using Markdown [short source label](#ref=REF_ID) with the exact ref_id returned by a Canvas tool or attached by the user. Keep citation links outside backticks and code blocks. To point to a time in a classroom recording, link to the recording itself with [short label and time](#ref=REF_ID&timeMs=12345), using the integer time_ms from its subtitle or OCR result. Use the recording link without a time for untimed material. For a PDF or PPTX with page or slide numbers from read_course_file, cite a specific page or slide with [short label and page](#ref=REF_ID&page=3), using the physical page or slide number from the extracted text. Never invent reference IDs, timestamps or page numbers.";
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(tag = "source", content = "id", rename_all = "camelCase")]

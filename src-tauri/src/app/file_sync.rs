@@ -1860,6 +1860,7 @@ mod tests {
             handle: Default::default(),
             mcp_handle: Default::default(),
             cache: Default::default(),
+            agent_transcriptions: Default::default(),
         };
         let store = SyncStore {
             config: temp.0.clone(),

@@ -56,7 +56,7 @@ impl VideoListArgs {
     }
 }
 
-#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[derive(Clone, Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub(super) struct VideoMaterialArgs {
     #[serde(flatten)]
@@ -114,18 +114,68 @@ async fn timeline_tool_validates_scope_and_bounds_before_fetching_materials() {
 
 pub(super) async fn subtitles(
     args: VideoMaterialArgs,
-    transcribe: bool,
+    wait_for_transcription: bool,
 ) -> Result<CallToolResult, ErrorData> {
     APP.agent_recording_subtitles(
         args.course.scope()?,
         &args.recording_key,
         args.offset,
-        transcribe,
+        wait_for_transcription,
         args.time_window()?,
     )
     .await
     .map(tool_json)
     .map_err(internal)
+}
+
+pub(super) async fn transcription(args: VideoMaterialArgs, interactions: &crate::canvas_agent::interaction::Interactions)
+    -> Result<CallToolResult, ErrorData> {
+    let scope = args.course.scope()?;
+    let (title, account, config, authorization) = {
+        let _account = crate::external_agent::ACCOUNT_CHANGE.read().await;
+        if interactions.is_cancelled() { return Err(invalid("Agent turn cancelled")); }
+        let account = crate::app::App::read_account_info().map_err(internal)?.current_account;
+        let config = APP.get_config().await;
+        let existing = APP.agent_recording_subtitles(scope, &args.recording_key, args.offset, false, args.time_window()?).await.map_err(internal)?;
+        if existing["transcription_available"] != true { return Ok(tool_json(existing)); }
+        let authorization = APP.begin_transcription_authorization(scope, &args.recording_key).await
+            .ok_or_else(|| invalid("Transcription authorization or processing is already in progress. Check get_course_video_subtitles."))?;
+        let title = existing["title"].as_str().unwrap_or("课堂录像").to_owned();
+        (title, account, config, authorization)
+    };
+    let response = interactions.approve(&format!("是否将「{title}」的录像音频上传至 SJTU AI 校内转录服务？")).await.map_err(invalid)?;
+    let action = response["action"].as_str().unwrap_or_default();
+    authorization.resolve(action);
+    match action {
+        "accept" => {},
+        "decline" => return Err(invalid("User declined transcription authorization. No transcription was started.")),
+        _ => return Err(invalid("Transcription authorization was cancelled. No transcription was started.")),
+    }
+    let _account = crate::external_agent::ACCOUNT_CHANGE.read().await;
+    let current = APP.get_config().await;
+    if interactions.is_cancelled() || crate::app::App::read_account_info().map_err(internal)?.current_account != account
+        || current.token != config.token || current.ja_auth_cookie != config.ja_auth_cookie || current.account_type != config.account_type {
+        return Err(invalid("Transcription request expired after an account change or cancellation"));
+    }
+    APP.start_agent_transcription(scope, &args.recording_key, args.offset).await.map(tool_json).map_err(internal)
+}
+
+pub(crate) struct TranscriptionTool(pub(crate) crate::canvas_agent::interaction::Interactions);
+
+impl ToolDyn for TranscriptionTool {
+    fn name(&self) -> String { "transcribe_course_video".into() }
+    fn definition(&self, _: String) -> WasmBoxedFuture<'_, ToolDefinition> {
+        Box::pin(async {
+            let schema = McpServer.get_tool("transcribe_course_video").expect("registered transcription tool");
+            ToolDefinition { name: self.name(), description: schema.description.as_deref().unwrap_or_default().to_owned(), parameters: Value::Object((*schema.input_schema).clone()) }
+        })
+    }
+    fn call(&self, args: String) -> WasmBoxedFuture<'_, Result<String, ToolError>> {
+        Box::pin(async move {
+            let result = transcription(serde_json::from_str(&args)?, &self.0).await.map_err(|error| ToolError::ToolCallError(Box::new(error)))?;
+            Ok(result.content.first().and_then(|content| content.as_text()).map(|text| text.text.clone()).unwrap_or_default())
+        })
+    }
 }
 
 type Handler = fn(String) -> WasmBoxedFuture<'static, Result<CallToolResult, ToolError>>;

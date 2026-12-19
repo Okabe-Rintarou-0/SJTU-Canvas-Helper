@@ -32,6 +32,7 @@ vi.mock("@cyntler/react-doc-viewer", async () => {
   const { useContext, useEffect } = await import("react");
   const { PreviewErrorContext } = await import("../preview_error");
   const { archivePreviewType } = await import("../preview_file_loader");
+  const { FilePreviewContext } = await import("../preview_pdf_question");
   return { VideoRenderer: { fileTypes: ["video/mp4"] }, default: function DocumentViewer({
     documents, config, pluginRenderers,
   }: {
@@ -40,6 +41,7 @@ vi.mock("@cyntler/react-doc-viewer", async () => {
     pluginRenderers: DocRenderer[];
   }) {
     const onFailure = useContext(PreviewErrorContext);
+    const ask = useContext(FilePreviewContext)?.ask;
     useEffect(() => { mocks.loads(documents); }, [documents]);
     const document = documents[0];
     const fileType = document?.fileType;
@@ -50,6 +52,7 @@ vi.mock("@cyntler/react-doc-viewer", async () => {
     return <div data-testid="document-viewer" data-header-hidden={config.header.disableHeader}>
       {documents.map((doc) => doc.uri).join(",")}
       <button onClick={onFailure}>模拟渲染失败</button>
+      {ask && <button onClick={() => void ask({ text: "选中的段落", startPage: 3, endPage: 4 }, documents[0])}>模拟选中提问</button>}
     </div>;
   } };
 });
@@ -58,6 +61,21 @@ beforeEach(() => {
   mocks.listen.mockResolvedValue(vi.fn());
 });
 afterEach(() => { cleanup(); setPreviewMode(); vi.resetAllMocks(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+it("passes the PDF excerpt and its source to Agents before closing a modal", async () => {
+  const files = [{ id: 12, url: "blob:one", display_name: "课程.pdf" } as File];
+  const ask = vi.fn().mockResolvedValue(true);
+  const close = vi.fn();
+  render(<PreviewModal open files={files} pdfSource={{ fileId: 12, courseId: 7 }} onAskAboutPdf={ask} handleCancelPreview={close} />);
+  const button = await screen.findByRole("button", { name: "模拟选中提问" });
+  expect(ask).not.toHaveBeenCalled();
+  fireEvent.click(button);
+  await waitFor(() => expect(close).toHaveBeenCalledOnce());
+  expect(ask).toHaveBeenCalledWith({
+    id: expect.any(String), kind: "pdfExcerpt", label: "课程.pdf · 第 3–4 页", text: "选中的段落", startPage: 3, endPage: 4,
+    file: { fileId: 12, courseId: 7 },
+  });
+});
 
 it("removes the empty document header for a single inline PDF and keeps navigation for multiple PDFs", async () => {
   const files = [
@@ -139,13 +157,34 @@ it("cleans up a Canvas preview when its webview opens after the dialog unmounts"
   expect(mocks.invoke).toHaveBeenLastCalledWith("close_embedded_file_preview", { previewId });
 });
 
-it("uses Canvas preview inside a file reference sidebar", async () => {
+it("keeps sidebar file previews local even when Canvas is preferred or rendering fails", async () => {
   setPreviewMode("canvas");
-  mocks.invoke.mockResolvedValue("https://viewer.example.test/document");
   const file = { id: 57, url: "https://example.test/course.pdf", display_name: "课程.pdf" } as File;
-  render(<FilePreviewContent files={[file]} />);
-  expect(await screen.findByTitle("Canvas 在线预览：课程.pdf")).toHaveAttribute("src", "https://viewer.example.test/document");
-  expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("get_file_preview_url", { fileId: 57 });
+  const files = [file];
+  render(<FilePreviewContent files={files} />);
+  expect(await screen.findByText(file.url)).toBeInTheDocument();
+  expect(screen.queryByRole("group", { name: "预览方式" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Canvas 预览" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "模拟渲染失败" }));
+  expect(await screen.findByText("文件预览失败")).toBeInTheDocument();
+  expect(mocks.invoke).not.toHaveBeenCalled();
+});
+
+it("opens a cited file in the ordinary modal with its preview mode controls", async () => {
+  setPreviewMode("canvas");
+  const file = { id: 57, url: "https://example.test/course.pdf", display_name: "课程.pdf" } as File;
+  const files = [file];
+  const pdfSource = { fileId: 57, courseId: 7 };
+  const view = render(<PreviewModal open files={files} pdfSource={pdfSource} />);
+  expect(await screen.findByText(file.url)).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "内置预览" })).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(screen.getByRole("button", { name: "Canvas 预览" }));
+  expect(await screen.findByText("已连接 Canvas")).toBeInTheDocument();
+  expect(mocks.invoke).toHaveBeenCalledWith("open_embedded_file_preview", expect.objectContaining({ fileId: 57 }));
+  expect(mocks.invoke).not.toHaveBeenCalledWith("open_file_preview_window", expect.anything());
+  view.rerender(<PreviewModal open files={files} pdfSource={pdfSource} pageRequest={{ page: 4, key: "citation" }} />);
+  expect(await screen.findByText(file.url)).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "内置预览" })).toHaveAttribute("aria-pressed", "true");
 });
 
 it("opens PDFs directly and offers the original file if both preview modes fail", async () => {

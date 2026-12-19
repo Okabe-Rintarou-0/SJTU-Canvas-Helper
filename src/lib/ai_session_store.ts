@@ -38,6 +38,7 @@ export function aiMessage(
 }
 
 export function aiPayload(messages: CanvasAgentChatMessage[]): LLMChatMessage[] {
-  return messages.filter((message) => !message.pending && !message.error)
+  return messages.filter((message) => !message.pending && !message.error
+    && !(message.role === "assistant" && message.stopped && !message.content.trim()))
     .map(({ role, content }) => ({ role, content }));
 }

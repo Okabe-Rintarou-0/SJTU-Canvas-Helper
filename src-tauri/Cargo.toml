@@ -54,6 +54,7 @@ urlencoding = "2.1.3"
 rmcp = { version = "1.7", features = [
   "server",
   "macros",
+  "elicitation",
   "transport-streamable-http-server",
   "transport-streamable-http-server-session",
 ] }

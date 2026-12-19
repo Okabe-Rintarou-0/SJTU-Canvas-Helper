@@ -6,12 +6,164 @@ use crate::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::ops::RangeInclusive;
+use std::{collections::HashMap, ops::RangeInclusive, time::Duration};
+use tokio::{sync::{Mutex, watch}, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum VideoCourseScope {
     Canvas(i64),
     VideoSpace(i64),
+}
+
+enum TranscriptionState {
+    Running(String),
+    Completed(String, Vec<String>),
+    Failed(String),
+}
+
+struct TranscriptionJob {
+    title: String,
+    state: watch::Receiver<TranscriptionState>,
+    cancellation: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthorizationState {
+    Pending,
+    Granted,
+    Declined,
+    Cancelled,
+    Interrupted,
+}
+
+impl AuthorizationState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Granted => "granted",
+            Self::Declined => "declined",
+            Self::Cancelled => "cancelled",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
+/// Keeps an authorization outcome even if the originating MCP request is dropped.
+pub(crate) struct TranscriptionAuthorization(watch::Sender<AuthorizationState>);
+
+impl TranscriptionAuthorization {
+    pub(crate) fn resolve(&self, action: &str) {
+        let status = match action {
+            "accept" => AuthorizationState::Granted,
+            "decline" => AuthorizationState::Declined,
+            "cancel" => AuthorizationState::Cancelled,
+            _ => AuthorizationState::Interrupted,
+        };
+        self.0.send_replace(status);
+    }
+}
+
+impl Drop for TranscriptionAuthorization {
+    fn drop(&mut self) {
+        let pending = *self.0.borrow() == AuthorizationState::Pending;
+        if pending {
+            self.0.send_replace(AuthorizationState::Interrupted);
+        }
+    }
+}
+
+/// Owned by the app; authorized jobs survive the requesting Agent turn.
+#[derive(Default)]
+pub(in crate::app) struct AgentTranscriptions {
+    jobs: Mutex<HashMap<(VideoCourseScope, String), TranscriptionJob>>,
+    authorizations: Mutex<HashMap<(VideoCourseScope, String), watch::Receiver<AuthorizationState>>>,
+}
+
+impl AgentTranscriptions {
+    pub(in crate::app) async fn cancel_all(&self) {
+        self.authorizations.lock().await.clear();
+        let jobs = std::mem::take(&mut *self.jobs.lock().await);
+        for job in jobs.values() {
+            job.cancellation.cancel();
+        }
+        for (_, job) in jobs {
+            let _ = job.task.await;
+        }
+    }
+
+    async fn begin_authorization(&self, scope: VideoCourseScope, key: &str) -> Option<TranscriptionAuthorization> {
+        let job_key = (scope, key.to_owned());
+        let mut jobs = self.jobs.lock().await;
+        if let Some(job) = jobs.get(&job_key) {
+            match &*job.state.borrow() {
+                TranscriptionState::Failed(_) => {},
+                TranscriptionState::Running(_) if job.state.has_changed().is_err() => {},
+                _ => return None,
+            }
+        }
+        let mut authorizations = self.authorizations.lock().await;
+        if authorizations.get(&job_key).is_some_and(|state| {
+            matches!(*state.borrow(), AuthorizationState::Pending | AuthorizationState::Granted) && state.has_changed().is_ok()
+        }) {
+            return None;
+        }
+        jobs.remove(&job_key);
+        let (sender, receiver) = watch::channel(AuthorizationState::Pending);
+        authorizations.insert(job_key, receiver);
+        Some(TranscriptionAuthorization(sender))
+    }
+
+    async fn authorization_status(&self, scope: VideoCourseScope, key: &str) -> Option<(AuthorizationState, bool)> {
+        self.authorizations.lock().await.get(&(scope, key.to_owned())).map(|state| {
+            let status = *state.borrow();
+            let active = matches!(status, AuthorizationState::Pending | AuthorizationState::Granted) && state.has_changed().is_ok();
+            (status, active)
+        })
+    }
+
+    async fn status(&self, scope: VideoCourseScope, key: &str, offset: usize, wait: bool) -> Option<Value> {
+        let (title, mut state) = {
+            let jobs = self.jobs.lock().await;
+            let job = jobs.get(&(scope, key.to_owned()))?;
+            (job.title.clone(), job.state.clone())
+        };
+        if wait && matches!(*state.borrow(), TranscriptionState::Running(_)) {
+            // Long-poll within ordinary MCP request deadlines, without repeated video queries.
+            let _ = tokio::time::timeout(Duration::from_secs(15), state.wait_for(|state| !matches!(state, TranscriptionState::Running(_)))).await;
+        }
+        let status = state.borrow();
+        if matches!(*status, TranscriptionState::Running(_)) && state.has_changed().is_err() {
+            return Some(transcription_result(key, &title, offset, &TranscriptionState::Failed("转录任务已中断".into())));
+        }
+        Some(transcription_result(key, &title, offset, &status))
+    }
+}
+
+fn transcript_page(key: &str, title: &str, offset: usize, transcript: &str, warnings: &[String]) -> Value {
+    let mut chars = transcript.chars().skip(offset);
+    let text: String = chars.by_ref().take(PAGE_TEXT_CHARS).collect();
+    let next_offset = chars.next().map(|_| offset + text.chars().count());
+    json!({
+        "recording_key": key, "title": title, "source": "sjtu_transcription",
+        "text": text, "next_offset": next_offset, "timed": false,
+        "transcription_available": false, "transcription_status": "completed", "warnings": warnings,
+    })
+}
+
+fn transcription_result(key: &str, title: &str, offset: usize, status: &TranscriptionState) -> Value {
+    match status {
+        TranscriptionState::Completed(text, warnings) => transcript_page(key, title, offset, text, warnings),
+        TranscriptionState::Running(progress) => json!({
+            "recording_key": key, "title": title, "source": null, "cues": [], "next_offset": null,
+            "transcription_status": "running", "transcription_progress": progress, "transcription_available": false,
+        }),
+        TranscriptionState::Failed(error) => json!({
+            "recording_key": key, "title": title, "source": null, "cues": [], "next_offset": null,
+            "transcription_status": "failed", "transcription_error": error, "transcription_available": true,
+        }),
+    }
 }
 
 impl App {
@@ -127,9 +279,12 @@ impl App {
         scope: VideoCourseScope,
         key: &str,
         offset: usize,
-        request_transcription: bool,
+        wait_for_transcription: bool,
         window: Option<RangeInclusive<u64>>,
     ) -> Result<Value> {
+        if let Some(status) = self.agent_transcriptions.status(scope, key, offset, wait_for_transcription).await {
+            return Ok(status);
+        }
         let request = self.agent_recording_request(scope, key).await?;
         let selected = self.recording_subtitle(&request, true).await?;
         if !selected.lines.is_empty() {
@@ -152,25 +307,8 @@ impl App {
         }
 
         let account = self.video_data_account().await?;
-        let (transcript, warnings) = match self.saved_video_transcript(&account, &request).await? {
-            Some(text) => (Some(text), Vec::new()),
-            None if request_transcription => {
-                let (text, warnings) = self
-                    .recording_transcript(&request, &|status| tracing::debug!(%status))
-                    .await?;
-                (Some(text), warnings)
-            }
-            None => (None, Vec::new()),
-        };
-        if let Some(transcript) = transcript {
-            let mut chars = transcript.chars().skip(offset);
-            let text: String = chars.by_ref().take(PAGE_TEXT_CHARS).collect();
-            let next_offset = chars.next().map(|_| offset + text.chars().count());
-            return Ok(json!({
-                "recording_key": key, "title": request.title, "source": "sjtu_transcription",
-                "text": text, "next_offset": next_offset, "timed": false,
-                "transcription_available": false, "warnings": warnings,
-            }));
+        if let Some(transcript) = self.saved_video_transcript(&account, &request).await? {
+            return Ok(transcript_page(key, &request.title, offset, &transcript, &[]));
         }
 
         let unavailable = if !request.candidates.iter().any(|video| video.playable) {
@@ -180,11 +318,61 @@ impl App {
         } else {
             None
         };
+        let authorization = self.agent_transcriptions.authorization_status(scope, key).await;
+        let authorization_message = match authorization.map(|(state, _)| state) {
+            Some(AuthorizationState::Interrupted) => Some("The authorization request ended before completing approval. No transcription task was started by that request."),
+            _ => None,
+        };
         Ok(json!({
             "recording_key": key, "title": request.title, "source": null,
-            "cues": [], "transcription_available": unavailable.is_none(),
+            "cues": [], "transcription_available": unavailable.is_none() && !authorization.is_some_and(|(_, active)| active),
+            "transcription_status": "not_started", "authorization_status": authorization.map(|(state, _)| state.label()),
+            "authorization_message": authorization_message,
             "transcription_unavailable_reason": unavailable, "next_offset": null,
         }))
+    }
+
+    /// Call under the account read guard after validating the recording and before requesting approval.
+    pub(crate) async fn begin_transcription_authorization(&self, scope: VideoCourseScope, key: &str) -> Option<TranscriptionAuthorization> {
+        self.agent_transcriptions.begin_authorization(scope, key).await
+    }
+
+    /// Call only after approval, while holding ACCOUNT_CHANGE's read guard.
+    pub(crate) async fn start_agent_transcription(&'static self, scope: VideoCourseScope, key: &str, offset: usize) -> Result<Value> {
+        let request = self.agent_recording_request(scope, key).await?;
+        let mut jobs = self.agent_transcriptions.jobs.lock().await;
+        let job_key = (scope, key.to_owned());
+        if let Some(job) = jobs.get(&job_key) {
+            let status = job.state.borrow();
+            match &*status {
+                TranscriptionState::Failed(_) => {},
+                TranscriptionState::Running(_) if job.state.has_changed().is_err() => {},
+                _ => return Ok(transcription_result(key, &job.title, offset, &status)),
+            }
+        }
+        let title = request.title.clone();
+        let initial = TranscriptionState::Running("正在准备转录".into());
+        let result = transcription_result(key, &title, offset, &initial);
+        let (sender, state) = watch::channel(initial);
+        let completed_key = job_key.clone();
+        let cancellation = CancellationToken::new();
+        let task_cancellation = cancellation.clone();
+        let task = tokio::spawn(async move {
+            let result = self.recording_transcript(&request, &task_cancellation, &|progress| {
+                sender.send_replace(TranscriptionState::Running(progress));
+            }).await;
+            let persisted = result.as_ref().is_ok_and(|(_, warnings)| warnings.is_empty());
+            sender.send_replace(match result {
+                Ok((text, warnings)) => TranscriptionState::Completed(text, warnings),
+                Err(error) => TranscriptionState::Failed(error.to_string()),
+            });
+            if persisted {
+                // Future reads use the saved transcript and retain the normal subtitle priority.
+                self.agent_transcriptions.jobs.lock().await.remove(&completed_key);
+            }
+        });
+        jobs.insert(job_key, TranscriptionJob { title, state, cancellation, task });
+        Ok(result)
     }
 
     pub(crate) async fn agent_recording_ocr(
@@ -406,6 +594,61 @@ fn no_live_teaching_class(error: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn authorization_outcome_survives_a_dropped_tool_request_and_distinguishes_user_cancellation() {
+        let jobs = AgentTranscriptions::default();
+        let scope = VideoCourseScope::Canvas(1);
+        let key = "example";
+        let status = || async { jobs.authorization_status(scope, key).await.map(|(state, active)| (state.label(), active)) };
+
+        let request = jobs.begin_authorization(scope, key).await.unwrap();
+        assert_eq!(status().await, Some(("pending", true)));
+        assert!(jobs.begin_authorization(scope, key).await.is_none());
+        drop(request);
+        assert_eq!(status().await, Some(("interrupted", false)));
+
+        let retry = jobs.begin_authorization(scope, key).await.unwrap();
+        retry.resolve("cancel");
+        drop(retry);
+        assert_eq!(status().await, Some(("cancelled", false)));
+
+        let retry = jobs.begin_authorization(scope, key).await.unwrap();
+        retry.resolve("accept");
+        assert_eq!(status().await, Some(("granted", true)));
+        assert!(jobs.begin_authorization(scope, key).await.is_none());
+        drop(retry);
+        assert_eq!(status().await, Some(("granted", false)));
+        jobs.cancel_all().await;
+        assert_eq!(status().await, None);
+    }
+
+    #[tokio::test]
+    async fn background_transcription_reports_progress_and_completion_for_the_requested_recording() {
+        let jobs = AgentTranscriptions::default();
+        let scope = VideoCourseScope::Canvas(1);
+        let (sender, state) = watch::channel(TranscriptionState::Running("正在转录".into()));
+        let cancellation = CancellationToken::new();
+        let task_cancellation = cancellation.clone();
+        let task = tokio::spawn(async move { task_cancellation.cancelled().await });
+        jobs.jobs.lock().await.insert((scope, "recording".into()), TranscriptionJob {
+            title: "示例录像".into(), state, cancellation, task,
+        });
+        let started = jobs.status(scope, "recording", 0, false).await.unwrap();
+        assert_eq!(started["transcription_status"], "running");
+        assert_eq!(started["transcription_progress"], "正在转录");
+        assert_eq!(started["transcription_available"], false);
+        assert!(jobs.status(VideoCourseScope::Canvas(2), "recording", 0, false).await.is_none());
+        let (completed, _) = tokio::join!(jobs.status(scope, "recording", 1, true), async {
+            sender.send_replace(TranscriptionState::Completed("甲乙丙".into(), Vec::new()));
+        });
+        let completed = completed.unwrap();
+        assert_eq!(completed["source"], "sjtu_transcription");
+        assert_eq!(completed["text"], "乙丙");
+        assert_eq!(completed["timed"], false);
+        jobs.cancel_all().await;
+        assert!(jobs.status(scope, "recording", 0, false).await.is_none());
+    }
 
     #[test]
     fn timeline_pages_keep_overlapping_cues_and_the_preceding_slide_in_order() {

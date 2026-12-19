@@ -1,3 +1,8 @@
+use std::{
+    collections::{hash_map::Entry, HashMap},
+    sync::{Arc, LazyLock, Mutex},
+};
+
 use futures::StreamExt;
 use rig::{
     agent::MultiTurnStreamItem,
@@ -10,6 +15,8 @@ use rig::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tauri::ipc::Channel;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::{
     client::MARKDOWN_ANSWER_FORMAT,
@@ -24,6 +31,7 @@ use crate::{
 
 pub(crate) mod activity;
 pub(crate) mod conversation_history;
+pub(crate) mod interaction;
 pub(crate) mod presentation;
 use activity::ToolActivity;
 
@@ -736,10 +744,13 @@ fn boxed_tools() -> Vec<Box<dyn ToolDyn>> {
     ]
 }
 
+type TurnReferences = Arc<tokio::sync::Mutex<Vec<crate::agent_reference::AgentReference>>>;
+
 struct TrackedTool {
     tool: Box<dyn ToolDyn>,
     events: Channel<Event>,
-    references: std::sync::Arc<tokio::sync::Mutex<Vec<crate::agent_reference::AgentReference>>>,
+    references: TurnReferences,
+    interactions: interaction::Interactions,
 }
 
 impl ToolDyn for TrackedTool {
@@ -759,7 +770,15 @@ impl ToolDyn for TrackedTool {
             let _ = self.events.send(Event::Tool {
                 tool: activity.clone(),
             });
-            let mut result = self.tool.call(args).await;
+            let mut result = if name == "read_course_file" {
+                let _account = crate::external_agent::ACCOUNT_CHANGE.read().await;
+                if self.interactions.is_cancelled() {
+                    return Err(ToolError::ToolCallError(Box::new(std::io::Error::other("Agent turn cancelled"))));
+                }
+                self.tool.call(args).await
+            } else {
+                self.tool.call(args).await
+            };
             let failure = result.as_ref().err().map(|error| match error {
                 ToolError::JsonError(_) => "工具参数或返回格式无效。",
                 _ => "Canvas 查询失败。",
@@ -800,38 +819,126 @@ pub(crate) struct ChatReply {
     text: String,
     references: Vec<crate::agent_reference::AgentReference>,
     artifacts: presentation::TurnArtifacts,
+    stopped: bool,
+}
+
+static ACTIVE_TURNS: LazyLock<Mutex<HashMap<Uuid, CancellationToken>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct ActiveTurn {
+    id: Uuid,
+    cancellation: CancellationToken,
+}
+
+impl ActiveTurn {
+    fn register(request_id: &str) -> Result<Self> {
+        let id = Uuid::parse_str(request_id)
+            .map_err(|_| AppError::LLMError("本轮请求 ID 无效。".into()))?;
+        let mut turns = ACTIVE_TURNS.lock().map_err(|_| AppError::MutexError)?;
+        let Entry::Vacant(entry) = turns.entry(id) else {
+            return Err(AppError::LLMError("本轮请求已在运行。".into()));
+        };
+        let cancellation = CancellationToken::new();
+        entry.insert(cancellation.clone());
+        Ok(Self { id, cancellation })
+    }
+}
+
+impl Drop for ActiveTurn {
+    fn drop(&mut self) {
+        if let Ok(mut turns) = ACTIVE_TURNS.lock() {
+            turns.remove(&self.id);
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) fn stop_canvas_agent(request_id: String) -> Result<()> {
+    let id = Uuid::parse_str(&request_id)
+        .map_err(|_| AppError::LLMError("本轮请求 ID 无效。".into()))?;
+    let turns = ACTIVE_TURNS.lock().map_err(|_| AppError::MutexError)?;
+    if let Some(cancellation) = turns.get(&id) {
+        cancellation.cancel();
+    }
+    Ok(())
+}
+
+pub(crate) fn stop_all() {
+    if let Ok(turns) = ACTIVE_TURNS.lock() {
+        for cancellation in turns.values() {
+            cancellation.cancel();
+        }
+    }
 }
 
 pub(crate) async fn chat(
+    request_id: &str,
     messages: &[LLMChatMessage],
     model_profile: Option<&str>,
     history_access: Option<conversation_history::HistoryAccess>,
     recording_topic_keys: Option<Vec<String>>,
     events: Channel<Event>,
 ) -> Result<ChatReply> {
-    if messages.is_empty() {
-        return Err(AppError::LLMError("Messages cannot be empty.".to_string()));
-    }
+    let turn = {
+        let _account_change = crate::external_agent::ACCOUNT_CHANGE.read().await;
+        ActiveTurn::register(request_id)?
+    };
+    let references = TurnReferences::default();
+    let mut text = String::new();
+    let _ = events.send(Event::Ready);
+    let outcome = turn
+        .cancellation
+        .run_until_cancelled(stream_chat(
+            messages,
+            model_profile,
+            history_access,
+            recording_topic_keys,
+            &events,
+            &references,
+            &mut text,
+            interaction::Interactions::new(events.clone(), turn.cancellation.clone()),
+        ))
+        .await;
+    let stopped = outcome.is_none();
+    let artifacts = outcome.transpose()?.unwrap_or_default();
+    let references = std::mem::take(&mut *references.lock().await);
+    Ok(ChatReply {
+        text,
+        references,
+        artifacts,
+        stopped,
+    })
+}
 
+async fn stream_chat(
+    messages: &[LLMChatMessage],
+    model_profile: Option<&str>,
+    history_access: Option<conversation_history::HistoryAccess>,
+    recording_topic_keys: Option<Vec<String>>,
+    events: &Channel<Event>,
+    references: &TurnReferences,
+    text: &mut String,
+    interactions: interaction::Interactions,
+) -> Result<presentation::TurnArtifacts> {
+    let (prompt, history) = split_messages(messages)?;
     let config = APP.get_config().await;
     let snapshot = match model_profile {
         Some(name) => crate::client::LlmSnapshot::for_profile(&config, name)?,
         None => APP.llm_snapshot().await?,
     };
-    let references = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let preamble = format!(
         "You are Canvas Agent, an SJTU Canvas assistant. \
         Use the provided tools whenever the user asks for factual Canvas data. \
-        Only transcribe recordings if the user explicitly requests transcription or confirms sending audio to SJTU AI. \
+        When missing subtitles are important, use transcribe_course_video to request user authorization before sending audio to SJTU AI. \
         Answer in Chinese by default, summarize tool results clearly, and do not invent missing data.\n\n{}\n\n{}\n{}\n\n{MARKDOWN_ANSWER_FORMAT}",
         crate::agent_reference::INSTRUCTIONS, presentation::INSTRUCTIONS,
         presentation::canvas_initial_instructions(config.agent_auto_title),
     );
-    let (prompt, history) = split_messages(messages)?;
     let presentation = presentation::TurnTools::for_request(recording_topic_keys).await;
     let tools = boxed_tools()
         .into_iter()
-        .chain(crate::mcp::built_in_tools())
+        .chain(crate::mcp::built_in_tools().filter(|tool| tool.name() != "transcribe_course_video"))
+        .chain([Box::new(interactions.clone()) as Box<dyn ToolDyn>, crate::mcp::transcription_tool(interactions.clone())])
         .chain(presentation.built_in_tools())
         .chain(history_access.map(|access| Box::new(access) as Box<dyn ToolDyn>))
         .map(|tool| {
@@ -839,6 +946,7 @@ pub(crate) async fn chat(
                 tool,
                 events: events.clone(),
                 references: references.clone(),
+                interactions: interactions.clone(),
             }) as Box<dyn ToolDyn>
         })
         .collect();
@@ -855,7 +963,6 @@ pub(crate) async fn chat(
     let agent = builder.build();
 
     let mut stream = agent.stream_prompt(prompt).with_history(history).await;
-    let mut text = String::new();
     let mut after_tools = false;
     let mut reasoning_reported = false;
     while let Some(item) = stream.next().await {
@@ -902,10 +1009,36 @@ pub(crate) async fn chat(
             _ => {}
         }
     }
-    let references = std::mem::take(&mut *references.lock().await);
-    Ok(ChatReply {
-        text,
-        references,
-        artifacts: presentation.artifacts(),
-    })
+    Ok(presentation.artifacts())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stopping_one_turn_cancels_its_pending_work_and_removes_its_registration() {
+        let id = Uuid::new_v4().to_string();
+        let first = ActiveTurn::register(&id).unwrap();
+        let second = ActiveTurn::register(&Uuid::new_v4().to_string()).unwrap();
+        assert!(ActiveTurn::register(&id).is_err());
+
+        let (started, wait_for_start) = tokio::sync::oneshot::channel();
+        let work = tokio::spawn(async move {
+            first
+                .cancellation
+                .run_until_cancelled(async {
+                    let _ = started.send(());
+                    std::future::pending::<()>().await;
+                })
+                .await
+        });
+        wait_for_start.await.unwrap();
+        stop_canvas_agent(id.clone()).unwrap();
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), work).await;
+        assert_eq!(outcome.unwrap().unwrap(), None);
+        assert!(!second.cancellation.is_cancelled());
+        assert!(ActiveTurn::register(&id).is_ok());
+    }
 }
