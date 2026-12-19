@@ -8,7 +8,12 @@ use serde_json::Value;
 struct DocxParser {}
 
 fn read_children(node: &Value, text: &mut String) {
-    if let Some(children) = node["data"]["children"].as_array() {
+    let children_key = match node["type"].as_str() {
+        Some("table") => "rows",
+        Some("tableRow") => "cells",
+        _ => "children",
+    };
+    if let Some(children) = node["data"][children_key].as_array() {
         children.iter().for_each(|child| {
             if child["type"] != "text" {
                 read_children(child, text);
@@ -44,4 +49,31 @@ impl FileParser for DocxParser {
 
 pub fn new() -> Box<dyn FileParser> {
     Box::new(DocxParser {})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use docx_rs::{Docx, Paragraph, Run, Table, TableCell, TableRow};
+    use std::io::Cursor;
+
+    #[tokio::test]
+    async fn reads_paragraphs_and_table_cells_without_inventing_page_numbers() {
+        let paragraph = |text: &str| Paragraph::new().add_run(Run::new().add_text(text));
+        let document = Docx::new()
+            .add_paragraph(paragraph("文档正文"))
+            .add_table(Table::new(vec![TableRow::new(vec![
+                TableCell::new().add_paragraph(paragraph("表格示例")),
+            ])]))
+            .add_paragraph(paragraph("结尾"));
+        let mut bytes = Cursor::new(Vec::new());
+        document.build().pack(&mut bytes).unwrap();
+        let extracted = new().parse(Bytes::from(bytes.into_inner())).await.unwrap();
+        let text = extracted.text(None, None).unwrap();
+        assert_eq!(text, "文档正文\n表格示例\n结尾\n");
+        assert_eq!(extracted.byte_len(), text.len());
+        assert_eq!(extracted.page_count(), None);
+        assert!(extracted.text(Some(1), None).is_err());
+        assert!(new().parse(Bytes::from_static(b"not a docx file")).await.is_err());
+    }
 }

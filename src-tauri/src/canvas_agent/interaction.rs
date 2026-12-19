@@ -359,6 +359,47 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn built_in_tool_validates_structured_answers_and_distinguishes_interrupted_approval() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let events = Channel::new(move |body| {
+            tx.send(body.deserialize().unwrap()).unwrap();
+            Ok(())
+        });
+        let cancelled = CancellationToken::new();
+        let tool = Interactions::new(events, cancelled.clone());
+        assert_eq!(tool.name(), TOOL_NAME);
+        let advertised = tool.definition(String::new()).await;
+        assert_eq!(advertised.parameters["required"], json!(["message", "requestedSchema"]));
+        assert!(tool.call(json!({"message":"Unsupported", "requestedSchema":{"type":"object", "properties":{"nested":{"type":"object"}}}}).to_string()).await.is_err());
+        let arguments = json!({"message":"Choose a study date", "requestedSchema":{"type":"object", "properties":{
+            "date":{"type":"string","format":"date"}, "include_examples":{"type":"boolean"}
+        }, "required":["date","include_examples"]}});
+        let (result, ()) = tokio::join!(tool.call(arguments.to_string()), async {
+            let request = rx.recv().await.unwrap();
+            let id = request["id"].as_str().unwrap().to_owned();
+            assert!(resolve_agent_interaction(id.clone(), "accept".into(), Some(json!({"date":"invalid","include_examples":true}))).is_err());
+            resolve_agent_interaction(id, "accept".into(), Some(json!({"date":"2026-01-01","include_examples":true}))).unwrap();
+        });
+        let answer: Value = serde_json::from_str(&result.unwrap()).unwrap();
+        assert_eq!(answer["content"], json!({"date":"2026-01-01","include_examples":true}));
+        assert_eq!(rx.recv().await.unwrap()["response"], answer);
+
+        let (declined, ()) = tokio::join!(tool.approve("Authorize transcription"), async {
+            let request = rx.recv().await.unwrap();
+            assert_eq!(request["approval"], true);
+            resolve_agent_interaction(request["id"].as_str().unwrap().into(), "decline".into(), None).unwrap();
+        });
+        assert_eq!(declined.unwrap(), json!({"action":"decline"}));
+        assert_eq!(rx.recv().await.unwrap()["response"], json!({"action":"decline"}));
+        let (interrupted, ()) = tokio::join!(tool.approve("Authorize again"), async {
+            rx.recv().await.unwrap();
+            cancelled.cancel();
+        });
+        assert!(interrupted.is_err());
+        assert_eq!(rx.recv().await.unwrap()["response"], json!({"action":"cancel","reason":"request_ended"}));
+    }
+
+    #[tokio::test]
     async fn validates_user_answers_and_clears_cancelled_requests() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
         let events = Channel::new(move |body| {

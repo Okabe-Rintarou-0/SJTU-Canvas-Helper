@@ -822,6 +822,12 @@ pub(crate) struct ChatReply {
     stopped: bool,
 }
 
+#[derive(Default)]
+struct StreamOutput {
+    text: String,
+    references: TurnReferences,
+}
+
 static ACTIVE_TURNS: LazyLock<Mutex<HashMap<Uuid, CancellationToken>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -883,8 +889,7 @@ pub(crate) async fn chat(
         let _account_change = crate::external_agent::ACCOUNT_CHANGE.read().await;
         ActiveTurn::register(request_id)?
     };
-    let references = TurnReferences::default();
-    let mut text = String::new();
+    let mut output = StreamOutput::default();
     let _ = events.send(Event::Ready);
     let outcome = turn
         .cancellation
@@ -894,16 +899,15 @@ pub(crate) async fn chat(
             history_access,
             recording_topic_keys,
             &events,
-            &references,
-            &mut text,
+            &mut output,
             interaction::Interactions::new(events.clone(), turn.cancellation.clone()),
         ))
         .await;
     let stopped = outcome.is_none();
     let artifacts = outcome.transpose()?.unwrap_or_default();
-    let references = std::mem::take(&mut *references.lock().await);
+    let references = std::mem::take(&mut *output.references.lock().await);
     Ok(ChatReply {
-        text,
+        text: output.text,
         references,
         artifacts,
         stopped,
@@ -916,10 +920,10 @@ async fn stream_chat(
     history_access: Option<conversation_history::HistoryAccess>,
     recording_topic_keys: Option<Vec<String>>,
     events: &Channel<Event>,
-    references: &TurnReferences,
-    text: &mut String,
+    output: &mut StreamOutput,
     interactions: interaction::Interactions,
 ) -> Result<presentation::TurnArtifacts> {
+    let StreamOutput { text, references } = output;
     let (prompt, history) = split_messages(messages)?;
     let config = APP.get_config().await;
     let snapshot = match model_profile {

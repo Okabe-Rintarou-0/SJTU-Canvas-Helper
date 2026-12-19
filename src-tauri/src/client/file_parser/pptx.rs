@@ -100,13 +100,12 @@ fn decode_xml(bytes: Vec<u8>) -> Result<String> {
     if !matches!(bytes.as_slice(), [0xff, 0xfe, ..] | [0xfe, 0xff, ..]) {
         return String::from_utf8(bytes).map_err(pptx_error);
     }
-    let code_units = bytes[2..].chunks_exact(2);
-    if !code_units.remainder().is_empty() {
+    let (code_units, remainder) = bytes[2..].as_chunks::<2>();
+    if !remainder.is_empty() {
         return Err(pptx_error("UTF-16 XML 已截断"));
     }
     let little_endian = bytes[0] == 0xff;
-    let chars = std::char::decode_utf16(code_units.map(|pair| {
-        let pair = [pair[0], pair[1]];
+    let chars = std::char::decode_utf16(code_units.iter().copied().map(|pair| {
         if little_endian {
             u16::from_le_bytes(pair)
         } else {
@@ -288,6 +287,23 @@ mod tests {
     use std::fmt::Write as _;
     use std::io::Write as _;
     use zip::{write::SimpleFileOptions, ZipWriter};
+
+    #[test]
+    fn decodes_both_utf16_xml_encodings_and_rejects_broken_input() {
+        let xml = "<example>文档🧪</example>";
+        for little_endian in [true, false] {
+            let mut bytes = if little_endian { vec![0xff, 0xfe] } else { vec![0xfe, 0xff] };
+            for unit in xml.encode_utf16() {
+                bytes.extend(if little_endian { unit.to_le_bytes() } else { unit.to_be_bytes() });
+            }
+            let decoded = decode_xml(bytes).unwrap();
+            assert_eq!(decoded, xml);
+            assert_eq!(parse_xml(&decoded).unwrap().root_element().text(), Some("文档🧪"));
+        }
+        assert!(decode_xml(vec![0xff, 0xfe, 0x41]).is_err());
+        assert!(decode_xml(vec![0xff, 0xfe, 0x00, 0xd8]).is_err());
+        assert!(decode_xml(vec![0xff]).is_err());
+    }
 
     #[tokio::test]
     async fn reads_pptx_in_presentation_order_with_linked_speaker_notes() {

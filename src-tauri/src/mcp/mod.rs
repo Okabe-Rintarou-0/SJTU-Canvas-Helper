@@ -884,6 +884,20 @@ mod tests {
         assert_eq!(tools.iter().find(|tool| tool["name"] == "transcribe_course_video").unwrap()["annotations"]["readOnlyHint"], false);
         assert_eq!(schema(presentation::METADATA_TOOL).unwrap()["additionalProperties"], false);
         assert_eq!(schema(conversation_history::NAME).unwrap()["required"], json!(["ref_id"]));
+        assert_eq!(schema(interaction::TOOL_NAME).unwrap()["required"], json!(["message", "requestedSchema"]));
+        let question = || post_session().json(&json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": interaction::TOOL_NAME, "arguments": {
+                "message": "How many examples?", "requestedSchema": {
+                    "type": "object", "properties": {"count": {"type": "integer", "minimum": 1, "maximum": 5}},
+                    "required": ["count"]
+                }
+            }},
+        }));
+        let transcribe = || post_session().json(&json!({
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": {"name": "transcribe_course_video", "arguments": {"course_id": 1, "recording_key":"example"}},
+        }));
         let read_history = || post_session().json(&json!({
             "jsonrpc": "2.0", "id": 6, "method": "tools/call",
             "params": {"name": conversation_history::NAME, "arguments": {"ref_id": "unattached"}},
@@ -896,6 +910,10 @@ mod tests {
         }));
         let inactive = suggest_title().send().await.unwrap().text().await.unwrap();
         assert!(inactive.contains("This tool requires an active app reply"));
+        let inactive = question().send().await.unwrap().text().await.unwrap();
+        assert!(inactive.contains("This tool requires an active app reply"));
+        let inactive = transcribe().send().await.unwrap().text().await.unwrap();
+        assert!(inactive.contains("Transcription requires an active app reply"));
         let turn = TurnTools::default();
         let access = serde_json::from_value(json!({"account": "unused", "references": [{
             "refId": "attached", "collection": "canvas-agent", "key": "source", "throughMessageId": "last",
@@ -906,11 +924,42 @@ mod tests {
         assert_eq!(serde_json::to_value(turn.artifacts()).unwrap()["update"]["title"], "Demo");
         let denied = read_history().send().await.unwrap().text().await.unwrap();
         assert!(denied.contains("Use a ref_id from a conversation explicitly attached by the user"));
+        let unavailable = question().send().await.unwrap().text().await.unwrap();
+        assert!(unavailable.contains("Interaction is unavailable"));
+        let unavailable = transcribe().send().await.unwrap().text().await.unwrap();
+        assert!(unavailable.contains("Transcription approval is unavailable"));
         drop(active);
         let inactive = suggest_title().send().await.unwrap().text().await.unwrap();
         assert!(inactive.contains("This tool requires an active app reply"));
         let inactive = read_history().send().await.unwrap().text().await.unwrap();
         assert!(inactive.contains("This tool requires an active app reply"));
+
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let events = tauri::ipc::Channel::new(move |body| {
+            events_tx.send(body.deserialize().unwrap()).unwrap();
+            Ok(())
+        });
+        let interactions = interaction::Interactions::new(events, CancellationToken::new());
+        let active = server.begin_turn(TurnTools::default(), None, Some(interactions));
+        let (reply, ()) = tokio::join!(async {
+            question().send().await.unwrap().text().await.unwrap()
+        }, async {
+            let request = tokio::time::timeout(std::time::Duration::from_secs(5), events_rx.recv()).await.unwrap().unwrap();
+            assert_eq!(request["message"], "How many examples?");
+            assert_eq!(request["approval"], false);
+            let id = request["id"].as_str().unwrap().to_owned();
+            assert!(interaction::resolve_agent_interaction(id.clone(), "accept".into(), Some(json!({"count":6}))).is_err());
+            interaction::resolve_agent_interaction(id, "accept".into(), Some(json!({"count":3}))).unwrap();
+        });
+        let response = reply.lines().filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .find(|message| message["id"] == 7).unwrap();
+        let answer: Value = serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(answer, json!({"action":"accept", "content":{"count":3}}));
+        let closed = events_rx.recv().await.unwrap();
+        assert_eq!(closed["type"], "interaction_closed");
+        assert_eq!(closed["response"], answer);
+        drop(active);
 
         let mut activity = server.subscribe();
         post_session()

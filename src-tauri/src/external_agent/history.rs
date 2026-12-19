@@ -176,3 +176,88 @@ pub(super) fn codex_turns(thread: &Value) -> Option<Vec<NativeTurn>> {
         Some(result)
     }).collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acp_replay_preserves_turns_reasoning_and_tool_results() {
+        let mut replay = Replay::default();
+        let chunk = |kind: &str, id: &str, text: &str| {
+            json!({"sessionUpdate": kind, "messageId": id,
+                "content": {"type": "text", "text": text}})
+        };
+        let wrapped = format!("{CANVAS_INSTRUCTIONS}\ncontext{USER_MESSAGE_SEPARATOR}Review ");
+        for update in [
+            chunk("agent_message_chunk", "orphan", "Unattached response"),
+            json!({"sessionUpdate":"session_info_update", "title":" Study notes "}),
+            json!({"sessionUpdate":"session_info_update", "title":"unsafe\u{202e}title"}),
+            chunk("user_message_chunk", "user-1", &wrapped),
+            chunk("user_message_chunk", "user-1", "the example"),
+            chunk("agent_thought_chunk", "thought-1", "Check "),
+            chunk("agent_thought_chunk", "thought-1", "sources"),
+            chunk("agent_message_chunk", "answer-1", "I will read the notes."),
+            json!({"sessionUpdate":"tool_call", "toolCallId":"read", "title":"Read notes", "status":"in_progress"}),
+            json!({"sessionUpdate":"tool_call_update", "toolCallId":"read", "status":"completed"}),
+            json!({"sessionUpdate":"tool_call_update", "toolCallId":"unknown", "status":"completed"}),
+            json!({"sessionUpdate":"tool_call", "toolCallId":"missing", "status":"failed"}),
+            chunk("agent_message_chunk", "answer-2", "## Notes"),
+            chunk("user_message_chunk", "user-2", "Follow up"),
+            chunk("agent_message_chunk", "answer-3", "Second answer"),
+        ] {
+            replay.update(&update);
+        }
+        assert_eq!(replay.title.as_deref(), Some("Study notes"));
+        let turns = replay.finish();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].id.as_deref(), Some("user-1"));
+        assert_eq!(turns[0].prompt, "Review the example");
+        assert_eq!(turns[0].reply, "I will read the notes.\n\n## Notes");
+        let activities = &turns[0].activities;
+        assert_eq!(activities.len(), 3);
+        assert_eq!(activities[0]["kind"], "reasoning");
+        assert_eq!(activities[0]["text"], "Check sources");
+        assert_eq!(activities[1]["id"], "read");
+        assert_eq!(activities[1]["label"], "Read notes");
+        assert_eq!(activities[1]["status"], "completed");
+        assert_eq!(activities[2]["id"], "missing");
+        assert_eq!(activities[2]["status"], "failed");
+        assert_eq!(turns[1].prompt, "Follow up");
+        assert_eq!(turns[1].reply, "Second answer");
+        assert!(turns[1].activities.is_empty());
+    }
+
+    #[test]
+    fn codex_history_keeps_user_text_assistant_blocks_and_tool_states() {
+        let wrapped = format!("{CANVAS_INSTRUCTIONS}{USER_MESSAGE_SEPARATOR}Explain ");
+        let thread = json!({"turns":[
+            {"id":"internal", "items":[{"type":"reasoning", "summary":["No user message"]}]},
+            {"id":"turn-1", "items":[
+                {"type":"userMessage", "content":[{"type":"text","text":wrapped}, {"type":"image","url":"example"}, {"type":"text","text":"the example"}]},
+                {"type":"agentMessage", "text":"First paragraph"},
+                {"type":"reasoning", "summary":["Read the source", "Check the answer"]},
+                {"type":"mcpToolCall", "tool":"Read file", "status":"completed"},
+                {"type":"commandExecution", "status":"declined"},
+                {"type":"webSearch", "status":"inProgress"},
+                {"type":"agentMessage", "text":"Second paragraph"}
+            ]},
+            {"id":"turn-2", "items":[{"type":"userMessage", "content":[{"type":"text","text":"Another question"}]}]}
+        ]});
+        let turns = codex_turns(&thread).unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].id.as_deref(), Some("turn-1"));
+        assert_eq!(turns[0].prompt, "Explain the example");
+        assert_eq!(turns[0].reply, "First paragraph\n\nSecond paragraph");
+        let activities = &turns[0].activities;
+        assert_eq!(activities.len(), 4);
+        assert_eq!(activities[0]["text"], "Read the source\n\nCheck the answer");
+        assert_eq!(activities[1]["name"], "Read file");
+        assert_eq!(activities[1]["status"], "completed");
+        assert_eq!(activities[2]["status"], "failed");
+        assert_eq!(activities[3]["status"], "interrupted");
+        assert_eq!(turns[1].prompt, "Another question");
+        assert!(turns[1].reply.is_empty());
+        assert!(codex_turns(&json!({})).is_none());
+    }
+}
