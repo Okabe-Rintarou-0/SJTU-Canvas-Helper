@@ -1508,6 +1508,7 @@ mod tests {
             handle: Default::default(),
             mcp_handle: Default::default(),
             cache: Default::default(),
+            agent_transcriptions: Default::default(),
         };
         // Block account lookup so the commands stay in flight without touching app data.
         let _account = app.current_account.write().await;

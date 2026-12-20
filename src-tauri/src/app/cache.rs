@@ -1,8 +1,14 @@
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::{
+    client::file_parser::ExtractedFile,
     error::{AppError, Result},
     utils::json::parse_json,
 };
@@ -13,12 +19,59 @@ struct TimedEntry<T> {
     value: T,
 }
 
+type FileTextEntry = (Instant, Arc<tokio::sync::OnceCell<Arc<ExtractedFile>>>);
+
 #[derive(Debug, Default)]
 pub struct Cache {
     inner: Mutex<HashMap<String, String>>,
+    file_texts: Mutex<HashMap<String, FileTextEntry>>,
 }
 
 impl Cache {
+    pub(crate) async fn file_text(
+        &self,
+        key: String,
+        ttl: Duration,
+        load: impl Future<Output = Result<ExtractedFile>>,
+    ) -> Result<Arc<ExtractedFile>> {
+        let cell = {
+            let mut entries = self.file_texts.lock().map_err(|_| AppError::MutexError)?;
+            entries.retain(|_, (created, _)| created.elapsed() < Duration::from_secs(1800));
+            if let Some((_, entry)) = entries
+                .get(&key)
+                .filter(|(created, _)| created.elapsed() < ttl)
+            {
+                entry.clone()
+            } else {
+                if entries.len() >= 32 {
+                    if let Some(oldest) = entries
+                        .iter()
+                        .min_by_key(|(_, (created, _))| *created)
+                        .map(|(key, _)| key.clone())
+                    {
+                        entries.remove(&oldest);
+                    }
+                }
+                let cell = Arc::new(tokio::sync::OnceCell::new());
+                entries.insert(key.clone(), (Instant::now(), cell.clone()));
+                cell
+            }
+        };
+        let text = cell
+            .get_or_try_init(|| async { load.await.map(Arc::new) })
+            .await?
+            .clone();
+        if text.byte_len() > 4 * 1024 * 1024 {
+            let mut entries = self.file_texts.lock().map_err(|_| AppError::MutexError)?;
+            if entries
+                .get(&key)
+                .is_some_and(|(_, cached)| Arc::ptr_eq(cached, &cell))
+            {
+                entries.remove(&key);
+            }
+        }
+        Ok(text)
+    }
     pub fn get<V>(&self, key: &str) -> Result<Option<V>>
     where
         V: DeserializeOwned + Serialize,
@@ -76,6 +129,10 @@ impl Cache {
     pub fn clear(&self) -> Result<()> {
         let mut cache = self.inner.lock().map_err(|_| AppError::MutexError)?;
         cache.clear();
+        self.file_texts
+            .lock()
+            .map_err(|_| AppError::MutexError)?
+            .clear();
         Ok(())
     }
 
@@ -101,6 +158,31 @@ impl Cache {
 mod tests {
     use super::*;
     use serde::Deserialize;
+
+    #[tokio::test]
+    async fn extracted_file_cache_shares_concurrent_reads_and_clears() -> Result<()> {
+        let cache = Cache::default();
+        let loads = std::sync::atomic::AtomicUsize::new(0);
+        let read = || {
+            cache.file_text("file-version".into(), Duration::from_secs(60), async {
+                loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tokio::task::yield_now().await;
+                Ok(ExtractedFile::Pages(vec![
+                    "example".into(),
+                    "second".into(),
+                ]))
+            })
+        };
+        let (a, b) = tokio::join!(read(), read());
+        let a = a?;
+        assert!(Arc::ptr_eq(&a, &b?));
+        assert_eq!(a.text(Some(2), Some(2))?, "## 第 2 页\nsecond");
+        assert_eq!(loads.load(std::sync::atomic::Ordering::Relaxed), 1);
+        cache.clear()?;
+        assert!(!Arc::ptr_eq(&a, &read().await?));
+        assert_eq!(loads.load(std::sync::atomic::Ordering::Relaxed), 2);
+        Ok(())
+    }
 
     #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
     #[allow(dead_code)] // only for test

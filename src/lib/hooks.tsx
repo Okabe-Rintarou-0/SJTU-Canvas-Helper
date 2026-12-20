@@ -134,7 +134,7 @@ function Previewer({
       const currentPreviewEntry = previewEntryRef.current;
       const currentHoveredEntry = hoveredEntry.current;
 
-      if (!monitorBlankKeyRef.current) {
+      if (!monitorBlankKeyRef.current || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) {
         return;
       }
       const target = ev.target as HTMLElement;
@@ -142,7 +142,7 @@ function Previewer({
         return;
       }
       if (ev.key === " " && !ev.repeat) {
-      if (currentPreviewEntry && target.closest("button, a")?.closest('[role="dialog"]')) return;
+        if (currentPreviewEntry && target.closest("button, a")?.closest('[role="dialog"]')) return;
         ev.stopPropagation();
         ev.preventDefault();
         if (currentHoveredEntry && !currentPreviewEntry) {

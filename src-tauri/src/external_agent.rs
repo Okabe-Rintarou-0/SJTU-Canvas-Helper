@@ -24,6 +24,7 @@ use crate::canvas_agent::conversation_history::HistoryAccess;
 use crate::canvas_agent::presentation::{self, InitialMetadata, TurnArtifacts, TurnTools};
 
 mod catalog;
+mod history;
 mod progress;
 mod provider;
 mod provider_errors;
@@ -194,6 +195,8 @@ pub(crate) enum Event {
     Text {
         text: String,
     },
+    Interaction { id: String, message: String, schema: Value, approval: bool },
+    InteractionClosed { id: String, response: Value },
 }
 
 #[derive(Default, Serialize)]
@@ -207,6 +210,8 @@ pub(crate) struct TurnResult {
     stop_source: Option<TurnStopSource>,
     session_ended: bool,
     artifacts: TurnArtifacts,
+    native_title: Option<String>,
+    native_turn_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -359,24 +364,20 @@ pub(crate) async fn start_external_agent(
         .ok_or_else(|| provider.install_hint())?;
     let account = current_account_key()?;
     let workspace = account_workspace(&account)?;
-    if let (Provider::OpenCode, Some(native_id)) = (provider, &native_session_id) {
+    if let Some(native_id) = &native_session_id {
         use crate::app::data::{Category, DataRequest};
-        let wrong_account = || "OpenCode 会话不属于当前账号的 Canvas Agent 历史。".to_owned();
-        let record = crate::APP
-            .application_data(
-                account,
-                DataRequest::Get {
-                    category: Category::History,
-                    collection: "canvas-agent".to_owned(),
-                    key: conversation_id.ok_or_else(wrong_account)?,
-                },
-            )
-            .await?;
-        if record["value"]["provider"] != "opencode"
-            || record["value"]["nativeSessionId"] != native_id.as_str()
-        {
-            return Err(wrong_account());
+        let wrong_account = || "外部 Agent 会话不属于当前账号的 Agents 历史。".to_owned();
+        let id = conversation_id.ok_or_else(wrong_account)?;
+        let mut locations = vec![("canvas-agent", id.as_str()), ("file-summaries", id.as_str())];
+        if let Some(key) = id.strip_prefix("video-summary:") { locations.push(("video-summaries", key)); }
+        let expected_provider = serde_json::to_value(provider).map_err(|error| error.to_string())?;
+        let mut validated = false;
+        for (collection, key) in locations {
+            let record = crate::APP.application_data(account.clone(), DataRequest::Get { category: Category::History,
+                collection: collection.to_owned(), key: key.to_owned() }).await?;
+            if record["value"]["provider"] == expected_provider && record["value"]["nativeSessionId"] == native_id.as_str() { validated = true; break; }
         }
+        if !validated { return Err(wrong_account()); }
     }
     let id = Uuid::new_v4().to_string();
     SESSIONS.lock().await.insert(
@@ -414,7 +415,10 @@ async fn prepare_session(session: &Session) -> Result<AgentDetails, String> {
         };
         *slot = Some(connection);
     }
-    Ok(slot.as_ref().expect("connection just opened").details())
+    let connection = slot.as_mut().expect("connection just opened");
+    let mut details = connection.details();
+    details.history = connection.replayed_history.take();
+    Ok(details)
 }
 
 #[tauri::command]
@@ -426,6 +430,27 @@ pub(crate) async fn set_external_agent_option(
     let session = session(&id).await?;
     session.provider.ensure_enabled().await?;
     set_session_option(&session, kind, value).await
+}
+
+#[tauri::command]
+pub(crate) async fn set_external_agent_title(id: String, title: String) -> Result<String, String> {
+    let title = history::plain_title(&json!(title)).ok_or_else(|| "会话标题无效".to_owned())?;
+    let session = session(&id).await?;
+    let _turn = session.turn.try_lock().map_err(|_| "Agent 正忙。".to_owned())?;
+    let mut slot = session.connection.lock().await;
+    let connection = slot.as_mut().ok_or_else(|| "请先连接 Agent。".to_owned())?;
+    if !connection.can_set_title { return Err("当前 Agent 不支持修改原生会话标题。".to_owned()); }
+    let (method, params) = if connection.provider.is_acp() {
+        ("session/set_title", json!({"sessionId":connection.conversation,"title":title}))
+    } else { ("thread/name/set", json!({"threadId":connection.conversation,"name":title})) };
+    let response = tokio::select! {
+        biased;
+        _ = session.closed.cancelled() => return Err("Agent 会话已关闭。".to_owned()),
+        result = time::timeout(START_TIMEOUT, connection.request(method, params)) => result.map_err(|_| "更新原生会话标题超时。".to_owned())??,
+    };
+    let title = history::plain_title(&response["title"]).unwrap_or(title);
+    connection.native_title = Some(title.clone());
+    Ok(title)
 }
 
 async fn set_session_option(
@@ -508,8 +533,10 @@ async fn prompt_session(
         } else {
             prompt
         };
-        let _active_turn = agent.mcp.begin_turn(presentation.clone(), history_access);
-        agent.prompt(prompt, &stop, &on_event, &mut output).await
+        let _active_turn = agent.mcp.begin_turn(presentation.clone(), history_access, Some(crate::canvas_agent::interaction::Interactions::new(on_event.clone(), stop.clone())));
+        let result = agent.prompt(prompt, &stop, &on_event, &mut output).await;
+        output.native_title = agent.native_title.clone();
+        result
     };
     let result = tokio::select! {
         biased;
@@ -570,7 +597,7 @@ pub(crate) async fn close_all() {
 fn initialize_params(provider: Provider) -> Value {
     let client = json!({"name": "sjtu_canvas_helper", "title": "SJTU Canvas Helper", "version": env!("CARGO_PKG_VERSION")});
     if provider.is_acp() {
-        json!({"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": client})
+        json!({"protocolVersion": 1, "clientCapabilities": {"elicitation":{"form":{}}}, "clientInfo": client})
     } else {
         json!({"clientInfo": client, "capabilities": {"experimentalApi": true}})
     }
@@ -665,6 +692,9 @@ struct Connection {
     mcp: AgentMcp,
     catalog: Catalog,
     terminal_command: String,
+    native_title: Option<String>,
+    can_set_title: bool,
+    replayed_history: Option<Vec<history::NativeTurn>>,
 }
 
 impl Connection {
@@ -692,12 +722,16 @@ impl Connection {
             mcp,
             catalog: Catalog::default(),
             terminal_command: String::new(),
+            native_title: None,
+            can_set_title: !session.provider.is_acp(),
+            replayed_history: None,
         };
         let capabilities = connection
             .request("initialize", initialize_params(session.provider))
             .await?;
         let conversation = if session.provider.is_acp() {
             validate_acp(session.provider, &capabilities)?;
+            connection.can_set_title = capabilities.pointer("/agentCapabilities/sessionCapabilities/title").is_some_and(Value::is_object);
             let opencode_v2 = session.provider == Provider::OpenCode
                 && capabilities["agentInfo"]["version"]
                     .as_str()
@@ -722,7 +756,15 @@ impl Connection {
             }
             let (info, native_id) = if let Some(id) = &session.native_session_id {
                 settings["sessionId"] = json!(id);
-                let info = connection.load_acp(settings, opencode_v2).await?;
+                let agent_capabilities = &capabilities["agentCapabilities"];
+                let info = if !opencode_v2
+                    && agent_capabilities["loadSession"] != true
+                    && agent_capabilities["sessionCapabilities"]["resume"].is_object()
+                {
+                    connection.request("session/resume", settings).await?
+                } else {
+                    connection.load_acp(settings, opencode_v2).await?
+                };
                 (info, Some(id.clone()))
             } else {
                 let info = connection.request("session/new", settings).await?;
@@ -730,6 +772,18 @@ impl Connection {
                 (info, id)
             };
             connection.catalog.read_acp(&info);
+            if connection.native_title.is_none()
+                && session.native_session_id.is_some()
+                && capabilities.pointer("/agentCapabilities/sessionCapabilities/list").is_some_and(Value::is_object)
+            {
+                // Listing is optional. A missing title must never prevent a session from opening.
+                if let Ok(Ok(list)) = time::timeout(Duration::from_secs(2), connection.request("session/list", json!({"cwd": cwd}))).await {
+                    connection.native_title = list["sessions"].as_array().and_then(|sessions| {
+                        sessions.iter().find(|entry| entry["sessionId"].as_str() == native_id.as_deref())
+                            .and_then(|entry| history::plain_title(&entry["title"]))
+                    });
+                }
+            }
             native_id
         } else {
             connection.notify("initialized", json!({})).await?;
@@ -763,9 +817,10 @@ impl Connection {
                 "config": {"mcp_servers": servers},
             });
             let opened = if let Some(id) = &session.native_session_id {
-                let stored = connection
-                    .request("thread/read", json!({"threadId": id}))
-                    .await?;
+                let (stored, paginated) = match connection.request("thread/read", json!({"threadId": id, "includeTurns": true})).await {
+                    Ok(stored) => (stored, false),
+                    Err(_) => (connection.request("thread/read", json!({"threadId": id})).await?, true),
+                };
                 let stored_cwd = stored["thread"]["cwd"]
                     .as_str()
                     .ok_or_else(|| "无法验证 Codex 会话的工作目录。".to_owned())?;
@@ -776,6 +831,10 @@ impl Connection {
                 {
                     return Err("Codex 会话不属于当前 Canvas 账号的工作目录。".to_owned());
                 }
+                connection.replayed_history = if paginated {
+                    connection.codex_history(id).await.ok()
+                } else { history::codex_turns(&stored["thread"]) };
+                connection.native_title = history::plain_title(&stored["thread"]["name"]);
                 settings["threadId"] = json!(id);
                 settings["excludeTurns"] = json!(true);
                 connection.request("thread/resume", settings).await?
@@ -797,6 +856,9 @@ impl Connection {
             native_session_id: self.conversation.clone(),
             catalog: self.catalog.clone(),
             terminal_command: self.terminal_command.clone(),
+            native_title: self.native_title.clone(),
+            can_set_title: self.can_set_title,
+            history: None,
         }
     }
 
@@ -840,6 +902,7 @@ impl Connection {
         let mut delays = [300, 900, 3000, 5000].into_iter();
         loop {
             let id = self.send_request("session/load", settings.clone()).await?;
+            let mut replay = history::Replay::default();
             let response = loop {
                 let frame = Self::read(&mut self.agent.output).await?;
                 if self.handle_client_request(&frame, None).await? {
@@ -847,6 +910,9 @@ impl Connection {
                 }
                 if frame["id"] == id {
                     break frame;
+                }
+                if frame["method"] == "session/update" && frame["params"]["sessionId"] == settings["sessionId"] {
+                    replay.update(&frame["params"]["update"]);
                 }
             };
             // OpenCode 2 can answer ACP requests while it still imports V1 sessions.
@@ -859,7 +925,10 @@ impl Connection {
                     "当前 OpenCode 数据库找不到此会话。旧版独立数据库中的会话可在此查看记录，继续对话请新建会话。".to_owned(),
                 );
             }
-            return self.result(response);
+            let result = self.result(response)?;
+            self.native_title = replay.title.clone();
+            self.replayed_history = Some(replay.finish());
+            return Ok(result);
         }
     }
 
@@ -884,6 +953,20 @@ impl Connection {
         self.catalog
             .configure_codex(thread["model"].as_str(), thread["reasoningEffort"].as_str());
         Ok(())
+    }
+
+    async fn codex_history(&mut self, id: &str) -> Result<Vec<history::NativeTurn>, String> {
+        let mut cursor = Value::Null;
+        let mut cursors = HashSet::new();
+        let mut turns = Vec::new();
+        loop {
+            let page = self.request("thread/turns/list", json!({"threadId":id,"limit":50,"sortDirection":"asc","itemsView":"full","cursor":cursor})).await?;
+            let entries = page["data"].as_array().ok_or("Codex 未返回会话记录")?;
+            turns.extend(history::codex_turns(&json!({"turns":entries})).ok_or("Codex 会话记录无效")?);
+            cursor = page["nextCursor"].clone();
+            let Some(next) = cursor.as_str() else { return Ok(turns); };
+            if !cursors.insert(next.to_owned()) { return Err("Codex 会话分页游标重复".into()); }
+        }
     }
 
     async fn write(&mut self, message: Value) -> Result<(), String> {
@@ -1027,6 +1110,10 @@ impl Connection {
         let mut subagent_calls = HashMap::new();
         let mut pending_permissions = VecDeque::<(time::Instant, Value)>::new();
         let mut stream_error = None;
+        let trace_opencode = self.provider == Provider::OpenCode;
+        let started_at = time::Instant::now();
+        let mut last_frame_at = started_at;
+        let mut last_progress = (started_at, "waiting");
         loop {
             let next_permission_deadline =
                 pending_permissions.front().map(|(deadline, _)| *deadline);
@@ -1034,6 +1121,16 @@ impl Connection {
                 biased;
                 _ = stop.cancelled(), if !stopping => {
                     stopping = true;
+                    if trace_opencode {
+                        let now = time::Instant::now();
+                        tracing::info!(
+                            elapsed_ms = now.duration_since(started_at).as_millis() as u64,
+                            last_frame_idle_ms = now.duration_since(last_frame_at).as_millis() as u64,
+                            last_progress_idle_ms = now.duration_since(last_progress.0).as_millis() as u64,
+                            phase = last_progress.1,
+                            "OpenCode ACP turn stop requested",
+                        );
+                    }
                     if self.provider.is_acp() {
                         self.notify("session/cancel", json!({"sessionId": self.conversation})).await?;
                     } else if let Some(turn_id) = turn_id.as_deref() {
@@ -1043,6 +1140,9 @@ impl Connection {
                 }
                 activity = tools.recv(), if !stopping => {
                     if let Ok(activity) = activity {
+                        if trace_opencode {
+                            last_progress = (time::Instant::now(), "canvas_tool");
+                        }
                         stream_error = None;
                         progress.canvas(activity);
                     }
@@ -1050,6 +1150,8 @@ impl Connection {
                 }
                 Some(diagnostic) = self.agent.diagnostics.recv(), if !stopping => {
                     if diagnostic.session_id == self.conversation {
+                        last_progress = (time::Instant::now(), "provider_error");
+                        tracing::info!(problem = ?diagnostic.problem, "OpenCode reported a stream error");
                         if diagnostic.problem.needs_user_action() {
                             return Err(diagnostic.problem.message());
                         }
@@ -1070,6 +1172,23 @@ impl Connection {
                 }
                 frame = Self::read(&mut self.agent.output) => frame?,
             };
+            if trace_opencode {
+                last_frame_at = time::Instant::now();
+            }
+            if self.provider.is_acp() && frame["method"] == "elicitation/create" && frame.get("id").is_some() {
+                let params = &frame["params"];
+                let response = if params["sessionId"] != self.conversation || params["mode"] != "form" {
+                    json!({"id":frame["id"],"error":{"code":-32602,"message":"Unsupported elicitation scope or mode"}})
+                } else {
+                    let interactions = crate::canvas_agent::interaction::Interactions::new(events.clone(), stop.clone());
+                    match interactions.ask(params["message"].as_str().unwrap_or_default(), params["requestedSchema"].clone()).await {
+                        Ok(result) => json!({"id":frame["id"],"result":result}),
+                        Err(_) => json!({"id":frame["id"],"error":{"code":-32602,"message":"Unsupported question schema"}}),
+                    }
+                };
+                self.write(response).await?;
+                continue;
+            }
             if !stopping && matches!(self.provider, Provider::OpenCode) {
                 if let Some((id, agent)) = subagent::permission_call(&frame, &self.conversation) {
                     if subagent_calls.get(id).is_none_or(|target| target != agent) {
@@ -1094,9 +1213,9 @@ impl Connection {
                 continue;
             }
             if frame["id"] == id {
-                let result = self.result(frame)?;
+                let response = self.result(frame)?;
                 if self.provider.is_acp() {
-                    let stopped = stop.is_cancelled() || result["stopReason"] == "cancelled";
+                    let stopped = stop.is_cancelled() || response["stopReason"] == "cancelled";
                     if !stopped && output.is_empty() {
                         if let Some(problem) = stream_error {
                             return Err(problem.message());
@@ -1104,7 +1223,7 @@ impl Connection {
                     }
                     return Ok(stopped);
                 }
-                let started = result
+                let started = response
                     .pointer("/turn/id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| "Codex 未返回当前轮次 ID。".to_owned())?;
@@ -1112,12 +1231,36 @@ impl Connection {
                     interrupt_id = Some(self.interrupt(started).await?);
                 }
                 turn_id = Some(started.to_owned());
+                result.native_turn_id = Some(started.to_owned());
                 continue;
             }
             let params = &frame["params"];
             match frame["method"].as_str() {
                 Some("session/update") if params["sessionId"] == self.conversation => {
                     let update = &params["update"];
+                    if update["sessionUpdate"] == "session_info_update" {
+                        if let Some(title) = history::plain_title(&update["title"]) { self.native_title = Some(title); }
+                    }
+                    if update["sessionUpdate"] == "user_message_chunk" && result.native_turn_id.is_none() {
+                        result.native_turn_id = catalog::acp_message_id(update).map(str::to_owned);
+                    }
+                    if trace_opencode {
+                        let has_text = update["content"]["type"] == "text"
+                            && update["content"]["text"]
+                                .as_str()
+                                .is_some_and(|text| !text.is_empty());
+                        let phase = match update["sessionUpdate"].as_str() {
+                            Some("agent_message_chunk") if has_text => Some("answer"),
+                            Some("agent_thought_chunk") if has_text => Some("reasoning"),
+                            Some("tool_call" | "tool_call_update") => Some("tool"),
+                            Some("plan") => Some("plan"),
+                            _ if update.pointer("/_meta/opencode~1retry").is_some() => Some("retry"),
+                            _ => None,
+                        };
+                        if let Some(phase) = phase {
+                            last_progress = (last_frame_at, phase);
+                        }
+                    }
                     if update["sessionUpdate"] == "tool_call"
                         && update.pointer("/_meta/opencode~1child-session").is_none()
                     {
@@ -1186,6 +1329,9 @@ impl Connection {
                 }
                 Some("turn/plan/updated") if params["threadId"] == self.conversation => {
                     progress.plan(&params["plan"], "step");
+                }
+                Some("thread/name/updated") if params["threadId"] == self.conversation => {
+                    if let Some(title) = history::plain_title(&params["threadName"]) { self.native_title = Some(title); }
                 }
                 Some("item/started")
                     if params["threadId"] == self.conversation

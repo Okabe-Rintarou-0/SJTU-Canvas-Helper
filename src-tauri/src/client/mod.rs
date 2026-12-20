@@ -13,7 +13,7 @@ mod common;
 mod canvas_session;
 pub mod constants;
 mod debug;
-mod file_parser;
+pub(crate) mod file_parser;
 pub(crate) mod jbox;
 mod llm;
 pub mod video;

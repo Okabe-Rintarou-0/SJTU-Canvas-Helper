@@ -5,6 +5,7 @@ import type { DocumentProps, PageProps } from "react-pdf";
 import type { IMainState } from "@cyntler/react-doc-viewer/dist/cjs/store/mainStateReducer";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "../../test/test-utils";
 import PdfRenderer from "../pdf_renderer";
+import { FilePreviewContext } from "../preview_pdf_question";
 
 const pdfMock = vi.hoisted(() => ({
   current: undefined as PDFDocumentProxy | undefined,
@@ -26,7 +27,10 @@ vi.mock("react-pdf", () => ({
   },
   Page: (props: PageProps) => {
     pdfMock.pages.push(props);
-    return <canvas data-testid="pdf-page" data-page={props.pageNumber} data-width={props.width} />;
+    return <div data-page-number={props.pageNumber}>
+      <canvas data-testid="pdf-page" data-page={props.pageNumber} data-width={props.width} />
+      <div className="react-pdf__Page__textContent"><span>页面 {props.pageNumber} 的文字</span></div>
+    </div>;
   },
 }));
 
@@ -107,6 +111,53 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe("PdfRenderer core state transitions", () => {
+  it("captures only selections within this PDF's text layer and preserves both page numbers", async () => {
+    const ask = vi.fn().mockResolvedValue(true);
+    render(<FilePreviewContext.Provider value={{ ask }}>
+      <p>预览外的文字</p>
+      <PdfRenderer mainState={mainState()} />
+    </FilePreviewContext.Provider>);
+    const first = (await screen.findByText("页面 1 的文字")).firstChild!;
+    const second = (await screen.findByText("页面 2 的文字")).lastChild!;
+    const selection = document.getSelection()!;
+    const select = (start: Node, end: Node) => {
+      const range = document.createRange();
+      range.setStart(start, 0);
+      range.setEnd(end, end.textContent!.length);
+      Object.defineProperty(range, "getClientRects", { value: () => [new DOMRect(90, 120, 100, 16)] });
+      selection.removeAllRanges();
+      selection.addRange(range);
+      fireEvent(document, new Event("selectionchange"));
+      flushFrames();
+    };
+
+    select(screen.getByText("预览外的文字").firstChild!, first);
+    expect(screen.queryByRole("button", { name: "问 Agents" })).not.toBeInTheDocument();
+    select(first, second);
+    expect(ask).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "问 Agents" })); });
+    expect(ask).toHaveBeenCalledWith({ text: "页面 1 的文字页面 2 的文字", startPage: 1, endPage: 2 },
+      expect.objectContaining({ fileName: "test.pdf" }));
+    expect(selection.isCollapsed).toBe(true);
+  });
+
+  it("jumps to the cited page on load and again when a citation is reopened", async () => {
+    const state = mainState();
+    const viewer = (key: string) => <FilePreviewContext.Provider value={{ pageRequest: { page: 99, key } }}>
+      <PdfRenderer mainState={state} />
+    </FilePreviewContext.Provider>;
+    const view = render(viewer("first"));
+    await waitFor(() => expect(renderedPages()).toContain(99));
+    const root = scrollRoot();
+    root.scrollTop = 0;
+    fireEvent.scroll(root);
+    flushFrames();
+    expect(renderedPages()).toEqual([1, 2]);
+    view.rerender(viewer("again"));
+    expect(root.scrollTop).toBe(56 + 98 * 788);
+    expect(renderedPages()).toContain(99);
+  });
+
   it("renders only nearby pages in a long document without reducing page quality", async () => {
     render(<PdfRenderer mainState={mainState()} />);
     await waitFor(() => expect(renderedPages().length).toBeGreaterThan(0));

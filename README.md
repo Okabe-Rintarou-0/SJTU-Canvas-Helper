@@ -59,7 +59,7 @@ SJTU Canvas 小帮手基于 [Tauri](https://tauri.app/) 开发，助您更便捷
 
 ### Agents 外部接入
 
-支持 OpenCode V1/V2、Codex CLI、Grok Build 和 Claude Code CLI。安装所需的 CLI 或适配器并配置模型凭据，确保应用能通过 `PATH` 找到命令，然后在 **系统设置 → AI 与模型 → 外部 Agent** 启用并保存。
+支持 OpenCode V1/V2、Codex CLI、Grok Build、Claude Code CLI 和 DeepSeek Harness（`dsh`）。安装所需的 CLI 或适配器并完成其登录或模型配置，确保应用能通过 `PATH` 找到命令，然后在 **系统设置 → AI 与模型 → 外部 Agent** 启用并保存。
 
 Claude Code CLI 需安装 ACP 适配器（`npm install -g @agentclientprotocol/claude-agent-acp`）。在应用启动环境中配置 `ANTHROPIC_API_KEY`，或为兼容的 HTTPS API 配置 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_AUTH_TOKEN`。[Claude ACP 适配器](https://github.com/agentclientprotocol/claude-agent-acp)
 

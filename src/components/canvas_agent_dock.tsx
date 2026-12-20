@@ -2,7 +2,6 @@ import AddRoundedIcon from "@mui/icons-material/AddRounded";
 import AssignmentOutlinedIcon from "@mui/icons-material/AssignmentOutlined";
 import KeyboardDoubleArrowRightRoundedIcon from "@mui/icons-material/KeyboardDoubleArrowRightRounded";
 import LinkRoundedIcon from "@mui/icons-material/LinkRounded";
-import SmartToyOutlinedIcon from "@mui/icons-material/SmartToyOutlined";
 import InsertDriveFileOutlinedIcon from "@mui/icons-material/InsertDriveFileOutlined";
 import SmartDisplayOutlinedIcon from "@mui/icons-material/SmartDisplayOutlined";
 import { Alert, Box, Button, Chip, CircularProgress, IconButton, List, ListItemButton, ListItemText, Portal, Stack, Tooltip, Typography } from "@mui/material";
@@ -11,11 +10,13 @@ import { useReferenceLocation } from "../lib/agent_reference_location";
 import { canvasReferenceCourseId, type AgentReference } from "../lib/agent_references";
 import { conversationSummaryKind, SUMMARY_KIND_LABELS, summaryTitleWithoutCourse } from "../lib/agent_summaries";
 import { useAISession } from "../lib/ai_session_store";
-import { canvasAgentSession as session } from "../lib/canvas_agent_session";
+import { canvasAgentSession as session, type AgentConversation, type VideoSummaryChoices } from "../lib/canvas_agent_session";
 import { EXTERNAL_AGENT_NAMES } from "../lib/external_agents";
 import { useCanvasAgentDock } from "../lib/use_canvas_agent_dock";
 import type { Course } from "../lib/model";
 import { AgentConversationProvider, AgentConversationTitle } from "./agent_provider_icon";
+import { PdfQuestionContext } from "./preview_pdf_question";
+import { AgentDockAction } from "./agent_dock_action";
 
 const CanvasAgentWorkspace = lazy(() => import("../page/agent").then(({ CanvasAgentWorkspace }) => ({ default: CanvasAgentWorkspace })));
 
@@ -29,9 +30,10 @@ type OnVideoCitation = (reference: Extract<AgentReference, { kind: "video" }>) =
 const dockInset = "var(--page-desktop-inset, 12px)";
 const dockScrollBoundary = { overflow: "hidden", overscrollBehaviorY: "contain", overflowAnchor: "none" } as const;
 
-function SidebarConversationList({ courseNames, referenceDrag, priorityCourseId, focusHeading, onNew, onSelect, headerAction }: {
+function SidebarConversationList({ courseNames, referenceDrag, priorityCourseId, summaryChoices, focusHeading, onNew, onSelect, headerAction }: {
   courseNames: ReadonlyMap<number, string>;
   priorityCourseId?: number;
+  summaryChoices?: VideoSummaryChoices;
   referenceDrag?: ReturnType<typeof useCanvasAgentDock>["referenceDrag"];
   focusHeading?: boolean;
   onNew?: () => void;
@@ -46,13 +48,15 @@ function SidebarConversationList({ courseNames, referenceDrag, priorityCourseId,
   const references = referenceDrag ? [referenceDrag.reference] : sidebarPending;
   const reference = references[0];
   const courseId = priorityCourseId ?? (reference && canvasReferenceCourseId(reference));
-  const matchesCourse = (chat: (typeof conversations)[number]) => chat.courseId === courseId;
-  const ordered = !courseId ? conversations : [
-    ...conversations.filter(matchesCourse),
-    ...conversations.filter((chat) => !matchesCourse(chat)),
-  ];
-  return <Stack gap={0.75} sx={{ flex: 1, minHeight: 0, minWidth: 0, p: 1 }}>
-    <Stack component="header" direction="row" alignItems="center" justifyContent="space-between" flexWrap="wrap" gap={0.5} sx={{ px: 0.5 }}>
+  const priority = (chat: AgentConversation) => {
+    const match = summaryChoices?.matches.get(chat.id);
+    if (match === "exact") return 0;
+    if (match === "overlap") return 1;
+    return courseId && chat.courseId === courseId ? 2 : 3;
+  };
+  const ordered = courseId || summaryChoices ? [...conversations].sort((a, b) => priority(a) - priority(b)) : conversations;
+  return <Stack gap={0.75} sx={{ flex: 1, minHeight: 0, minWidth: 0, py: 1 }}>
+    <Stack component="header" direction="row" alignItems="center" justifyContent="space-between" flexWrap="wrap" gap={0.5} sx={{ px: 1.5 }}>
       <Typography ref={heading} variant="subtitle2" component="h2" tabIndex={focusHeading ? -1 : undefined} sx={{ flex: 1 }}>
         {referenceDrag ? "拖到会话以添加引用" : "选择会话"}
       </Typography>
@@ -60,45 +64,48 @@ function SidebarConversationList({ courseNames, referenceDrag, priorityCourseId,
         variant={referenceDrag?.target === "draft" ? "contained" : referenceDrag ? "outlined" : "text"}
         data-agent-drop-target={referenceDrag && !managingData && !historyLoading ? "draft" : undefined}
         onClick={onNew} disabled={historyLoading || managingData} sx={{ flexShrink: 0, px: 0.75, borderRadius: "6px" }}>
-        {session.hasUnsentDraft() ? "继续草稿" : "新会话"}
+        {summaryChoices ? "新建总结" : session.hasUnsentDraft() ? "继续草稿" : "新会话"}
       </Button>
       {headerAction}
     </Stack>
-    {!referenceDrag && !!sidebarPending.length && <Stack direction="row" flexWrap="wrap" gap={0.5} sx={{ px: 0.5 }}>
+    {!referenceDrag && !summaryChoices && !!sidebarPending.length && <Stack direction="row" flexWrap="wrap" gap={0.5} sx={{ px: 1.5 }}>
       {sidebarPending.map((item) => <Chip key={item.id} size="small" label={item.label}
         title={item.label} onDelete={() => session.removeSidebarReference(item.id)} sx={{ maxWidth: "100%" }} />)}
     </Stack>}
-    {historyError && <Alert severity="error">{historyError}</Alert>}
-    {historyLoading ? <CircularProgress size={18} aria-label="正在读取会话" sx={{ m: 0.75 }} /> : (
-      ordered.length ? <List dense disablePadding sx={{ minHeight: 0, overflowY: "auto", overscrollBehavior: "contain", scrollbarWidth: "thin" }}>
+    {historyError && <Alert severity="error" sx={{ mx: 1 }}>{historyError}</Alert>}
+    {historyLoading ? <CircularProgress size={18} aria-label="正在读取会话" sx={{ my: 0.75, mx: 1.75 }} /> : (
+      ordered.length ? <List dense disablePadding sx={{ minHeight: 0, pl: 1, pr: 0.5, overflowY: "auto", overflowX: "hidden",
+        overscrollBehavior: "contain", scrollbarGutter: "stable" }}>
         {ordered.map((chat) => {
           const summaryKind = conversationSummaryKind(chat);
           const knownCourseName = chat.courseId != null ? courseNames.get(chat.courseId) : undefined;
           const courseName = knownCourseName ?? (chat.courseId != null ? `Canvas 课程 ${chat.courseId}` : undefined);
           const title = summaryTitleWithoutCourse(chat.title, summaryKind ? knownCourseName : undefined);
           const agentLabel = chat.provider === "canvas" ? "Canvas Agent" : EXTERNAL_AGENT_NAMES[chat.provider];
+          const match = summaryChoices?.matches.get(chat.id);
+          const matchLabel = match === "exact" ? "范围相同" : match === "overlap" ? "小节重合" : undefined;
+          const description = [matchLabel, courseName].filter(Boolean).join(" · ") || undefined;
           const current = !referenceDrag && session.sidebarConversationId() === chat.id;
-          return <ListItemButton component="li" key={chat.id} selected={current || referenceDrag?.target === chat.id}
-            aria-current={current ? "true" : undefined} aria-description={courseName}
+          return <ListItemButton component="li" key={chat.id} selected={summaryChoices ? !!match : current || referenceDrag?.target === chat.id}
+            aria-current={current ? "true" : undefined} aria-description={description}
             aria-label={`${title} · ${summaryKind ? SUMMARY_KIND_LABELS[summaryKind] : agentLabel}`}
             data-agent-drop-target={referenceDrag && !managingData ? chat.id : undefined} disabled={managingData}
             onClick={onSelect ? () => onSelect(chat.id) : undefined}
             sx={{ gap: 0.75, px: 0.75, py: 0.75, mb: 0.25, minHeight: 34, borderRadius: "6px", minWidth: 0 }}>
             <AgentConversationProvider provider={chat.provider} agentLabel={agentLabel} />
-            <ListItemText primary={<AgentConversationTitle title={title} summaryKind={summaryKind} />} secondary={courseName} sx={{ m: 0 }}
-              slotProps={{ primary: { title, sx: { lineHeight: 1.35, display: "-webkit-box",
-                WebkitBoxOrient: "vertical", WebkitLineClamp: 2, overflow: "hidden", overflowWrap: "anywhere" } },
-              secondary: { title: courseName, noWrap: true, variant: "caption", sx: { display: "block", mt: 0.25 } } }} />
+            <ListItemText primary={<AgentConversationTitle title={title} summaryKind={summaryKind} />} secondary={description} sx={{ m: 0, minWidth: 0 }}
+              slotProps={{ primary: { title, noWrap: true, sx: { lineHeight: 1.35 } },
+              secondary: { title: description, noWrap: true, variant: "caption", sx: { display: "block", mt: 0.25 } } }} />
             {runningIds.includes(chat.id) && <CircularProgress size={12} aria-label="正在回复" sx={{ flexShrink: 0 }} />}
           </ListItemButton>;
         })}
-      </List> : <Typography variant="body2" color="text.secondary" sx={{ px: 0.75 }}>还没有可选的会话</Typography>
+      </List> : <Typography variant="body2" color="text.secondary" sx={{ px: 1.75 }}>还没有可选的会话</Typography>
     )}
   </Stack>;
 }
 
-function SidebarContent({ showList, composerFocus, showConversationList, startConversation, selectConversation, courseNames, priorityCourseId, onVideoCitation, headerAction }: Pick<
-  ReturnType<typeof useCanvasAgentDock>, "showList" | "composerFocus" | "showConversationList" | "startConversation" | "selectConversation"
+function SidebarContent({ showList, composerFocus, showConversationList, startConversation, selectConversation, summaryChoices, courseNames, priorityCourseId, onVideoCitation, headerAction }: Pick<
+  ReturnType<typeof useCanvasAgentDock>, "showList" | "composerFocus" | "showConversationList" | "startConversation" | "selectConversation" | "summaryChoices"
 > & { courseNames: ReadonlyMap<number, string>; priorityCourseId?: number; onVideoCitation?: OnVideoCitation; headerAction: ReactNode }) {
   useAISession(session);
   const hasConversation = session.sidebarIsActive();
@@ -112,11 +119,11 @@ function SidebarContent({ showList, composerFocus, showConversationList, startCo
       </Suspense>
     </Box>}
     {(showList || !hasConversation) && <SidebarConversationList courseNames={courseNames} priorityCourseId={priorityCourseId} focusHeading={showList}
-      onNew={startConversation} onSelect={selectConversation} headerAction={headerAction} />}
+      onNew={startConversation} onSelect={selectConversation} summaryChoices={summaryChoices} headerAction={headerAction} />}
   </>;
 }
 
-export default function CanvasAgentDock({ active, open, show, hide, showList, composerFocus, showConversationList, startConversation, selectConversation,
+export default function CanvasAgentDock({ active, open, show, hide, showList, composerFocus, showConversationList, startConversation, selectConversation, summaryChoices, askAboutPdf,
   referenceDrag, setReferenceDragPreview, children, courses, onVideoCitation, priorityCourseId }: ReturnType<typeof useCanvasAgentDock> & {
   children: ReactNode;
   courses: readonly Course[];
@@ -130,12 +137,11 @@ export default function CanvasAgentDock({ active, open, show, hide, showList, co
     gridTemplateColumns: open ? { xs: "minmax(0, 1fr)", lg: "minmax(0, 1fr) var(--canvas-agent-dock-width)" }
       : "minmax(0, 1fr)", gap: open ? { xs: 0, lg: 2 } : 0, alignItems: "start" }}>
     <Box sx={{ minWidth: 0 }}>
-      {active && !open && <Stack direction="row" justifyContent="flex-end" sx={{ mb: 0.5 }}>
-        <Button size="small" color="inherit" startIcon={<SmartToyOutlinedIcon />} onClick={() => show()}
-          aria-label="打开 Agents 侧栏" aria-expanded={false}>Agents</Button>
-      </Stack>}
-      {children}
+      <PdfQuestionContext.Provider value={{ ask: askAboutPdf, courseId: priorityCourseId }}>
+        {children}
+      </PdfQuestionContext.Provider>
     </Box>
+    {active && !open && <AgentDockAction onOpen={() => show()} />}
     {open && <Box component="aside" aria-label="Agents 侧栏"
       sx={{ display: "flex", flexDirection: "column", minWidth: 0, position: { xs: "fixed", lg: "sticky" },
         top: { xs: 0, lg: dockInset }, bottom: { xs: 0, lg: "auto" }, right: 0, zIndex: "drawer",
@@ -144,7 +150,7 @@ export default function CanvasAgentDock({ active, open, show, hide, showList, co
         ...dockScrollBoundary,
         bgcolor: "background.paper", borderLeft: 1, borderColor: "divider", boxShadow: { xs: 4, lg: 0 } }}>
       <SidebarContent showList={showList} composerFocus={composerFocus} showConversationList={showConversationList} startConversation={startConversation}
-        selectConversation={selectConversation} courseNames={courseNames} priorityCourseId={priorityCourseId} onVideoCitation={onVideoCitation}
+        selectConversation={selectConversation} summaryChoices={summaryChoices} courseNames={courseNames} priorityCourseId={priorityCourseId} onVideoCitation={onVideoCitation}
         headerAction={<Tooltip title="收起侧栏">
           <IconButton size="small" aria-label="收起 Agents 侧栏" onClick={hide}><KeyboardDoubleArrowRightRoundedIcon fontSize="small" /></IconButton>
         </Tooltip>} />

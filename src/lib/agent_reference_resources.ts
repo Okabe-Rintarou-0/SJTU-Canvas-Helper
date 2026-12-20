@@ -6,13 +6,14 @@ import type { Assignment, CanvasVideo, File } from "./model";
 
 function useReferenceResource<T>(load: (() => Promise<T>) | undefined) {
   const changing = useAccountTransitioning();
-  const [state, setState] = useState<{ load: typeof load; data?: T; error?: string }>();
+  const [state, setState] = useState<{ load: typeof load; data?: T; error?: string; elapsedMs?: number }>();
   useEffect(() => {
     setState(undefined);
     if (!load || changing) return;
     let active = true;
+    const started = performance.now();
     void load().then(
-      (data) => { if (active) setState({ load, data }); },
+      (data) => { if (active) setState({ load, data, elapsedMs: performance.now() - started }); },
       (error) => { if (active) setState({ load, error: String(error) }); },
     );
     return () => { active = false; };

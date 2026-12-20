@@ -8,22 +8,38 @@ import { Link as RouterLink } from "react-router-dom";
 import SyllabusContent from "./syllabus_content";
 import VideoLibraryPlayer from "./video_library_player";
 import { useReferencedAssignment, useReferencedFile, useReferencedLesson, useReferencedVideo } from "../lib/agent_reference_resources";
-import { canvasReferenceCourseId, REFERENCE_KINDS, referenceRoute, type AgentReference, type CanvasResourceReference } from "../lib/agent_references";
+import { canvasReferenceCourseId, pdfExcerptPageLabel, REFERENCE_KINDS, referenceRoute,
+  type AgentReference, type CanvasResourceReference, type PdfExcerptReference } from "../lib/agent_references";
 import { useCourses } from "../lib/hooks";
+import type { Course } from "../lib/model";
 import { formatVideoTimestamp, recordingKey } from "../lib/video_library";
+import type { AskAboutPdf, FilePageRequest } from "./preview_pdf_question";
 
 const FilePreviewContent = lazy(() => import("./preview_modal").then(({ FilePreviewContent }) => ({ default: FilePreviewContent })));
 const fillWindow = { height: "100%" };
 
 export type ReferenceWindow = { key: string; reference: CanvasResourceReference; seekRequest?: string };
 
-function ReferencedFile({ fileId, courseId, moduleItem }: Extract<AgentReference, { kind: "file" }>) {
-  const result = useReferencedFile(fileId, courseId ?? undefined, moduleItem);
+function ReferencedFile({ source, course, pageRequest, onAskAboutPdf }: {
+  source: NonNullable<PdfExcerptReference["file"]>; course?: Course; pageRequest?: FilePageRequest; onAskAboutPdf: AskAboutPdf;
+}) {
+  const result = useReferencedFile(source.fileId, source.courseId ?? undefined, source.moduleItem);
   const files = useMemo(() => result?.data ? [result.data] : [], [result?.data]);
+  const syncedSource = useMemo(() => course ? { course, format: "original" as const } : undefined, [course]);
   if (result?.error) return <Alert severity="error">无法打开文件。{result.error}</Alert>;
-  const loading = <CircularProgress size={22} aria-label="正在读取文件" />;
+  const loading = <Stack spacing={1} alignItems="center" justifyContent="center" sx={{ height: "100%" }}>
+    <CircularProgress size={22} aria-label="正在读取文件" />
+    <Typography variant="body2" color="text.secondary">正在读取文件信息…</Typography>
+  </Stack>;
   if (!files.length) return loading;
-  return <Suspense fallback={loading}><FilePreviewContent files={files} bodyStyle={fillWindow} /></Suspense>;
+  return <Suspense fallback={<Stack spacing={1} alignItems="center" justifyContent="center" sx={{ height: "100%" }}>
+    <CircularProgress size={22} aria-label="正在加载文件预览" />
+    <Typography variant="body2" color="text.secondary">正在加载预览组件…</Typography>
+  </Stack>}>
+    <FilePreviewContent files={files} bodyStyle={fillWindow} pdfSource={source} pageRequest={pageRequest} syncedSource={syncedSource}
+      referenceLoadMs={result?.elapsedMs}
+      onAskAboutPdf={onAskAboutPdf} />
+  </Suspense>;
 }
 
 function ReferencedAssignment({ courseId, assignmentId }: Extract<AgentReference, { kind: "assignment" }>) {
@@ -77,10 +93,11 @@ function ReferencedLesson({ reference, active, onClose }: {
   </Stack>;
 }
 
-export default function AgentReferencePanel({ windows, activeKey, visible, onSelect, onClose, onHide, overlay, conversationId }: {
+export default function AgentReferencePanel({ windows, activeKey, visible, onSelect, onClose, onHide, overlay, conversationId, onAskAboutPdf }: {
   windows: ReferenceWindow[]; activeKey: string; visible: boolean;
   onSelect: (key: string) => void; onClose: (key: string) => void; onHide: () => void; overlay?: boolean;
   conversationId?: string;
+  onAskAboutPdf: AskAboutPdf;
 }) {
   const baseId = useId();
   const { data: courses } = useCourses();
@@ -153,24 +170,39 @@ export default function AgentReferencePanel({ windows, activeKey, visible, onSel
       </Stack>
       <IconButton size="small" aria-label="收起引用侧栏" onClick={onHide}><ChevronRightRoundedIcon fontSize="small" /></IconButton>
     </Stack>
-    {windows.map(({ key, reference, seekRequest }) => (
-      <Stack key={key} id={panelId(key)} role="tabpanel" aria-labelledby={tabId(key)} hidden={key !== activeKey}
+    {windows.map(({ key, reference, seekRequest }) => {
+      const route = referenceRoute(reference);
+      const excerpt = reference.kind === "pdfExcerpt" ? reference : undefined;
+      const fileSource = reference.kind === "file" ? reference : excerpt?.file;
+      const page = reference.kind === "file" ? reference.page : excerpt?.startPage;
+      const pageRequest = page === undefined ? undefined : { page, key: seekRequest ?? reference.id };
+      return <Stack key={key} id={panelId(key)} role="tabpanel" aria-labelledby={tabId(key)} hidden={key !== activeKey}
         sx={{ flex: 1, minHeight: 0, "&[hidden]": { display: "none" } }}>
         <Stack direction="row" justifyContent="space-between" alignItems="center" gap={1} sx={{ px: 1.5, pt: 0.75 }}>
           <Typography variant="caption" color="text.secondary">
             {REFERENCE_KINDS[reference.kind]}
             {reference.kind === "video" && reference.timeMs != null && ` · ${formatVideoTimestamp(reference.timeMs / 1000)}`}
+            {excerpt && ` · ${pdfExcerptPageLabel(excerpt)}`}
+            {reference.kind === "file" && page !== undefined && ` · 第 ${page} 页`}
           </Typography>
-          <Button component={RouterLink} to={referenceRoute(reference)} state={conversationId ? { agentConversationId: conversationId } : undefined}
+          {route && <Button component={RouterLink} to={route} state={conversationId ? { agentConversationId: conversationId } : undefined}
             onClick={(event) => {
               if (overlay && event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) onHide();
             }}
             endIcon={<OpenInNewRoundedIcon />} size="small">
             在原页面打开
-          </Button>
+          </Button>}
         </Stack>
+        {excerpt && <Box component="details" open={fileSource ? undefined : true} sx={{ px: 1.5, py: 0.5 }}>
+          <Typography component="summary" variant="caption" sx={{ cursor: "pointer" }}>查看摘录</Typography>
+          <Typography component="blockquote" variant="body2" sx={{ m: 0, mt: 0.5, pl: 1, borderLeft: 2,
+            borderColor: "divider", whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: 180, overflow: "auto" }}>
+            {excerpt.text}
+          </Typography>
+        </Box>}
         <Box sx={{ flex: 1, minHeight: 0, overflow: "auto", overscrollBehaviorY: "contain", p: 1.5 }}>
-          {reference.kind === "file" && <ReferencedFile {...reference} />}
+          {fileSource && <ReferencedFile source={fileSource} course={fileSource.courseId === null ? undefined : courseById.get(fileSource.courseId)}
+            pageRequest={pageRequest} onAskAboutPdf={onAskAboutPdf} />}
           {reference.kind === "assignment" && <ReferencedAssignment {...reference} />}
           {reference.kind === "video" && <ReferencedVideo reference={reference} seekRequest={seekRequest}
             active={visible && key === activeKey} onClose={() => onClose(key)} />}
@@ -178,7 +210,7 @@ export default function AgentReferencePanel({ windows, activeKey, visible, onSel
             active={visible && key === activeKey} onClose={() => onClose(key)} />}
           {reference.kind === "syllabus" && <SyllabusContent courseId={reference.courseId} compact />}
         </Box>
-      </Stack>
-    ))}
+      </Stack>;
+    })}
   </Stack>;
 }

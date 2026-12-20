@@ -1,7 +1,7 @@
 import type { Root } from "hast";
 import type { PhrasingContent, Root as MarkdownRoot } from "mdast";
 import { Box } from "@mui/material";
-import { createElement, useMemo } from "react";
+import { createElement, lazy, Suspense, useMemo } from "react";
 import Markdown from "react-markdown";
 import type { Components, Options } from "react-markdown";
 import rehypeKatex from "rehype-katex";
@@ -62,29 +62,47 @@ const remarkFilePlugins = [...remarkPlugins, remarkRecoverCjkStrong];
 
 const rehypeAssistantPlugins = [rehypeRecoverWrappedMath, ...rehypePlugins];
 
-export default function MarkdownContent({ children, components, recoverWrappedMath = false, recoverCjkStrong = false, renderMermaid = false }: {
+function PlainCode({ source, language }: { source: string; language: string }) {
+  return <code className={`language-${language}`}>{source}</code>;
+}
+
+const HighlightedCode = lazy(() => import("./highlighted_agent_code").catch(() => ({ default: PlainCode })));
+
+export default function MarkdownContent({ children, components, recoverWrappedMath = false, recoverCjkStrong = false,
+  renderMermaid = false, highlightCode = false }: {
   children: string;
   components?: Components;
   recoverWrappedMath?: boolean;
   recoverCjkStrong?: boolean;
   renderMermaid?: boolean;
+  highlightCode?: boolean;
 }) {
   const markdownComponents = useMemo<Components | undefined>(() => {
-    if (!renderMermaid) return components;
+    if (!renderMermaid && !highlightCode) return components;
     const DefaultPre = components?.pre ?? "pre";
     return {
       ...components,
       pre: ({ node, ...props }) => {
         const code = node?.children[0];
-        if (code?.type === "element" && code.tagName === "code"
-          && Array.isArray(code.properties.className) && code.properties.className.includes("language-mermaid")) {
-          const source = code.children.map((child) => child.type === "text" ? child.value : "").join("");
-          return <MermaidDiagram source={source} />;
+        if (code?.type === "element" && code.tagName === "code" && Array.isArray(code.properties.className)) {
+          const name = code.properties.className.find((className): className is string =>
+            typeof className === "string" && className.startsWith("language-"));
+          const language = name?.slice("language-".length).toLowerCase();
+          if (language && code.children.every((child) => child.type === "text")) {
+            const source = code.children.map((child) => child.value).join("");
+            if (language === "mermaid" && renderMermaid) return <MermaidDiagram source={source} />;
+            // Skip autodetection and avoid blocking the UI on very large blocks.
+            if (highlightCode && language !== "mermaid" && source.length <= 20_000) {
+              props.children = <Suspense fallback={props.children}>
+                <HighlightedCode source={source} language={language} />
+              </Suspense>;
+            }
+          }
         }
         return typeof DefaultPre === "string" ? createElement(DefaultPre, props) : <DefaultPre node={node} {...props} />;
       },
     };
-  }, [components, renderMermaid]);
+  }, [components, highlightCode, renderMermaid]);
   return (
     <Box className={styles.content} sx={{
       "& :where(:not(pre, button) > code)": {

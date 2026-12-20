@@ -272,9 +272,13 @@ pub(crate) struct AgentDetails {
     pub(super) terminal_command: String,
     #[serde(flatten)]
     pub(super) catalog: Catalog,
+    pub(super) native_title: Option<String>,
+    pub(super) can_set_title: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) history: Option<Vec<super::history::NativeTurn>>,
 }
 
-fn acp_message_id(update: &Value) -> Option<&str> {
+pub(super) fn acp_message_id(update: &Value) -> Option<&str> {
     update
         .pointer("/_meta/opencode/message-id")
         .or_else(|| update.get("messageId"))

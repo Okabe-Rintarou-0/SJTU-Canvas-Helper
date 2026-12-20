@@ -229,6 +229,7 @@ mod tests {
             handle: Default::default(),
             mcp_handle: Default::default(),
             cache: Default::default(),
+            agent_transcriptions: Default::default(),
         };
         let root = app.get_jbox_folder_open_url("", false).await.unwrap();
         assert_eq!(root, "https://pan.sjtu.edu.cn/web/desktop/personalSpace");

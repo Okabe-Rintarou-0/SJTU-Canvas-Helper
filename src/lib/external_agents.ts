@@ -5,6 +5,7 @@ export const EXTERNAL_AGENT_NAMES = {
   codex: "Codex CLI",
   "grok-build": "Grok Build",
   "claude-code": "Claude Code CLI",
+  dsh: "DeepSeek Harness",
 } as const;
 
 export type ExternalAgentProvider = keyof typeof EXTERNAL_AGENT_NAMES;

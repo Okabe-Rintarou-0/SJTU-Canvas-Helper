@@ -23,6 +23,7 @@ fn rpc_peer() {
         "acp-resume" => peer.acp_resume(),
         "acp-mcp" => peer.acp_mcp(),
         "claude-new" => peer.claude(),
+        "dsh-resume" => peer.dsh_resume(),
         "codex-new" => peer.codex(false),
         "codex-resume" => peer.codex(true),
         "codex-wrong-directory" => peer.codex(true),
@@ -174,6 +175,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         self.acp_text("user_message_chunk", "Show the first example");
         self.acp_text("agent_message_chunk", "First");
         self.acp_text("agent_message_chunk", " example");
+        self.acp_update(json!({"sessionUpdate": "session_info_update", "title": "Native example"}));
         self.result(
             &resume,
             json!({"models": {"currentModelId": "demo/first", "availableModels": [
@@ -195,6 +197,18 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         assert_eq!(options["settingSources"], json!([]));
         assert_eq!(session["params"]["configOptions"][0]["value"], "default");
         self.result(&session, json!({"sessionId": CONVERSATION}));
+    }
+
+    fn dsh_resume(&mut self) {
+        let initialize = self.expect("initialize");
+        self.result(&initialize, json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {"mcpCapabilities": {"http": true}, "sessionCapabilities": {"resume": {}}}
+        }));
+        let resume = self.expect("session/resume");
+        assert_eq!(resume["params"]["sessionId"], CONVERSATION);
+        assert_eq!(resume["params"]["mcpServers"][0]["name"], MCP_NAME);
+        self.result(&resume, json!({"configOptions": acp_options("low")}));
     }
 
     fn acp_mcp(&mut self) {
@@ -643,11 +657,25 @@ async fn opencode_resume_retries_migration_and_loads_models() {
     let opened = prepare_session(&session).await.unwrap();
     assert_eq!(opened.native_session_id, CONVERSATION);
     assert_eq!(opened.catalog.model.as_deref(), Some("demo/first"));
+    assert_eq!(opened.native_title.as_deref(), Some("Native example"));
+    let history = opened.history.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].prompt, "Show the first example");
+    assert_eq!(history[0].reply, "First example");
+    assert!(prepare_session(&session).await.unwrap().history.is_none());
     let selected = set_session_option(&session, OptionKind::Model, "demo/second".into())
         .await
         .unwrap();
     assert_eq!(selected.catalog.model.as_deref(), Some("demo/second"));
     close_external_agent(id).await;
+}
+
+#[tokio::test]
+async fn acp_resumes_when_only_resume_is_advertised() {
+    let (_directory, _session, resumed) = connection(Provider::Dsh, "dsh-resume", true).await;
+    let opened = resumed.unwrap().details();
+    assert_eq!(opened.native_session_id, CONVERSATION);
+    assert_eq!(opened.catalog.effort.as_deref(), Some("low"));
 }
 
 #[tokio::test]

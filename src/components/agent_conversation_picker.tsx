@@ -1,4 +1,4 @@
-import { Autocomplete, Dialog, DialogContent, DialogTitle, TextField, Typography } from "@mui/material";
+import { Autocomplete, Box, Dialog, DialogContent, DialogTitle, TextField, Typography } from "@mui/material";
 import { useState } from "react";
 import { canQuoteConversationMessage, conversationReference, type ConversationReference } from "../lib/agent_references";
 import { conversationSummaryKind, summaryTitleWithoutCourse } from "../lib/agent_summaries";
@@ -46,10 +46,10 @@ export default function AgentConversationPicker({ initialQuery, conversations, c
         renderOption={(props, { title, courseName, conversation }) => {
           const { key, ...optionProps } = props;
           return <li key={key} {...optionProps}>
-            <div><Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>{title}</Typography>
-              <Typography variant="caption" color="text.secondary">
+            <Box sx={{ minWidth: 0 }}><Typography variant="body2" noWrap title={title}>{title}</Typography>
+              <Typography variant="caption" color="text.secondary" display="block" noWrap>
                 {[courseName, conversation.updatedAt.slice(0, 10)].filter(Boolean).join(" · ")}
-              </Typography></div>
+              </Typography></Box>
           </li>;
         }} />
     </DialogContent>

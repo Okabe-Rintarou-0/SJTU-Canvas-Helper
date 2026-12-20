@@ -590,18 +590,6 @@ impl Client {
         Ok(session.session_url)
     }
 
-    pub async fn get_file_preview_url(&self, file_id: i64, token: &str) -> Result<String> {
-        let session_url = self.get_file_preview_session_url(file_id, token).await?;
-        // Resolve the Canvas login and preview redirects here. The final viewer
-        // URL can be embedded without third-party Canvas cookies in the webview.
-        // Do not forward the API bearer token to the external document service.
-        let response = self
-            .get_request(&session_url, None::<&str>)
-            .await?
-            .error_for_status()?;
-        Ok(response.url().as_str().to_owned())
-    }
-
     pub async fn list_course_images(&self, course_id: i64, token: &str) -> Result<Vec<File>> {
         let url = format!(
             "{}/api/v1/courses/{}/files?content_types[]=image",
@@ -1563,9 +1551,8 @@ mod mock_tests {
     }
 
     #[tokio::test]
-    async fn test_get_file_preview_url_resolves_session_without_forwarding_token() {
+    async fn test_get_file_preview_session_url_returns_the_browser_session() {
         let server = MockServer::start();
-        let viewer = MockServer::start();
         let token = "test_token_12345";
         let file_id = 42i64;
         let preview_path = "/courses/7/files/42/file_preview?annotate&verifier=test-verifier";
@@ -1603,39 +1590,19 @@ mod mock_tests {
                 .json_body(json!({ "session_url": expected_session_url }));
         });
         let web_session_mock = server.mock(|when, then| {
-            when.method(GET).path("/opaque-preview-session").matches(|request| {
-                !request.headers.as_ref().unwrap().iter()
-                    .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-            });
-            then.status(302)
-                .header("Set-Cookie", "preview_session=accepted; Path=/")
-                .header("Location", "/authenticated-preview");
-        });
-        let preview_mock = server.mock(|when, then| {
-            when.method(GET).path("/authenticated-preview")
-                .header("Cookie", "preview_session=accepted");
-            then.status(302).header("Location", viewer.url("/document?signed=preview"));
-        });
-        let viewer_mock = viewer.mock(|when, then| {
-            when.method(GET).path("/document").query_param("signed", "preview")
-                .matches(|request| {
-                    !request.headers.as_ref().unwrap().iter()
-                        .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-                });
-            then.status(200).body("<html>Online document</html>");
+            when.method(GET).path("/opaque-preview-session");
+            then.status(200);
         });
         let client = create_test_client(&server.base_url());
         let preview_url = client
-            .get_file_preview_url(file_id, token)
+            .get_file_preview_session_url(file_id, token)
             .await
             .unwrap();
 
-        assert_eq!(preview_url, viewer.url("/document?signed=preview"));
+        assert_eq!(preview_url, expected_session_url);
         file_mock.assert();
         session_mock.assert();
-        web_session_mock.assert();
-        preview_mock.assert();
-        viewer_mock.assert();
+        web_session_mock.assert_hits(0);
     }
 
     #[tokio::test]

@@ -343,12 +343,6 @@ fn allow_preview_navigation(url: &tauri::Url, app_url: &tauri::Url) -> bool {
     matches!(url.scheme(), "https" | "http") && url.origin() != app_url.origin()
 }
 
-fn canvas_preview_links_plugin<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
-    tauri::plugin::Builder::<R, ()>::new("canvas-preview-links")
-        .js_init_script_on_all_frames(format!("({PREVIEW_LINK_SCRIPT})(false);"))
-        .build()
-}
-
 fn open_preview_url<R: Runtime>(
     app: &tauri::AppHandle<R>,
     url: &str,
@@ -385,11 +379,6 @@ fn is_loaded_preview_page(event: tauri::webview::PageLoadEvent, url: &tauri::Url
 }
 
 #[tauri::command]
-async fn get_file_preview_url(file_id: i64) -> Result<String> {
-    APP.get_file_preview_url(file_id).await
-}
-
-#[tauri::command]
 async fn open_file_preview_window(
     webview: Webview,
     file_id: i64,
@@ -419,7 +408,7 @@ fn create_file_preview_window<R: Runtime>(
         .inner_size(1280.0, 820.0)
         .min_inner_size(720.0, 480.0)
         .center()
-        .initialization_script_for_all_frames(format!("({PREVIEW_LINK_SCRIPT})(true);"))
+        .initialization_script_for_all_frames(format!("({PREVIEW_LINK_SCRIPT})();"))
         .on_new_window(move |url, _| {
             handle_preview_popup(&browser, &url, &app_url, None, |url| {
                 open_preview_url(&browser, url)
@@ -469,7 +458,7 @@ async fn mount_embedded_file_preview<R: Runtime>(
         tauri::WebviewUrl::External(url),
     )
     .focused(false)
-    .initialization_script_for_all_frames(format!("({PREVIEW_LINK_SCRIPT})(true);"))
+    .initialization_script_for_all_frames(format!("({PREVIEW_LINK_SCRIPT})();"))
     .initialization_script_for_all_frames(format!(
         "({PREVIEW_FULLSCREEN_SCRIPT})({PREVIEW_EXPAND_URL:?});"
     ))
@@ -552,19 +541,13 @@ mod embedded_preview_tests {
     use super::*;
     use tauri::{
         Listener, WebviewUrl, WebviewWindowBuilder,
-        plugin::Plugin,
         test,
         webview::{NewWindowResponse, PageLoadEvent},
     };
 
     #[test]
     fn standalone_preview_uses_the_canvas_session_in_a_separate_window() {
-        let plugin = canvas_preview_links_plugin::<test::MockRuntime>();
-        let script = plugin.initialization_script_2().unwrap();
-        assert!(!script.for_main_frame_only);
-
         let app = test::mock_builder()
-            .plugin(plugin)
             .build(test::mock_context(test::noop_assets()))
             .unwrap();
         let owner = WebviewWindowBuilder::new(&app, "main", WebviewUrl::default())
@@ -839,13 +822,14 @@ async fn chat(prompt: String) -> Result<String> {
 
 #[tauri::command]
 async fn canvas_agent_chat(
+    request_id: String,
     messages: Vec<LLMChatMessage>,
     model_profile: Option<String>,
     history_access: Option<canvas_agent::conversation_history::HistoryAccess>,
     recording_topic_keys: Option<Vec<String>>,
     on_event: tauri::ipc::Channel<external_agent::Event>,
 ) -> Result<canvas_agent::ChatReply> {
-    canvas_agent::chat(&messages, model_profile.as_deref(), history_access, recording_topic_keys, on_event).await
+    canvas_agent::chat(&request_id, &messages, model_profile.as_deref(), history_access, recording_topic_keys, on_event).await
 }
 
 #[tauri::command]
@@ -1679,7 +1663,6 @@ async fn main() -> Result<()> {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_process::init())
-        .plugin(canvas_preview_links_plugin())
         .invoke_handler(tauri::generate_handler![
             app_data,
             read_log_content,
@@ -1706,7 +1689,6 @@ async fn main() -> Result<()> {
             resize_embedded_file_preview,
             close_embedded_file_preview,
             open_file_preview_window,
-            get_file_preview_url,
             list_course_images,
             list_course_members,
             list_course_users,
@@ -1834,6 +1816,8 @@ async fn main() -> Result<()> {
             // LLM
             chat,
             canvas_agent_chat,
+            canvas_agent::interaction::resolve_agent_interaction,
+            canvas_agent::stop_canvas_agent,
             agent_reference::list_agent_references,
             agent_reference::get_agent_reference_file,
             agent_reference::get_agent_reference_video,
@@ -1842,6 +1826,7 @@ async fn main() -> Result<()> {
             external_agent::start_external_agent,
             external_agent::prepare_external_agent,
             external_agent::set_external_agent_option,
+            external_agent::set_external_agent_title,
             external_agent::prompt_external_agent,
             external_agent::stop_external_agent,
             external_agent::close_external_agent,

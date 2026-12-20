@@ -469,12 +469,22 @@ impl App {
         expected_account: String,
         request: DataRequest,
     ) -> Result<Value, String> {
+        let clear_transcripts = matches!(&request, DataRequest::Clear { category: Category::History, collection } if collection.as_deref().is_none_or(|name| name == "video-transcripts"));
+        // Prevent new Agent transcription jobs from starting while clearing their results.
+        let _agent_account = if clear_transcripts {
+            Some(crate::external_agent::ACCOUNT_CHANGE.write().await)
+        } else {
+            None
+        };
         // Hold the account read lock until IO completes. A queued write from the old
         // frontend cannot land in a newly selected account.
         let account = self.current_account.read().await;
         let current = serde_json::to_value(&*account).map_err(|e| e.to_string())?;
         if current.as_str() != Some(&expected_account) {
             return Err("账号已切换，请重新打开当前页面".into());
+        }
+        if clear_transcripts {
+            self.agent_transcriptions.cancel_all().await;
         }
         let config = PathBuf::from(Self::config_dir().map_err(|e| e.to_string())?);
         if matches!(request, DataRequest::Open) {

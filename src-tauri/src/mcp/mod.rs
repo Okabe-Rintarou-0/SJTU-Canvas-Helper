@@ -27,9 +27,13 @@ use uuid::Uuid;
 use crate::{canvas_agent::activity::ToolActivity, APP};
 use crate::canvas_agent::conversation_history::{self, HistoryAccess};
 use crate::canvas_agent::presentation::{self, TurnTools};
+use crate::canvas_agent::interaction;
 
 mod learning;
 pub(crate) use learning::built_in_tools;
+pub(crate) fn transcription_tool(interactions: crate::canvas_agent::interaction::Interactions) -> Box<dyn rig::tool::ToolDyn> {
+    Box::new(learning::TranscriptionTool(interactions))
+}
 use learning::{VideoListArgs, VideoMaterialArgs};
 
 #[derive(Clone)]
@@ -138,21 +142,25 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Read extracted text from a referenced Canvas PDF or DOCX by its file_id, using course_id when supplied. For an attachment marked module_item, include module_item=true and its course_id. Continue with next_offset until null.",
+        description = "Read extracted text from a referenced Canvas PDF, DOCX, or PPTX by its file_id, using course_id when supplied. PDF text is grouped by physical page; PPTX text and speaker notes are grouped by slide. Optionally select start_page and end_page (inclusive, 1-based). For an attachment marked module_item, include module_item=true and its course_id. Continue with next_offset using identical bounds until null.",
         annotations(read_only_hint = true)
     )]
     async fn read_course_file(
         &self,
-        Parameters(learning::FileTextArgs { file_id, course_id, module_item, offset }): Parameters<learning::FileTextArgs>,
+        Parameters(learning::FileTextArgs { file_id, course_id, module_item, offset, start_page, end_page }): Parameters<learning::FileTextArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         if file_id <= 0 || course_id.is_some_and(|id| id <= 0) {
             return Err(invalid("File and course IDs must be positive"));
         }
+        if start_page == Some(0) || end_page == Some(0) || start_page.zip(end_page).is_some_and(|(start, end)| start > end) {
+            return Err(invalid("Invalid page range"));
+        }
         let (file, contents) = APP.read_reference_file(file_id, course_id, module_item).await.map_err(internal)?;
-        let mut chars = contents.chars().skip(offset);
+        let text = contents.text(start_page, end_page).map_err(internal)?;
+        let mut chars = text.chars().skip(offset);
         let text: String = chars.by_ref().take(8000).collect();
         let next_offset = chars.next().map(|_| offset + text.chars().count());
-        Ok(tool_json(json!({ "file_id": file.id, "display_name": file.display_name, "text": text, "next_offset": next_offset })))
+        Ok(tool_json(json!({ "file_id": file.id, "display_name": file.display_name, "page_count": contents.page_count(), "text": text, "next_offset": next_offset })))
     }
 
     #[tool(
@@ -175,11 +183,11 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Read the best available classroom video subtitles: AI+, locally proofread, then original captions. Optionally pass start_ms and end_ms to read cues overlapping a playback window. If no captions exist, return a saved untimed transcript or report whether transcription is available. Continue with next_offset using the same window. Cite timed cues in milliseconds and never invent timestamps for untimed text.",
+        description = "Read the best available classroom video subtitles: AI+, locally proofread, then original captions. Pass start_ms and end_ms to read a playback window. If no captions exist, return a saved untimed transcript or check transcription status. If a transcription request timed out, check this tool: transcription_status=not_started with authorization_status=interrupted means the approval request ended before authorization; no task started. pending means waiting for approval, declined or cancelled means the user declined or cancelled, and granted means authorization was accepted but no task has started yet. running, completed and failed describe the actual backend task; if failed, report transcription_error. When running, this call waits briefly for completion. Continue with next_offset using the same window. Cite timed cues in milliseconds and never invent timestamps for untimed text.",
         annotations(read_only_hint = true)
     )]
     async fn get_course_video_subtitles(&self, Parameters(args): Parameters<VideoMaterialArgs>) -> Result<CallToolResult, ErrorData> {
-        learning::subtitles(args, false).await
+        learning::subtitles(args, true).await
     }
 
     #[tool(
@@ -201,11 +209,15 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Start SJTU AI transcription only when the user explicitly asks to transcribe or confirms an upload and no captions exist. Sends the recording's extracted audio to the campus transcription service and saves the result. Read further pages with get_course_video_subtitles.",
+        description = "Start SJTU AI transcription in the background if no captions or saved transcript exist. The application asks the user for approval before uploading audio to the campus transcription service. Returns transcription_status=running while the task continues independently. Use get_course_video_subtitles with the same course and recording key to check progress and read results or further pages. If this request times out, check transcription and authorization status with get_course_video_subtitles before reporting or retrying. Do not start the same transcription repeatedly.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn transcribe_course_video(&self, Parameters(args): Parameters<VideoMaterialArgs>) -> Result<CallToolResult, ErrorData> {
-        learning::subtitles(args, true).await
+        let reply = learning::subtitles(args, false).await?;
+        if reply.content.first().and_then(|content| content.as_text()).and_then(|text| serde_json::from_str::<Value>(&text.text).ok()).is_some_and(|result| result["transcription_available"] == true) {
+            return Err(invalid("Starting transcription requires an active Agents conversation to obtain user approval"));
+        }
+        Ok(reply)
     }
 
     #[tool(description = "Get the current user's profile information")]
@@ -460,12 +472,70 @@ impl ServerHandler for McpServer {
     }
 }
 
+#[derive(Clone)]
+struct PublicTools;
+
+impl ServerHandler for PublicTools {
+    fn get_info(&self) -> ServerInfo { McpServer.get_info().with_protocol_version(ProtocolVersion::LATEST) }
+    fn get_tool(&self, name: &str) -> Option<Tool> { McpServer.get_tool(name) }
+    async fn list_tools(&self, request: Option<PaginatedRequestParams>, context: RequestContext<RoleServer>) -> Result<ListToolsResult, ErrorData> {
+        McpServer.list_tools(request, context).await
+    }
+    async fn call_tool(&self, request: CallToolRequestParams, context: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
+        if request.name != "transcribe_course_video" {
+            let _account = crate::external_agent::ACCOUNT_CHANGE.read().await;
+            return McpServer.call_tool(request, context).await;
+        }
+        let args: VideoMaterialArgs = serde_json::from_value(Value::Object(request.arguments.unwrap_or_default())).map_err(invalid)?;
+        let scope = args.course.scope()?;
+        let (title, account, config, authorization) = {
+            let _account = crate::external_agent::ACCOUNT_CHANGE.read().await;
+            let account = crate::app::App::read_account_info().map_err(internal)?.current_account;
+            let config = APP.get_config().await;
+            let existing = APP.agent_recording_subtitles(scope, &args.recording_key, args.offset, false, args.time_window()?).await.map_err(internal)?;
+            if existing["transcription_available"] != true { return Ok(tool_json(existing)); }
+            if !context.peer.supported_elicitation_modes().contains(&rmcp::service::ElicitationMode::Form) {
+                return Err(invalid("This MCP client cannot request user authorization. Start transcription from Agents in the app."));
+            }
+            let authorization = APP.begin_transcription_authorization(scope, &args.recording_key).await
+                .ok_or_else(|| invalid("Transcription authorization or processing is already in progress. Check get_course_video_subtitles."))?;
+            let title = existing["title"].as_str().unwrap_or("课堂录像").to_owned();
+            (title, account, config, authorization)
+        };
+        let schema = ElicitationSchema::builder().required_bool("confirm").build().map_err(invalid)?;
+        let approval = context.peer.create_elicitation(CreateElicitationRequestParams::FormElicitationParams {
+            meta: None, message: format!("是否将「{title}」的录像音频上传至 SJTU AI 校内转录服务？"), requested_schema: schema,
+        });
+        let reply = tokio::select! {
+            biased;
+            _ = context.ct.cancelled() => return Err(invalid("Transcription request cancelled")),
+            reply = approval => reply.map_err(internal)?,
+        };
+        if reply.action == ElicitationAction::Cancel {
+            authorization.resolve("cancel");
+            return Err(invalid("Transcription authorization was cancelled. No transcription was started."));
+        }
+        if reply.action != ElicitationAction::Accept || !reply.content.is_some_and(|content| content["confirm"] == true) {
+            authorization.resolve("decline");
+            return Err(invalid("User declined transcription authorization. No transcription was started."));
+        }
+        authorization.resolve("accept");
+        let _account = crate::external_agent::ACCOUNT_CHANGE.read().await;
+        let current = APP.get_config().await;
+        if context.ct.is_cancelled() || crate::app::App::read_account_info().map_err(internal)?.current_account != account
+            || current.token != config.token || current.ja_auth_cookie != config.ja_auth_cookie || current.account_type != config.account_type {
+            return Err(invalid("Transcription request expired after an account change or cancellation"));
+        }
+        APP.start_agent_transcription(scope, &args.recording_key, args.offset).await.map(tool_json).map_err(internal)
+    }
+}
+
 pub fn start_mcp_server(port: u16) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let ct = CancellationToken::new();
 
         let service = StreamableHttpService::new(
-            || Ok(McpServer),
+            || Ok(PublicTools),
             LocalSessionManager::default().into(),
             StreamableHttpServerConfig::default()
                 .with_sse_keep_alive(Some(std::time::Duration::from_secs(15)))
@@ -515,13 +585,14 @@ impl ServerHandler for AgentTools {
         McpServer.get_info()
             .with_protocol_version(ProtocolVersion::LATEST)
             .with_instructions(format!(
-                "Canvas course, assignment, file, discussion, calendar, submission, syllabus and recording queries. Only call transcribe_course_video if the user explicitly requests transcription or confirms sending audio to the SJTU AI transcription service. {} {}",
+                "Canvas course, assignment, file, discussion, calendar, submission, syllabus and recording queries. When missing subtitles are important, transcribe_course_video obtains the user's authorization before sending audio to the SJTU AI transcription service. Use ask_user for necessary task clarifications. {} {}",
                 crate::agent_reference::INSTRUCTIONS,
                 presentation::INSTRUCTIONS,
             ))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
+        if name == interaction::TOOL_NAME { return Some(interaction::definition()); }
         if name == presentation::METADATA_TOOL {
             return Some(presentation::definition());
         }
@@ -548,6 +619,7 @@ impl ServerHandler for AgentTools {
         result.tools.push(presentation::definition());
         result.tools.push(presentation::recording_topics_definition());
         result.tools.push(conversation_history::definition());
+        result.tools.push(interaction::definition());
         Ok(result)
     }
 
@@ -559,7 +631,8 @@ impl ServerHandler for AgentTools {
         let is_presentation = request.name == presentation::METADATA_TOOL;
         let is_recording_topics = request.name == presentation::RECORDING_TOPICS_TOOL;
         let is_history = request.name == conversation_history::NAME;
-        if !is_presentation && !is_recording_topics && !is_history && !agent_tool_allowed(&request.name) {
+        let is_question = request.name == interaction::TOOL_NAME;
+        if !is_presentation && !is_recording_topics && !is_history && !is_question && !agent_tool_allowed(&request.name) {
             return Err(invalid("This tool is unavailable in an external Agent session"));
         }
         let cancelled = context.ct.clone();
@@ -587,6 +660,25 @@ impl ServerHandler for AgentTools {
                     biased;
                     _ = turn.closed.cancelled() => Err(invalid("This tool requires an active app reply")),
                     result = history.read(&arguments) => result.map(tool_json).map_err(invalid),
+                };
+            }
+            if is_question {
+                let turn = turn.ok_or_else(|| invalid("This tool requires an active app reply"))?;
+                let interactions = turn.interactions.ok_or_else(|| invalid("Interaction is unavailable"))?;
+                return tokio::select! {
+                    biased;
+                    _ = turn.closed.cancelled() => Err(invalid("Agent turn ended")),
+                    result = interactions.ask(input["message"].as_str().unwrap_or_default(), input["requestedSchema"].clone()) => result.map(tool_json).map_err(invalid),
+                };
+            }
+            if name == "transcribe_course_video" {
+                let turn = turn.ok_or_else(|| invalid("Transcription requires an active app reply"))?;
+                let interactions = turn.interactions.ok_or_else(|| invalid("Transcription approval is unavailable"))?;
+                let args = serde_json::from_value(input.clone()).map_err(invalid)?;
+                return tokio::select! {
+                    biased;
+                    _ = turn.closed.cancelled() => Err(invalid("Agent turn ended")),
+                    result = learning::transcription(args, &interactions) => result,
                 };
             }
             let _account = crate::external_agent::ACCOUNT_CHANGE.read().await;
@@ -650,6 +742,7 @@ struct AgentTurn {
     presentation: TurnTools,
     history: Option<HistoryAccess>,
     closed: CancellationToken,
+    interactions: Option<crate::canvas_agent::interaction::Interactions>,
 }
 
 type AgentTurnState = Arc<Mutex<Option<AgentTurn>>>;
@@ -669,8 +762,8 @@ impl AgentMcp {
         self.activity.subscribe()
     }
 
-    pub(crate) fn begin_turn(&self, presentation: TurnTools, history: Option<HistoryAccess>) -> ActiveAgentTurn {
-        *self.turn.lock().expect("active Agent turn") = Some(AgentTurn { presentation, history, closed: self.closed.child_token() });
+    pub(crate) fn begin_turn(&self, presentation: TurnTools, history: Option<HistoryAccess>, interactions: Option<crate::canvas_agent::interaction::Interactions>) -> ActiveAgentTurn {
+        *self.turn.lock().expect("active Agent turn") = Some(AgentTurn { presentation, history, closed: self.closed.child_token(), interactions });
         ActiveAgentTurn(self.turn.clone())
     }
 }
@@ -791,6 +884,20 @@ mod tests {
         assert_eq!(tools.iter().find(|tool| tool["name"] == "transcribe_course_video").unwrap()["annotations"]["readOnlyHint"], false);
         assert_eq!(schema(presentation::METADATA_TOOL).unwrap()["additionalProperties"], false);
         assert_eq!(schema(conversation_history::NAME).unwrap()["required"], json!(["ref_id"]));
+        assert_eq!(schema(interaction::TOOL_NAME).unwrap()["required"], json!(["message", "requestedSchema"]));
+        let question = || post_session().json(&json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": interaction::TOOL_NAME, "arguments": {
+                "message": "How many examples?", "requestedSchema": {
+                    "type": "object", "properties": {"count": {"type": "integer", "minimum": 1, "maximum": 5}},
+                    "required": ["count"]
+                }
+            }},
+        }));
+        let transcribe = || post_session().json(&json!({
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": {"name": "transcribe_course_video", "arguments": {"course_id": 1, "recording_key":"example"}},
+        }));
         let read_history = || post_session().json(&json!({
             "jsonrpc": "2.0", "id": 6, "method": "tools/call",
             "params": {"name": conversation_history::NAME, "arguments": {"ref_id": "unattached"}},
@@ -803,21 +910,56 @@ mod tests {
         }));
         let inactive = suggest_title().send().await.unwrap().text().await.unwrap();
         assert!(inactive.contains("This tool requires an active app reply"));
+        let inactive = question().send().await.unwrap().text().await.unwrap();
+        assert!(inactive.contains("This tool requires an active app reply"));
+        let inactive = transcribe().send().await.unwrap().text().await.unwrap();
+        assert!(inactive.contains("Transcription requires an active app reply"));
         let turn = TurnTools::default();
         let access = serde_json::from_value(json!({"account": "unused", "references": [{
             "refId": "attached", "collection": "canvas-agent", "key": "source", "throughMessageId": "last",
         }]})).unwrap();
-        let active = server.begin_turn(turn.clone(), Some(access));
+        let active = server.begin_turn(turn.clone(), Some(access), None);
         let attached = suggest_title().send().await.unwrap().text().await.unwrap();
         assert!(attached.contains("Proposal received for this reply."));
         assert_eq!(serde_json::to_value(turn.artifacts()).unwrap()["update"]["title"], "Demo");
         let denied = read_history().send().await.unwrap().text().await.unwrap();
         assert!(denied.contains("Use a ref_id from a conversation explicitly attached by the user"));
+        let unavailable = question().send().await.unwrap().text().await.unwrap();
+        assert!(unavailable.contains("Interaction is unavailable"));
+        let unavailable = transcribe().send().await.unwrap().text().await.unwrap();
+        assert!(unavailable.contains("Transcription approval is unavailable"));
         drop(active);
         let inactive = suggest_title().send().await.unwrap().text().await.unwrap();
         assert!(inactive.contains("This tool requires an active app reply"));
         let inactive = read_history().send().await.unwrap().text().await.unwrap();
         assert!(inactive.contains("This tool requires an active app reply"));
+
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let events = tauri::ipc::Channel::new(move |body| {
+            events_tx.send(body.deserialize().unwrap()).unwrap();
+            Ok(())
+        });
+        let interactions = interaction::Interactions::new(events, CancellationToken::new());
+        let active = server.begin_turn(TurnTools::default(), None, Some(interactions));
+        let (reply, ()) = tokio::join!(async {
+            question().send().await.unwrap().text().await.unwrap()
+        }, async {
+            let request = tokio::time::timeout(std::time::Duration::from_secs(5), events_rx.recv()).await.unwrap().unwrap();
+            assert_eq!(request["message"], "How many examples?");
+            assert_eq!(request["approval"], false);
+            let id = request["id"].as_str().unwrap().to_owned();
+            assert!(interaction::resolve_agent_interaction(id.clone(), "accept".into(), Some(json!({"count":6}))).is_err());
+            interaction::resolve_agent_interaction(id, "accept".into(), Some(json!({"count":3}))).unwrap();
+        });
+        let response = reply.lines().filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .find(|message| message["id"] == 7).unwrap();
+        let answer: Value = serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(answer, json!({"action":"accept", "content":{"count":3}}));
+        let closed = events_rx.recv().await.unwrap();
+        assert_eq!(closed["type"], "interaction_closed");
+        assert_eq!(closed["response"], answer);
+        drop(active);
 
         let mut activity = server.subscribe();
         post_session()

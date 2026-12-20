@@ -1,5 +1,4 @@
 import { invoke } from "@tauri-apps/api/core";
-import { open as openExternal } from "@tauri-apps/plugin-shell";
 import DocViewer, { type IDocument } from "@cyntler/react-doc-viewer";
 import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
 import FullscreenExitRoundedIcon from "@mui/icons-material/FullscreenExitRounded";
@@ -22,10 +21,13 @@ import {
   Typography,
 } from "@mui/material";
 import { alpha, useTheme } from "@mui/material/styles";
-import { CSSProperties, ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { CSSProperties, ReactNode, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useInRouterContext, useNavigate } from "react-router-dom";
 
 import { File } from "../lib/model";
 import { useWebviewEvent } from "../lib/events";
+import { pdfExcerptPageLabel, type PdfExcerpt, type PdfExcerptReference } from "../lib/agent_references";
+import { canvasAgentSession } from "../lib/canvas_agent_session";
 import { configStore } from "../lib/store";
 import {
   canConvertFileToPdf,
@@ -36,6 +38,7 @@ import type { FileOutputFormat } from "../lib/file_conversion";
 import type { Course } from "../lib/model";
 import { getFileType, renderFileNameIcon } from "../lib/utils";
 import { PreviewErrorContext } from "./preview_error";
+import { FilePreviewContext, PdfQuestionContext, type AskAboutPdf, type FilePageRequest, type FilePreviewPreparation } from "./preview_pdf_question";
 import {
   archivePreviewType,
   createPreviewBlobUrl,
@@ -218,43 +221,59 @@ interface PreviewModalProps {
   footer?: ReactNode;
   bodyStyle?: CSSProperties;
   syncedSource?: SyncedPreviewSource;
+  referenceLoadMs?: number;
+  pageRequest?: FilePageRequest;
+  pdfSource?: PdfExcerptReference["file"];
+  onAskAboutPdf?: AskAboutPdf;
 }
 
 export default function PreviewModal(props: PreviewModalProps) {
   const key = JSON.stringify(props.files.map(({ id, display_name, url }) => [id, display_name, url]));
-  return <PreviewDialog key={key} {...props} />;
+  return <PreviewEntryPoint key={key} {...props} />;
 }
 
-export function FilePreviewContent({ files, bodyStyle, active = true }: { files: File[]; bodyStyle?: CSSProperties; active?: boolean }) {
+export function FilePreviewContent({ active = true, ...props }: Omit<PreviewModalProps, "open"> & { active?: boolean }) {
+  const { files } = props;
   const key = JSON.stringify(files.map(({ id, display_name, url }) => [id, display_name, url]));
-  return <PreviewDialog key={key} compact open={active} files={files} bodyStyle={bodyStyle} />;
+  return <PreviewEntryPoint key={key} {...props} compact open={active} />;
 }
 
-function isPreviewFrame(source: Window | null, preview: Window): boolean {
-  // The document service can put the actual viewer in a nested cross-origin frame.
-  while (source && source !== window && source.parent !== source) {
-    if (source === preview) return true;
-    source = source.parent;
-  }
-  return false;
+type PreviewDialogProps = PreviewModalProps & { compact?: boolean };
+
+function PreviewEntryPoint(props: PreviewDialogProps) {
+  const pdfQuestion = useContext(PdfQuestionContext);
+  const inRouter = useInRouterContext();
+  if (inRouter && !props.onAskAboutPdf && !pdfQuestion) return <RoutedPreview {...props} />;
+  return <PreviewDialog {...props} />;
 }
 
-function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodyStyle, syncedSource, compact = false }: PreviewModalProps & { compact?: boolean }) {
+function RoutedPreview(props: PreviewDialogProps) {
+  const navigate = useNavigate();
+  return <PreviewDialog {...props} onAskAboutPdf={async (reference) => {
+    if (!await canvasAgentSession.openReferenceDraft(reference)) return false;
+    navigate("/agent", { state: { focusAgentComposer: true } });
+    return true;
+  }} />;
+}
+
+function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodyStyle, syncedSource, pageRequest, referenceLoadMs,
+  pdfSource, onAskAboutPdf, compact = false }: PreviewDialogProps) {
   const theme = useTheme();
+  const pdfQuestion = useContext(PdfQuestionContext);
+  const ask = onAskAboutPdf ?? pdfQuestion?.ask;
   const primaryFile = files[0];
   const preferredMode = useSyncExternalStore(configStore.subscribe, () => configStore.getState().config.data?.file_preview_mode);
-  const onlineFile = files.length === 1 && isCanvasPreview(primaryFile) ? primaryFile : undefined;
+  const onlineFile = !compact && files.length === 1 && isCanvasPreview(primaryFile) ? primaryFile : undefined;
   const [windowError, setWindowError] = useState("");
   const [canvasSlot, setCanvasSlot] = useState<HTMLDivElement | null>(null);
-  const canvasFrame = useRef<HTMLIFrameElement>(null);
   const [recovery, setRecovery] = useState<{ attempt: PreviewAttempt; message: string }>();
   const canvasMount = useRef<ReturnType<typeof mountCanvasPreview>>();
   const closing = useRef<Promise<void>>();
   const [attempt, setAttempt] = useState<PreviewAttempt>(() => ({
-    mode: onlineFile && (preferredMode === "canvas" || preferredMode === undefined && /\.doc$/i.test(onlineFile.display_name)) ? "canvas" : "local",
+    mode: !pdfSource && !pageRequest && onlineFile && (preferredMode === "canvas" || preferredMode === undefined && /\.doc$/i.test(onlineFile.display_name)) ? "canvas" : "local",
     failed: [],
   }));
-  const [loaded, setLoaded] = useState<{ attempt: PreviewAttempt; docs: IDocument[]; canvasUrl?: string; fromDisk?: boolean }>();
+  const [loaded, setLoaded] = useState<{ attempt: PreviewAttempt; docs: IDocument[]; preparation?: FilePreviewPreparation }>();
   const [expandedAttempt, setExpandedAttempt] = useState<PreviewAttempt>();
   const ready = loaded?.attempt === attempt;
   const showCanvas = attempt.mode === "canvas" && !attempt.exhausted;
@@ -278,46 +297,33 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
   }, [onlineFile, preferredMode]);
   const failLocal = useCallback(() => fail("local"), [fail]);
   const renderers = useMemo(() => createPreviewRenderers(BasicRenderers, failLocal), [failLocal]);
+  const pageRequestKey = pageRequest?.key;
+  useEffect(() => {
+    if (pageRequestKey === undefined) return;
+    setAttempt((current) => current.mode === "local" ? current
+      : { mode: "local", failed: current.failed.filter((mode) => mode !== "local") });
+  }, [pageRequestKey]);
+
+  const askAboutSelection = ask && (async (excerpt: PdfExcerpt, document: Pick<IDocument, "uri" | "fileName">) => {
+    const source = files[docs?.findIndex(({ uri, fileName }) => uri === document.uri && fileName === document.fileName) ?? -1];
+    const name = source?.display_name ?? document.fileName ?? "PDF";
+    const courseId = pdfQuestion?.courseId ?? null;
+    const file = source && (pdfSource ?? (source.id > 0 && !source.external_type ? { courseId, fileId: source.id }
+      : source.id > 0 && source.external_type === "File" && courseId !== null
+        ? { courseId, fileId: source.id, moduleItem: true } : undefined));
+    if (!await ask({ id: `pdf:${crypto.randomUUID()}`, label: `${name} · ${pdfExcerptPageLabel(excerpt)}`,
+      kind: "pdfExcerpt", ...excerpt, file })) return false;
+    handleCancelPreview?.();
+    return true;
+  });
 
   useWebviewEvent("canvas-preview-expand", (previewId) => {
     if (canvasMount.current?.previewId === previewId) setExpandedAttempt(attempt);
-  }, open && showCanvas && !compact);
+  }, open && showCanvas);
 
   useEffect(() => {
-    if (!open || !showCanvas || !onlineFile) return;
+    if (!open || !showCanvas || !onlineFile || !canvasSlot) return;
     let active = true;
-    if (compact) {
-      const onPreviewMessage = (event: MessageEvent) => {
-        const preview = canvasFrame.current?.contentWindow;
-        const source = event.source as Window | null;
-        if (!preview || !source || !/^https?:\/\//.test(event.origin) ||
-            !isPreviewFrame(source, preview)) return;
-
-        if (event.data?.type === "canvas-preview-links:ready") {
-          source.postMessage({ type: "canvas-preview-links:enable" }, event.origin);
-        } else if (event.data?.type === "canvas-preview-links:open" &&
-                   navigator.userActivation?.isActive && typeof event.data.url === "string") {
-          let url: URL;
-          try {
-            url = new URL(event.data.url);
-          } catch {
-            return;
-          }
-          if (/^https?:$/.test(url.protocol) && url.origin !== window.location.origin) {
-            void openExternal(url.href).catch((error) => console.warn("Could not open Canvas preview link", error));
-          }
-        }
-      };
-      window.addEventListener("message", onPreviewMessage);
-      void invoke<string>("get_file_preview_url", { fileId: onlineFile.id }).then((canvasUrl) => {
-        if (active) setLoaded({ attempt, docs: [], canvasUrl });
-      }).catch(() => { if (active) fail("canvas"); });
-      return () => {
-        active = false;
-        window.removeEventListener("message", onPreviewMessage);
-      };
-    }
-    if (!canvasSlot) return;
     const canvas = mountCanvasPreview(onlineFile, canvasSlot, closing.current);
     canvasMount.current = canvas;
     void canvas.ready.then(() => {
@@ -328,14 +334,14 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
       canvasMount.current = undefined;
       closing.current = canvas.close();
     };
-  }, [open, showCanvas, onlineFile, canvasSlot, attempt, fail, compact]);
+  }, [open, showCanvas, onlineFile, canvasSlot, attempt, fail]);
 
   useLayoutEffect(() => {
     canvasMount.current?.resize();
   }, [expanded, recoveryMessage, windowError]);
 
   useEffect(() => {
-    if (!open || !showCanvas || !ready || compact) return;
+    if (!open || !showCanvas || !ready) return;
     let inactiveAt: number | undefined;
     const inactive = () => { inactiveAt ??= Date.now(); };
     const resume = () => {
@@ -358,18 +364,25 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
       window.removeEventListener("focus", resume);
       window.removeEventListener("online", online);
     };
-  }, [open, showCanvas, ready, attempt, compact]);
+  }, [open, showCanvas, ready, attempt]);
 
   useEffect(() => {
     if (!open || !files.length || attempt.mode !== "local" || attempt.exhausted) return;
     const controller = new AbortController();
     const objectUrls: string[] = [];
     void (async () => {
-      const cached = files.length === 1 && syncedSource
-        ? await readSyncedDocument(files[0], syncedSource, controller.signal, objectUrls)
+      const started = performance.now();
+      const lookup = files.length === 1 && syncedSource;
+      const cached = lookup
+        ? await readSyncedDocument(files[0], lookup, controller.signal, objectUrls)
         : undefined;
+      const cacheLookupMs = lookup ? performance.now() - started : undefined;
       const docs = cached ? [cached] : await Promise.all(files.map((file) => resolveLocalDocument(file, controller.signal, objectUrls)));
-      if (!controller.signal.aborted) setLoaded({ attempt, docs, fromDisk: Boolean(cached) });
+      if (!controller.signal.aborted) setLoaded({ attempt, docs, preparation: {
+        prepareMs: performance.now() - started, cacheLookupMs, fromDisk: Boolean(cached), referenceMs: referenceLoadMs,
+        remoteSize: !cached && files.length === 1 && primaryFile.id > 0 && !primaryFile.external_type &&
+          /^https?:\/\//i.test(primaryFile.url) ? primaryFile.size : undefined,
+      } });
     })()
       .catch((error: unknown) => {
         if (!controller.signal.aborted) {
@@ -380,7 +393,7 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
       controller.abort();
       objectUrls.forEach((url) => revokePreviewBlobUrl(url));
     };
-  }, [open, files, attempt, fail, syncedSource]);
+  }, [open, files, attempt, fail, syncedSource, primaryFile, referenceLoadMs]);
 
   const switchMode = (mode: PreviewMode) => {
     setWindowError("");
@@ -396,13 +409,26 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
   };
   const expandLabel = expanded ? "还原预览大小" : "在窗口内展开预览";
 
+  const modePicker = onlineFile && (
+    <ToggleButtonGroup exclusive size="small" value={attempt.mode} aria-label="预览方式"
+      onChange={(_, mode: PreviewMode | null) => { if (mode) switchMode(mode); }}
+      sx={{ flexShrink: 0, "& .MuiToggleButton-root": { px: 1, py: 0.35, whiteSpace: "nowrap" } }}>
+      <ToggleButton value="local">内置预览</ToggleButton>
+      <ToggleButton value="canvas">Canvas 预览</ToggleButton>
+    </ToggleButtonGroup>
+  );
+
   const viewerConfig = useMemo(() => ({
     header: { disableHeader: files.length === 1, disableFileName: true, retainURLParams: true },
     noRenderer: { overrideComponent: PreviewUnavailable },
   }), [files.length]);
+  const viewerBodyStyle = compact ? undefined : bodyStyle;
+  // DocViewer remounts its internal renderer on prop changes. Keep the document
+  // and its worker alive when only the cited page or PDF selection context changes.
+  const viewerStyle = useMemo(() => ({ flex: 1, minHeight: 0, backgroundColor: "transparent", ...viewerBodyStyle }), [viewerBodyStyle]);
 
   const content = <>
-    {showCanvas && !compact && <Box ref={setCanvasSlot} aria-label="Canvas 在线预览" sx={{ position: "absolute", inset: "12px", pointerEvents: "none" }} />}
+    {showCanvas && <Box ref={setCanvasSlot} aria-label="Canvas 在线预览" sx={{ position: "absolute", inset: "12px", pointerEvents: "none" }} />}
     {attempt.exhausted ? (
       <PreviewUnavailable
         fileName={primaryFile?.display_name ?? ""}
@@ -418,26 +444,28 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
             ? "正在连接 Canvas 在线预览…"
             : primaryFile && /\.ppt$/i.test(primaryFile.display_name)
               ? "正在将旧版 PowerPoint 转换为 PDF…"
-              : "正在准备预览…"}
+              : files.length === 1 && syncedSource
+                ? "正在查找本地缓存…"
+                : "正在准备预览…"}
         </Typography>
       </Stack>
-    ) : open && showCanvas && compact && loaded?.canvasUrl ? (
-      <Box component="iframe" title={`Canvas 在线预览：${onlineFile?.display_name ?? ""}`}
-        ref={canvasFrame} src={loaded.canvasUrl} allow="fullscreen 'none'" referrerPolicy="no-referrer"
-        sx={{ flex: 1, minHeight: 0, width: "100%", border: 0 }} />
     ) : docs?.length ? (
       <PreviewErrorContext.Provider value={failLocal}>
-        <DocViewer
-          style={{ flex: 1, minHeight: 0, backgroundColor: "transparent", ...(compact ? {} : bodyStyle) }}
-          config={viewerConfig}
-          pluginRenderers={renderers}
-          documents={docs}
-        />
+        <FilePreviewContext.Provider value={{ pageRequest, ask: askAboutSelection, preparation: loaded?.preparation }}>
+          <DocViewer
+            style={viewerStyle}
+            config={viewerConfig}
+            pluginRenderers={renderers}
+            documents={docs}
+          />
+        </FilePreviewContext.Provider>
       </PreviewErrorContext.Provider>
     ) : null}
   </>;
 
-  if (compact) return <Box style={bodyStyle} sx={{ display: "flex", flexDirection: "column", minHeight: 0, overflow: "hidden" }}>{content}</Box>;
+  if (compact) return <Box style={bodyStyle} sx={{ display: "flex", flexDirection: "column", minHeight: 0, overflow: "hidden" }}>
+    {content}
+  </Box>;
 
   return (
     <Dialog
@@ -475,15 +503,8 @@ function PreviewDialog({ open, files, handleCancelPreview, title, footer, bodySt
             {title || (files.length === 1 ? primaryFile.display_name : "文件预览")}
           </Typography>
           {files.length > 1 && <Chip size="small" variant="outlined" label={`${files.length} 个文件`} />}
-          {ready && loaded.fromDisk && <Chip size="small" variant="outlined" label="本地缓存" />}
-          {onlineFile && (
-            <ToggleButtonGroup exclusive size="small" value={attempt.mode} aria-label="预览方式"
-              onChange={(_, mode: PreviewMode | null) => { if (mode) switchMode(mode); }}
-              sx={{ flexShrink: 0, "& .MuiToggleButton-root": { px: 1, py: 0.35, whiteSpace: "nowrap" } }}>
-              <ToggleButton value="local">内置预览</ToggleButton>
-              <ToggleButton value="canvas">Canvas 预览</ToggleButton>
-            </ToggleButtonGroup>
-          )}
+          {ready && loaded.preparation?.fromDisk && <Chip size="small" variant="outlined" label="本地缓存" />}
+          {modePicker}
           {onlineFile && attempt.mode === "canvas" && (
             <>
               {ready && showCanvas && (

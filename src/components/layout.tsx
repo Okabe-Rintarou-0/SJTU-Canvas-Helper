@@ -44,6 +44,7 @@ import {
 import { alpha, useTheme } from "@mui/material/styles";
 import { useAppMessage } from "../lib/message";
 import { lazy, Suspense, useEffect, useId, useState, type PropsWithChildren } from "react";
+import { MobileHeaderActionContext } from "./agent_dock_context";
 import { Link, useLocation } from "react-router-dom";
 
 import { useConfigSelector } from "../lib/hooks";
@@ -169,6 +170,7 @@ export function AppShell({ children }: PropsWithChildren) {
   const [showChangeLog, setShowChangeLog] = useState(false);
   const [showLogModal, setShowLogModal] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [mobileHeaderAction, setMobileHeaderAction] = useState<HTMLDivElement | null>(null);
   const [collapsed, setCollapsed] = useState(() => {
     try { return localStorage.getItem(collapsedSidebarKey) === "true"; }
     catch { return false; }
@@ -426,18 +428,20 @@ export function AppShell({ children }: PropsWithChildren) {
         }}
       >
         {!isDesktop ? (
-          <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 1.5, flexShrink: 0 }}>
-            <IconButton aria-label="打开导航" onClick={() => setMobileOpen(true)}>
+          <Box sx={{ display: "grid", gridTemplateColumns: "1fr auto 1fr", alignItems: "center", mb: 1.5, flexShrink: 0 }}>
+            <Box><IconButton aria-label="打开导航" onClick={() => setMobileOpen(true)}>
               <MenuRoundedIcon />
-            </IconButton>
+            </IconButton></Box>
             <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>
               {currentTitle}
             </Typography>
-            <Box sx={{ width: 40 }} />
-          </Stack>
+            <Box ref={setMobileHeaderAction} sx={{ display: "flex", justifyContent: "flex-end", minWidth: 0 }} />
+          </Box>
         ) : null}
 
-        {children}
+        <MobileHeaderActionContext.Provider value={isDesktop ? null : mobileHeaderAction}>
+          {children}
+        </MobileHeaderActionContext.Provider>
       </Box>
 
       <ChangeLogModal

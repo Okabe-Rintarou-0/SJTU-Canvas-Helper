@@ -14,6 +14,7 @@ use std::{
 
 mod agent;
 pub(crate) use agent::VideoCourseScope;
+pub(super) use agent::AgentTranscriptions;
 
 fn preferred_subtitles(
     sub: crate::model::CanvasVideoSubTitleResponseBody,
@@ -617,6 +618,7 @@ impl App {
     async fn recording_transcript(
         &self,
         request: &RecordingRequest,
+        cancellation: &CancellationToken,
         on_status: &(dyn Fn(String) + Send + Sync),
     ) -> Result<(String, Vec<String>)> {
         let account = self.video_data_account().await?;
@@ -624,35 +626,37 @@ impl App {
             on_status("已读取本地保存的音视频转录".into());
             return Ok((text, Vec::new()));
         }
-        // Camera angles share the same audio. Resolve only until one usable
-        // angle is found, then extract it once; do not retry entire other angles.
-        let mut audio_url = None;
-        let mut errors = Vec::new();
-        for candidate in &request.candidates {
-            match self
-                .get_video_play_info(candidate.source, &candidate.video_id)
-                .await
-            {
-                Ok(info) => {
-                    audio_url = first_audio_url(&info);
-                    if audio_url.is_some() {
-                        break;
+        let transcribe = async {
+            // Camera angles share the same audio. Resolve only until one usable
+            // angle is found, then extract it once; do not retry entire other angles.
+            let mut audio_url = None;
+            let mut errors = Vec::new();
+            for candidate in &request.candidates {
+                match self.get_video_play_info(candidate.source, &candidate.video_id).await {
+                    Ok(info) => {
+                        audio_url = first_audio_url(&info);
+                        if audio_url.is_some() {
+                            break;
+                        }
                     }
+                    Err(error) => errors.push(error.to_string()),
                 }
-                Err(error) => errors.push(error.to_string()),
             }
-        }
-        let audio_url = audio_url.ok_or_else(|| {
-            failure(if errors.is_empty() {
-                "播放信息未返回可用媒体地址，请刷新录像后重试".into()
-            } else {
-                format!("读取录像播放信息失败：{}", errors.join("；"))
-            })
-        })?;
-        let text = self
-            .client
-            .transcribe_recording_audio(&request.key, &audio_url, on_status)
-            .await?;
+            let audio_url = audio_url.ok_or_else(|| {
+                failure(if errors.is_empty() {
+                    "播放信息未返回可用媒体地址，请刷新录像后重试".into()
+                } else {
+                    format!("读取录像播放信息失败：{}", errors.join("；"))
+                })
+            })?;
+            self.client.transcribe_recording_audio(&request.key, &audio_url, on_status).await
+        };
+        let text = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(failure("转录任务已取消")),
+            result = transcribe => result?,
+        };
+        // Complete any started disk write before a caller can clear data or change accounts.
         let warnings = self
             .save_video_transcript(&account, request, text.clone())
             .await
@@ -1442,6 +1446,7 @@ mod tests {
             handle: Default::default(),
             mcp_handle: Default::default(),
             cache: Default::default(),
+            agent_transcriptions: Default::default(),
         }
     }
 

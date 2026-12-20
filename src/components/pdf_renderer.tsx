@@ -16,6 +16,8 @@ import pdfWorkerSrc from "pdfjs-dist/build/pdf.worker.min.js?url";
 import "react-pdf/dist/Page/AnnotationLayer.css";
 import "react-pdf/dist/Page/TextLayer.css";
 import { PreviewErrorContext } from "./preview_error";
+import { FilePreviewContext } from "./preview_pdf_question";
+import PdfSelectionAction from "./pdf_selection_action";
 import RendererShell from "./renderer_shell";
 import { getPdfAnchoredTop, getPdfPageLayout, getPdfPageWindow } from "../lib/pdf_page_window";
 
@@ -49,6 +51,8 @@ function PdfViewer({ currentDocument, fileData }: {
         [fileData]
     );
     const onError = useContext(PreviewErrorContext);
+    const pdfPreview = useContext(FilePreviewContext);
+    const askAboutPdf = pdfPreview?.ask;
     const [loadError, setLoadError] = useState<string | null>(null);
     const handleLoadError = (error: Error) => {
         setLoadError(error.message);
@@ -216,6 +220,11 @@ function PdfViewer({ currentDocument, fileData }: {
         // Keep only the latest valid target, scoped to this keyed document viewer.
         pendingPageRef.current = scrollToPage(pageIndex) ? null : pageIndex;
     }, [scrollToPage]);
+    const requestedPage = pdfPreview?.pageRequest?.page;
+    const pageRequestKey = pdfPreview?.pageRequest?.key;
+    useLayoutEffect(() => {
+        if (requestedPage !== undefined && numPages > 0) jumpToPage({ pageIndex: requestedPage - 1 });
+    }, [jumpToPage, numPages, requestedPage, pageRequestKey]);
 
     return (
         <RendererShell
@@ -253,6 +262,7 @@ function PdfViewer({ currentDocument, fileData }: {
                 sx={{
                     width: "100%",
                     height: "100%",
+                    position: "relative",
                     overflow: "auto",
                     overflowAnchor: "none",
                     "& > .react-pdf__Document": { flexShrink: 0 },
@@ -322,6 +332,8 @@ function PdfViewer({ currentDocument, fileData }: {
                         正在准备其余 PDF 页面…
                     </Typography>
                 ) : null}
+                {askAboutPdf && <PdfSelectionAction containerRef={containerRef}
+                    ask={(excerpt) => askAboutPdf(excerpt, currentDocument)} />}
             </Stack>
         </RendererShell>
     );

@@ -1518,12 +1518,15 @@ impl Client {
         teacher_names: &[String],
         video_cookies: &str,
     ) -> Result<Vec<CanvasVideo>> {
-        let client = self.video_browser_client().await;
         let list_url = self.legacy_video_url(LEGACY_VIDEO_LIST_PATH);
-        let lti_succeeded = match self.get_legacy_videos_from_lti(&client, course_id, list_url).await {
+        let lti = match self.legacy_canvas_browser_client().await {
+            Ok(client) => self.get_legacy_videos_from_lti(&client, course_id, list_url).await,
+            Err(error) => Err(error),
+        };
+        let lti_succeeded = match lti {
             Ok(videos) if !videos.is_empty() || course_name.trim().is_empty() => return Ok(videos),
             Ok(_) => true,
-            Err(error) if !video_auth_rejected(&error) || course_name.trim().is_empty() => {
+            Err(error) if !(matches!(error, AppError::LoginError) || video_auth_rejected(&error)) || course_name.trim().is_empty() => {
                 return Err(error);
             }
             Err(_) => {
@@ -2700,8 +2703,16 @@ mod tests {
 
         let canvas = MockServer::start();
         let video = MockServer::start();
+        let exchange = canvas.mock(|when, then| {
+            when.method(GET).path("/login/session_token").header_exists("authorization");
+            then.json_body(serde_json::json!({"session_url": canvas.url("/consume-ticket")}));
+        });
+        canvas.mock(|when, then| {
+            when.method(GET).path("/consume-ticket");
+            then.status(200).header("Set-Cookie", "canvas_session=valid; Path=/api/v1");
+        });
         let tabs = canvas.mock(|when, then| {
-            when.method(GET).path("/api/v1/courses/123/tabs");
+            when.method(GET).path("/api/v1/courses/123/tabs").header("Cookie", "canvas_session=valid");
             then.json_body(serde_json::json!([{
                 "id": "context_external_tool_456",
                 "html_url": "/courses/123/external_tools/456"
@@ -2735,12 +2746,14 @@ mod tests {
             .cookie_store(true)
             .build()
             .unwrap();
+        client.configure_video_auth("canvas-token", "", false).await;
         let recordings = client
             .get_legacy_videos(123, "Algorithms", "2025-2026 秋", &[], "")
             .await
             .unwrap();
         assert_eq!(recordings.len(), 1);
         assert_eq!(recordings[0].video_id, "123");
+        exchange.assert_hits(1);
         tabs.assert();
         form.assert();
         launch.assert();
@@ -2818,7 +2831,7 @@ mod tests {
             then.json_body(serde_json::json!(VideoInfo { id: 456, ..Default::default() }));
         });
 
-        client.configure_video_auth("", "test-jaccount", false).await;
+        client.configure_video_auth("canvas-token", "test-jaccount", false).await;
         let teachers = ["Teacher".to_owned()];
         let recordings = client
             .get_legacy_videos(123, "Algorithms", "2025-2026 秋", &teachers, expired_cookie)

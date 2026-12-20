@@ -5,6 +5,7 @@ import claude from "@lobehub/icons-static-svg/icons/claude.svg?url";
 import codex from "@lobehub/icons-static-svg/icons/codex.svg?url";
 import cohere from "@lobehub/icons-static-svg/icons/cohere-color.svg?url";
 import deepseek from "@lobehub/icons-static-svg/icons/deepseek-color.svg?url";
+import deepseekMono from "@lobehub/icons-static-svg/icons/deepseek.svg?url";
 import doubao from "@lobehub/icons-static-svg/icons/doubao-color.svg?url";
 import fireworksai from "@lobehub/icons-static-svg/icons/fireworks-color.svg?url";
 import grok from "@lobehub/icons-static-svg/icons/grok.svg?url";
@@ -31,6 +32,7 @@ const providerIcons: Record<string, { url: string; monochrome?: boolean }> = {
   cohere: { url: cohere },
   deepseek: { url: deepseek },
   doubao: { url: doubao },
+  dsh: { url: deepseekMono, monochrome: true },
   fireworksai: { url: fireworksai },
   grok: { url: grok, monochrome: true },
   groq: { url: groq, monochrome: true },

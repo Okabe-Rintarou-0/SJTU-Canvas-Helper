@@ -1,3 +1,4 @@
+import { agentDraft, enterAgentDraft, selectAgentDraft } from "../../test/agent_editor";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
@@ -33,16 +34,40 @@ vi.mock("../layout", () => ({ default: ({ children }: { children: ReactNode }) =
 beforeEach(() => { canvasAgentSession.reset(); data.reset(); mocks.courses = []; mocks.models = []; mocks.disabledAgents = []; mocks.modifierToSend = false; mocks.invoke.mockReset(); mocks.invoke.mockResolvedValue([]); });
 afterEach(cleanup);
 
+it("keeps an answered Agent question visible when its reply finishes", async () => {
+  let notify!: (event: AgentEvent) => void;
+  let finish!: (result: { text: string; references: []; stopped: boolean }) => void;
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command !== "canvas_agent_chat") return [];
+    notify = args.onEvent.onmessage;
+    return new Promise((resolve) => { finish = resolve; });
+  });
+  await act(async () => { render(<CanvasAgentPage />); });
+  let sending!: Promise<void>;
+  act(() => { sending = canvasAgentSession.send("帮我安排复习"); });
+  await waitFor(() => expect(notify).toBeTypeOf("function"));
+  act(() => notify({ type: "interaction", id: "question", message: "你希望复习什么？", approval: false,
+    schema: { properties: { scope: { type: "string", title: "范围", oneOf: [{ const: "key", title: "重点知识" }] } } } }));
+  expect(screen.getByText("你希望复习什么？")).toBeVisible();
+  expect(screen.getByRole("button", { name: "提交" })).toBeEnabled();
+  act(() => notify({ type: "interaction_closed", id: "question", response: { action: "accept", content: { scope: "key" } } }));
+  await act(async () => { finish({ text: "开始复习。", references: [], stopped: false }); await sending; });
+  expect(screen.getByText("你希望复习什么？")).toBeVisible();
+  expect(screen.getByText("重点知识")).toBeVisible();
+  expect(screen.getByText("已回答")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "提交" })).not.toBeInTheDocument();
+});
+
 it.each(["ctrlKey", "metaKey"])("supports the configured send shortcut with %s and keeps IME Enter in the editor", async (modifier) => {
   const send = vi.spyOn(canvasAgentSession, "send").mockResolvedValue(undefined);
   try {
     let view!: ReturnType<typeof render>;
     await act(async () => { view = render(<CanvasAgentPage />); });
-    const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "消息" });
-    fireEvent.change(input, { target: { value: "第一行续写" } });
-    input.setSelectionRange(3, 3);
+    const input = screen.getByRole("textbox", { name: "消息" });
+    enterAgentDraft(input, "第一行续写");
+    selectAgentDraft(input, 3);
     fireEvent.keyDown(input, { key: "Enter", [modifier]: true });
-    expect(input).toHaveValue("第一行\n续写");
+    expect(agentDraft(input)).toBe("第一行\n续写");
     expect(send).not.toHaveBeenCalled();
     fireEvent.keyDown(input, { key: "Enter" });
     expect(send).toHaveBeenLastCalledWith("第一行\n续写", true);
@@ -50,11 +75,81 @@ it.each(["ctrlKey", "metaKey"])("supports the configured send shortcut with %s a
     send.mockClear();
     mocks.modifierToSend = true;
     view.rerender(<CanvasAgentPage />);
-    expect(fireEvent.keyDown(input, { key: "Enter" })).toBe(true);
+    fireEvent.keyDown(input, { key: "Enter" });
     fireEvent.keyDown(input, { key: "Enter", [modifier]: true, isComposing: true });
     expect(send).not.toHaveBeenCalled();
     fireEvent.keyDown(input, { key: "Enter", [modifier]: true });
     expect(send).toHaveBeenCalledTimes(1);
+  } finally { send.mockRestore(); }
+});
+
+it("keeps Markdown source intact while editing and sending a prompt", async () => {
+  const send = vi.spyOn(canvasAgentSession, "send").mockResolvedValue(undefined);
+  try {
+    await act(async () => { render(<CanvasAgentPage />); });
+    const input = screen.getByRole("textbox", { name: "消息" });
+    const prompt = "# 复习要点\n- 对比 `CAS` 和 ``x ` y``\n";
+    enterAgentDraft(input, prompt);
+    expect(agentDraft(input)).toBe(prompt);
+    expect(within(input).getByText("复习要点")).toHaveClass("cm-md-h1");
+    expect(within(input).getByText("CAS", { selector: ".cm-md-inline-code" })).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(send).toHaveBeenCalledWith(prompt, true);
+  } finally { send.mockRestore(); }
+});
+
+it("continues and nests bullet points while keeping the submitted list as Markdown", async () => {
+  const send = vi.spyOn(canvasAgentSession, "send").mockResolvedValue(undefined);
+  try {
+    await act(async () => { render(<CanvasAgentPage />); });
+    const editor = screen.getByRole("textbox", { name: "消息" });
+    enterAgentDraft(editor, "- ");
+    expect(within(editor).getByText("•", { selector: ".cm-md-list-marker" })).toBeInTheDocument();
+
+    enterAgentDraft(editor, "- 复习要点");
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(agentDraft(editor)).toBe("- 复习要点\n- ");
+    enterAgentDraft(editor, "- 复习要点\n- 第一章");
+    fireEvent.keyDown(editor, { key: "Tab" });
+    expect(agentDraft(editor)).toBe("- 复习要点\n  - 第一章");
+    expect(within(editor).getByText("◦", { selector: ".cm-md-list-marker" })).toBeInTheDocument();
+    fireEvent.keyDown(editor, { key: "Tab", shiftKey: true });
+    expect(agentDraft(editor)).toBe("- 复习要点\n- 第一章");
+    fireEvent.keyDown(editor, { key: "Tab" });
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(agentDraft(editor)).toBe("- 复习要点\n  - 第一章\n  - ");
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(agentDraft(editor)).toBe("- 复习要点\n  - 第一章\n- ");
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(agentDraft(editor)).toBe("- 复习要点\n  - 第一章\n\n");
+    expect(send).not.toHaveBeenCalled();
+
+    selectAgentDraft(editor, 5);
+    fireEvent.keyDown(editor, { key: "Enter", ctrlKey: true });
+    expect(send).toHaveBeenCalledWith("- 复习要点\n  - 第一章\n\n", true);
+  } finally { send.mockRestore(); }
+});
+
+it("continues ordered lists and treats fenced code as literal text", async () => {
+  const send = vi.spyOn(canvasAgentSession, "send").mockResolvedValue(undefined);
+  try {
+    await act(async () => { render(<CanvasAgentPage />); });
+    const input = screen.getByRole("textbox", { name: "消息" });
+    enterAgentDraft(input, "1) 方法");
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(agentDraft(input)).toBe("1) 方法\n2) ");
+    expect(within(input).getByText("2)", { selector: ".cm-md-list-marker" })).toBeInTheDocument();
+    expect(send).not.toHaveBeenCalled();
+
+    enterAgentDraft(input, "~~~sh");
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(agentDraft(input)).toBe("~~~sh\n\n~~~");
+    const prompt = "~~~sh\n- # $HOME\n~~~";
+    enterAgentDraft(input, prompt);
+    expect(within(input).getByText("- # $HOME")).toHaveClass("cm-md-code");
+    expect(within(input).queryByText("•")).not.toBeInTheDocument();
+    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    expect(send).toHaveBeenCalledWith(prompt, true);
   } finally { send.mockRestore(); }
 });
 
@@ -72,10 +167,10 @@ it("attaches a conversation with $ by ID, grants only the selected history, and 
   render(<MemoryRouter initialEntries={["/agent"]}><CanvasAgentPage /></MemoryRouter>);
   await screen.findByRole("button", { name: "上次的复习 · Canvas Agent" });
   const input = screen.getByRole("textbox", { name: "消息" });
-  fireEvent.change(input, { target: { value: "接着讲 $上次" } });
+  enterAgentDraft(input, "接着讲 $上次");
   await screen.findByRole("dialog", { name: "引用其他会话" });
   fireEvent.click(await screen.findByRole("option", { name: /上次的复习/ }));
-  expect(input).toHaveValue("接着讲 ");
+  expect(agentDraft(input)).toBe("接着讲 ");
   expect(screen.getByRole("button", { name: "上次的复习" })).toBeVisible();
   expect(mocks.invoke).not.toHaveBeenCalledWith("canvas_agent_chat", expect.anything());
   fireEvent.click(screen.getByRole("button", { name: "发送" }));
@@ -175,6 +270,48 @@ it("copies the final reply as Markdown", async () => {
   }
 });
 
+it("adds selected reply text as a quote without sending or overwriting the draft", async () => {
+  const reply = { id: "reply", role: "assistant" as const, content: "这是一段可选中的答复。", createdAt: "2026-11-20" };
+  canvasAgentSession.update({ messages: [reply] });
+  await act(async () => { render(<CanvasAgentPage />); });
+  const input = screen.getByRole("textbox", { name: "消息" });
+  enterAgentDraft(input, "我有个疑问");
+  const log = screen.getByRole("log", { name: "Agent 对话" });
+  const bounds = vi.spyOn(log, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 300));
+  const previousRects = Object.getOwnPropertyDescriptor(Range.prototype, "getClientRects");
+  Object.defineProperty(Range.prototype, "getClientRects", { configurable: true, value: () => [new DOMRect(30, 50, 140, 20)] });
+  const selection = document.getSelection()!;
+  try {
+    selection.selectAllChildren(screen.getByText(reply.content));
+    fireEvent(document, new Event("selectionchange"));
+    fireEvent.click(await screen.findByRole("button", { name: "引用并评注" }));
+    expect(agentDraft(input)).toBe(`我有个疑问\n\n> ${reply.content}\n\n`);
+    expect(canvasAgentSession.getSnapshot().input).toBe(agentDraft(input));
+    expect(mocks.invoke).not.toHaveBeenCalledWith("canvas_agent_chat", expect.anything());
+  } finally {
+    selection.removeAllRanges();
+    bounds.mockRestore();
+    if (previousRects) Object.defineProperty(Range.prototype, "getClientRects", previousRects);
+    else Reflect.deleteProperty(Range.prototype, "getClientRects");
+  }
+});
+
+it("highlights completed code blocks and preserves HTML-like code as text", async () => {
+  const source = 'const html = "<img src=x onerror=alert(1)>";';
+  const reply = { id: "reply", role: "assistant" as const, content: "```js\n" + source + "\n```",
+    createdAt: "2026-11-20" };
+  canvasAgentSession.update({ messages: [{ ...reply, pending: true }] });
+  await act(async () => { render(<CanvasAgentPage />); });
+  const body = screen.getByRole("log", { name: "Agent 对话" });
+  expect(body.querySelector("pre > code")).toHaveTextContent(source);
+  expect(body.querySelector(".hljs-keyword")).toBeNull();
+
+  act(() => canvasAgentSession.update({ messages: [reply] }));
+  await waitFor(() => expect(body.querySelector(".hljs-keyword")).toHaveTextContent("const"));
+  expect(body.querySelector("pre > code")?.textContent).toBe(source + "\n");
+  expect(body.querySelector("img")).toBeNull();
+});
+
 it("renders a completed Mermaid block and leaves its source accessible", async () => {
   const source = "flowchart TD\n  A --> B";
   const message = { id: "diagram", role: "assistant" as const, content: `\`\`\`mermaid\n${source}\n\`\`\``, createdAt: "2026-11-28" };
@@ -249,7 +386,7 @@ it("restores the failed prompt and opens model selection without sending it agai
   const input = screen.getByRole("textbox", { name: "消息" });
   fireEvent.click(screen.getByRole("button", { name: "换模型重试" }));
 
-  expect(input).toHaveValue("我有哪些课程");
+  expect(agentDraft(input)).toBe("我有哪些课程");
   expect(trigger).toHaveTextContent("Flash Free — OpenCode Long Context Model");
   expect(screen.getByRole("combobox", { name: "搜索模型" })).toHaveFocus();
   expect(screen.getByText("OpenCode Zen", { exact: true })).toBeVisible();
@@ -284,7 +421,7 @@ it("opens Agent settings from the draft chooser and keeps the draft", async () =
     <Link to="/agent">返回 Agent</Link>
     <Routes><Route path="/agent" element={<CanvasAgentPage />} /><Route path="/settings" element={<div>设置内容</div>} /></Routes>
   </MemoryRouter>);
-  fireEvent.change(screen.getByRole("textbox", { name: "消息" }), { target: { value: "还未发送的草稿" } });
+  enterAgentDraft(screen.getByRole("textbox", { name: "消息" }), "还未发送的草稿");
   const picker = await screen.findByRole("combobox", { name: "Agent" });
   await waitFor(() => expect(picker).not.toHaveAttribute("aria-disabled", "true"));
   fireEvent.mouseDown(picker);
@@ -293,7 +430,7 @@ it("opens Agent settings from the draft chooser and keeps the draft", async () =
   fireEvent.click(settings);
   expect(screen.getByText("设置内容")).toBeVisible();
   fireEvent.click(screen.getByRole("link", { name: "返回 Agent" }));
-  expect(screen.getByRole("textbox", { name: "消息" })).toHaveValue("还未发送的草稿");
+  expect(agentDraft(screen.getByRole("textbox", { name: "消息" }))).toBe("还未发送的草稿");
 });
 
 it("keeps a pending reply through Agent → settings → Agent and restores a draft", async () => {
@@ -306,7 +443,7 @@ it("keeps a pending reply through Agent → settings → Agent and restores a dr
     <Routes><Route path="/agent" element={<CanvasAgentPage />} /><Route path="/settings" element={<div>设置内容</div>} /></Routes>
   </MemoryRouter>);
   const input = () => screen.getByRole("textbox", { name: "消息" });
-  fireEvent.change(input(), { target: { value: "本周作业" } });
+  enterAgentDraft(input(), "本周作业");
   await waitFor(() => expect(screen.getByRole("button", { name: "发送" })).toBeEnabled());
   fireEvent.click(screen.getByRole("button", { name: "发送" }));
   fireEvent.click(screen.getByRole("link", { name: "设置" }));
@@ -320,10 +457,10 @@ it("keeps a pending reply through Agent → settings → Agent and restores a dr
   await act(async () => finish({ text: "周五提交报告", references: [] }));
   fireEvent.click(screen.getByRole("link", { name: "返回 Agent" }));
   expect(screen.getByText("周五提交报告")).toBeInTheDocument();
-  fireEvent.change(input(), { target: { value: "草稿追问" } });
+  enterAgentDraft(input(), "草稿追问");
   fireEvent.click(screen.getByRole("link", { name: "设置" }));
   fireEvent.click(screen.getByRole("link", { name: "返回 Agent" }));
-  expect(input()).toHaveValue("草稿追问");
+  expect(agentDraft(input())).toBe("草稿追问");
   expect(mocks.invoke.mock.calls.filter(([command]) => command === "canvas_agent_chat")).toHaveLength(1);
 });
 
@@ -338,7 +475,7 @@ it("keeps the message and attached sources when changing the Agent for a new con
   fireEvent.mouseDown(screen.getByRole("combobox", { name: "Agent" }));
   expect(screen.queryByRole("option", { name: "Codex CLI" })).not.toBeInTheDocument();
   fireEvent.click(await screen.findByRole("option", { name: "OpenCode" }));
-  expect(screen.getByRole("textbox", { name: "消息" })).toHaveValue("总结这节课");
+  expect(agentDraft(screen.getByRole("textbox", { name: "消息" }))).toBe("总结这节课");
   expect(screen.getByRole("button", { name: "课程大纲" })).toBeVisible();
 });
 
@@ -363,7 +500,7 @@ it("accepts a prompt during Agent startup and shows the connection in the reply"
   expect(await screen.findByRole("button", { name: "正在连接…" })).toBeDisabled();
 
   const input = screen.getByRole("textbox", { name: "消息" });
-  fireEvent.change(input, { target: { value: "本周有什么课？" } });
+  enterAgentDraft(input, "本周有什么课？");
   expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
   fireEvent.keyDown(input, { key: "Enter" });
   const conversation = within(screen.getByRole("log"));
@@ -388,7 +525,7 @@ it("continues an unsent conversation after visiting a different conversation", a
 
   const input = screen.getByRole("textbox", { name: "消息" });
   fireEvent.click(screen.getByRole("button", { name: "新会话" }));
-  fireEvent.change(input, { target: { value: "给新会话的消息" } });
+  enterAgentDraft(input, "给新会话的消息");
   act(() => canvasAgentSession.addDraftReference(source));
   fireEvent.click(screen.getByRole("button", { name: "绑定课程" }));
   const picker = within(screen.getByRole("dialog", { name: "设置会话课程" }));
@@ -396,12 +533,12 @@ it("continues an unsent conversation after visiting a different conversation", a
   fireEvent.click(screen.getByRole("option", { name: "手动绑定的课程" }));
   fireEvent.click(picker.getByRole("button", { name: "保存" }));
   fireEvent.click(await screen.findByRole("button", { name: "已有会话 · Canvas Agent" }));
-  expect(input).toHaveValue("");
+  expect(agentDraft(input)).toBe("");
   expect(screen.queryByRole("button", { name: "课程大纲" })).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: "绑定课程" })).toBeVisible();
 
   fireEvent.click(screen.getByRole("button", { name: "继续草稿" }));
-  expect(input).toHaveValue("给新会话的消息");
+  expect(agentDraft(input)).toBe("给新会话的消息");
   expect(screen.getByRole("button", { name: "课程大纲" })).toBeVisible();
   expect(mocks.invoke.mock.calls.filter(([command]) => command === "canvas_agent_chat")).toHaveLength(1);
   expect(screen.getByRole("button", { name: "修改或取消绑定课程" })).toHaveTextContent("手动绑定的课程");
@@ -474,7 +611,7 @@ it("attaches a Canvas reference with @ and opens the source selected by the assi
   render(<MemoryRouter initialEntries={["/agent"]}><CanvasAgentPage /></MemoryRouter>);
   await waitFor(() => expect(screen.getByRole("button", { name: "添加引用" })).toBeEnabled());
   const input = screen.getByRole("textbox", { name: "消息" });
-  fireEvent.change(input, { target: { value: "什么时候交 @" } });
+  enterAgentDraft(input, "什么时候交 @");
   const picker = await screen.findByRole("dialog", { name: "添加 Canvas 引用" });
   fireEvent.mouseDown(within(picker).getByRole("combobox", { name: "课程" }));
   expect((await screen.findAllByRole("option")).map((item) => item.textContent)).toEqual([
@@ -492,7 +629,7 @@ it("attaches a Canvas reference with @ and opens the source selected by the assi
   fireEvent.mouseDown(nextPicker.getByRole("combobox", { name: "类型" }));
   fireEvent.click(await screen.findByRole("option", { name: "作业" }));
   fireEvent.click(await nextPicker.findByRole("button", { name: "课程报告" }));
-  expect(input).toHaveValue("什么时候交 ");
+  expect(agentDraft(input)).toBe("什么时候交 ");
   fireEvent.click(screen.getByRole("button", { name: "发送" }));
   const citation = await screen.findByRole("button", { name: "报告要求" });
   const payload = mocks.invoke.mock.calls.find(([command]) => command === "canvas_agent_chat")![1];
@@ -552,7 +689,7 @@ it("confirms conversation changes requested after the first turn", async () => {
   render(<MemoryRouter><CanvasAgentPage /></MemoryRouter>);
   const input = await screen.findByRole("textbox", { name: "消息" });
   const send = async (prompt: string) => {
-    fireEvent.change(input, { target: { value: prompt } });
+    enterAgentDraft(input, prompt);
     const button = screen.getByRole("button", { name: "发送" });
     await waitFor(() => expect(button).toBeEnabled());
     fireEvent.click(button);
