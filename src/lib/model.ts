@@ -247,7 +247,7 @@ export interface AssignmentOverride {
     lock_at: Option<string>;
 }
 
-export type WorkflowState = "submitted" | "unsubmitted" | "graded" | "pending_review";
+export type WorkflowState = "submitted" | "unsubmitted" | "graded" | "pending_review" | "unknown";
 
 export interface Submission {
     id: number;
@@ -259,6 +259,8 @@ export interface Submission {
     late: boolean;
     excused?: boolean;
     missing?: boolean;
+    late_policy_status?: string;
+    redo_request?: boolean;
     attachments: Attachment[];
     submission_comments: SubmissionComment[];
     workflow_state: WorkflowState;

@@ -2,7 +2,7 @@ use super::{constants::BASE_URL, file_parser, llm, Client};
 use futures::{StreamExt, TryStreamExt};
 use reqwest::{cookie, multipart};
 use serde::de::DeserializeOwned;
-use std::{cmp::min, collections::HashSet, fs, io::Write, ops::Deref, path::Path, sync::Arc};
+use std::{cmp::min, collections::{HashMap, HashSet}, fs, io::Write, ops::Deref, path::Path, sync::Arc};
 use tokio::{sync::RwLock, task::JoinSet};
 
 use crate::{
@@ -664,13 +664,7 @@ impl Client {
         token: &str,
         context_codes: &[String],
         date_range: Option<(&str, &str)>,
-        include_submission: bool,
     ) -> Result<Vec<CalendarEvent>> {
-        let submission_query = if include_submission {
-            "&include[]=submission"
-        } else {
-            ""
-        };
         let base_url = self.base_url.read().await.clone();
         let urls: Vec<_> = context_codes.chunks(10).map(|context_batch| {
             let context_query = context_batch
@@ -687,7 +681,7 @@ impl Client {
                 None => "undated=true".to_owned(),
             };
             format!(
-                "{base_url}/api/v1/calendar_events?type=assignment&{context_query}&{date_query}{submission_query}"
+                "{base_url}/api/v1/calendar_events?type=assignment&{context_query}&{date_query}"
             )
         }).collect();
         let batches: Vec<Vec<CalendarEvent>> = futures::stream::iter(urls)
@@ -702,15 +696,113 @@ impl Client {
         context_codes: &[String],
         start_date: &str,
         end_date: &str,
-        include_submission: bool,
     ) -> Result<Vec<CalendarEvent>> {
-        self.list_assignment_calendar_events(
-            token,
-            context_codes,
-            Some((start_date, end_date)),
-            include_submission,
-        )
-        .await
+        self.list_assignment_calendar_events(token, context_codes, Some((start_date, end_date))).await
+    }
+
+    pub async fn refresh_calendar_submissions(
+        &self,
+        token: &str,
+        events: &mut [CalendarEvent],
+        student_course_ids: &[i64],
+    ) -> bool {
+        let student_course_id = |event: &CalendarEvent| {
+            // Canvas rejects a batch containing unpublished assignment IDs.
+            if !event.assignment.published {
+                return None;
+            }
+            let course_id = event
+                .context_code
+                .strip_prefix("course_")?
+                .parse::<i64>()
+                .ok()?;
+            student_course_ids.contains(&course_id).then_some(course_id)
+        };
+        let mut assignments_by_course: HashMap<i64, HashSet<i64>> = HashMap::new();
+        for event in events.iter_mut() {
+            if let Some(course_id) = student_course_id(event) {
+                // Calendar Events doesn't guarantee current-user submission data.
+                // Until verified, a missing or stale status must remain unknown.
+                event.assignment.submission = None;
+                event.assignment.user_submitted = None;
+                assignments_by_course
+                    .entry(course_id)
+                    .or_default()
+                    .insert(event.assignment.id);
+            }
+        }
+        let batches = assignments_by_course
+            .into_iter()
+            .flat_map(|(course_id, ids)| {
+                let mut ids: Vec<_> = ids.into_iter().collect();
+                ids.sort_unstable();
+                ids.chunks(50)
+                    .map(|chunk| (course_id, chunk.to_vec()))
+                    .collect::<Vec<_>>()
+            });
+        let mut requests = futures::stream::iter(batches)
+            .map(|(course_id, ids)| async move {
+                let base_url = self.base_url.read().await.clone();
+                // Omitting student_ids restricts the endpoint to the calling user.
+                let query = ids
+                    .iter()
+                    .map(|id| format!("assignment_ids[]={id}"))
+                    .collect::<Vec<_>>()
+                    .join("&");
+                let url =
+                    format!("{base_url}/api/v1/courses/{course_id}/students/submissions?{query}");
+                (
+                    course_id,
+                    ids,
+                    self.list_items::<Submission>(&url, token).await,
+                )
+            })
+            .buffer_unordered(6);
+        let mut submissions = HashMap::new();
+        let mut missing = Vec::new();
+        while let Some((course_id, ids, result)) = requests.next().await {
+            if let Ok(items) = result {
+                submissions.extend(
+                    items
+                        .into_iter()
+                        .filter(|item| ids.contains(&item.assignment_id))
+                        .map(|item| ((course_id, item.assignment_id), item)),
+                );
+            }
+            missing.extend(
+                ids.into_iter()
+                    .filter(|id| !submissions.contains_key(&(course_id, *id)))
+                    .map(|id| (course_id, id)),
+            );
+        }
+
+        // A batch can omit records (for example if a submission has not been
+        // created), or a Canvas deployment may deny the batch endpoint.
+        // Use the same individual endpoint as assignment details in those cases.
+        let mut fallback = futures::stream::iter(missing)
+            .map(|(course_id, assignment_id)| async move {
+                let result = self
+                    .get_my_single_submission(course_id, assignment_id, token)
+                    .await;
+                (course_id, assignment_id, result)
+            })
+            .buffer_unordered(6);
+        while let Some((course_id, assignment_id, result)) = fallback.next().await {
+            if let Ok(submission) = result {
+                if submission.assignment_id == assignment_id {
+                    submissions.insert((course_id, assignment_id), submission);
+                }
+            }
+        }
+        let mut complete = true;
+        for event in events.iter_mut() {
+            if let Some(course_id) = student_course_id(event) {
+                event.assignment.submission =
+                    submissions.get(&(course_id, event.assignment.id)).cloned();
+                complete &= event.assignment.submission.is_some();
+            }
+        }
+        complete
     }
 
     pub async fn list_calendar_assignments_with_only_lock_dates(
@@ -718,7 +810,7 @@ impl Client {
         token: &str,
         context_codes: &[String],
     ) -> Result<Vec<CalendarEvent>> {
-        let mut events = self.list_assignment_calendar_events(token, context_codes, None, false).await?;
+        let mut events = self.list_assignment_calendar_events(token, context_codes, None).await?;
         events.retain(|event| event.assignment.due_at.is_none() && event.assignment.lock_at.is_some());
         Ok(events)
     }
@@ -731,7 +823,7 @@ impl Client {
         // The undated bucket uses the student's effective due date. The calendar
         // endpoint's undated filter checks the default due date before overrides.
         let url = format!(
-            "{}/api/v1/courses/{course_id}/assignments?bucket=undated&override_assignment_dates=true&include[]=submission",
+            "{}/api/v1/courses/{course_id}/assignments?bucket=undated&override_assignment_dates=true",
             self.base_url.read().await
         );
         let mut assignments: Vec<Assignment> = self.list_items(&url, token).await?;
@@ -1392,6 +1484,103 @@ mod mock_tests {
     }
 
     #[tokio::test]
+    async fn calendar_submission_lookup_preserves_other_courses_and_unknown_status() {
+        use crate::model::{Assignment, CalendarEvent, Submission, WorkflowState};
+
+        let server = MockServer::start();
+        let successful = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses/37/students/submissions")
+                .query_param("assignment_ids[]", "1")
+                .query_param("assignment_ids[]", "2")
+                .query_param("page", "1");
+            then.status(200)
+                .header("Link", "<https://example.test/>; rel=\"current\"")
+                .json_body_obj(&[Submission {
+                    assignment_id: 1,
+                    workflow_state: WorkflowState::Unsubmitted,
+                    ..Default::default()
+                }]);
+        });
+        let failed = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses/38/students/submissions");
+            then.status(403);
+        });
+        let individual = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses/37/assignments/2/submissions/self");
+            then.status(200).json_body_obj(&Submission {
+                assignment_id: 2,
+                workflow_state: WorkflowState::Submitted,
+                submitted_at: Some("2026-10-01T10:00:00Z".into()),
+                ..Default::default()
+            });
+        });
+        let unavailable = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses/38/assignments/3/submissions/self");
+            then.status(403);
+        });
+        let event = |course_id, id, user_submitted| CalendarEvent {
+            context_code: format!("course_{course_id}"),
+            assignment: Assignment {
+                id,
+                course_id,
+                published: true,
+                user_submitted: Some(user_submitted),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let staff = event(41, 4, true);
+        let mut unpublished = event(37, 5, false);
+        unpublished.assignment.published = false;
+        let mut events = vec![
+            event(37, 1, true),
+            event(37, 2, false),
+            event(38, 3, false),
+            staff.clone(),
+            unpublished.clone(),
+        ];
+        let client = create_test_client(&server.base_url());
+        assert!(
+            !client
+                .refresh_calendar_submissions("test-token", &mut events, &[37, 38])
+                .await
+        );
+        assert_eq!(
+            events[0]
+                .assignment
+                .submission
+                .as_ref()
+                .unwrap()
+                .workflow_state,
+            WorkflowState::Unsubmitted
+        );
+        assert_eq!(events[0].assignment.user_submitted, None);
+        assert_eq!(
+            events[1]
+                .assignment
+                .submission
+                .as_ref()
+                .unwrap()
+                .workflow_state,
+            WorkflowState::Submitted
+        );
+        assert!(
+            events[2].assignment.submission.is_none()
+                && events[2].assignment.user_submitted.is_none()
+        );
+        assert_eq!(events[3], staff);
+        assert_eq!(events[4], unpublished);
+        successful.assert_hits(1);
+        failed.assert_hits(1);
+        individual.assert_hits(1);
+        unavailable.assert_hits(1);
+    }
+
+    #[tokio::test]
     async fn test_student_calendar_lock_dates_requests_only_undated_assignments() {
         let server = MockServer::start();
         let date = "2026-11-29T10:00:00Z";
@@ -1409,7 +1598,6 @@ mod mock_tests {
                 .path("/api/v1/courses/37/assignments")
                 .query_param("bucket", "undated")
                 .query_param("override_assignment_dates", "true")
-                .query_param("include[]", "submission")
                 .query_param("page", "1");
             then.status(200).json_body_obj(&[
                 closed.clone(),

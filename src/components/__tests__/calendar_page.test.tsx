@@ -31,6 +31,7 @@ it("shows a course name and deadline in the selected day's assignment list", asy
       lock_at: new Date(2026, 10, 27, 18).toISOString(),
       submission_types: ["online_upload"],
       user_submitted: false,
+      submission: { workflow_state: "unsubmitted" },
     },
   };
   mocks.invoke.mockImplementation(async (command: string) => {
@@ -59,7 +60,7 @@ it("shows a course name and deadline in the selected day's assignment list", asy
   expect(mocks.invoke.mock.calls.filter(([command]) => command === "list_calendar_events")).toHaveLength(1);
   expect(mocks.invoke.mock.calls.some(([command]) => command === "get_campus_schedule")).toBe(false);
   expect(mocks.invoke).toHaveBeenCalledWith("list_calendar_events", expect.objectContaining({
-    contextCodes: ["course_37", "course_41"], includeSubmission: true,
+    contextCodes: ["course_37", "course_41"], includeSubmission: true, studentCourseIds: [37],
   }));
 });
 
@@ -98,6 +99,8 @@ it("shows past lock-only assignments in their month and future lock dates in the
   });
   const closedAssignment = event(1, "旧作业", new Date(2026, 9, 15, 18));
   const closingAssignment = event(2, "即将关闭的作业", new Date(2026, 10, 29, 18));
+  const submitted = event(3, "已提交的关闭日期作业", new Date(2026, 9, 15, 18));
+  submitted.assignment.submission = { workflow_state: "submitted" };
   mocks.invoke.mockImplementation(async (command: string) => {
     if (command === "get_academic_calendar") return null;
     if (command === "get_colors") return { custom_colors: { course_37: "#00b96b" } };
@@ -105,8 +108,12 @@ it("shows past lock-only assignments in their month and future lock dates in the
       { id: 37, name: "操作系统", enrollments: [{ type: "student" }] },
       { id: 41, name: "计算机网络", enrollments: [{ type: "ta" }] },
     ];
+    if (command === "list_calendar_events") {
+      // The dated feed may contain the same event with unverified submission status.
+      return [{ ...submitted, assignment: { ...submitted.assignment, submission: null } }];
+    }
     return command === "list_calendar_assignments_with_only_lock_dates"
-      ? { events: [closedAssignment, closingAssignment], incomplete: false }
+      ? { events: [closedAssignment, closingAssignment, submitted], incomplete: false }
       : [];
   });
   render(<MemoryRouter><CalendarPage /></MemoryRouter>);
@@ -117,11 +124,12 @@ it("shows past lock-only assignments in their month and future lock dates in the
   expect(within(upcoming).getByRole("img", { name: "待提交" })).toBeVisible();
   expect(within(upcoming).queryByText("旧作业")).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "上个月" }));
-  fireEvent.click(await screen.findByRole("button", { name: "10 月 15 日，1 项作业" }));
+  fireEvent.click(await screen.findByRole("button", { name: "10 月 15 日，2 项作业" }));
   const day = screen.getByRole("region", { name: "10 月 15 日事项" });
   expect(within(day).getByText("旧作业")).toBeVisible();
-  expect(within(day).getByText("关闭 10/15 18:00")).toBeVisible();
+  expect(within(day).getAllByText("关闭 10/15 18:00")).toHaveLength(2);
   expect(within(day).getByRole("img", { name: "已关闭 · 未提交" })).toBeVisible();
+  expect(within(day).getByRole("img", { name: "已提交" })).toBeVisible();
   expect(mocks.invoke.mock.calls.filter(([command]) => command === "list_calendar_assignments_with_only_lock_dates"))
     .toEqual([["list_calendar_assignments_with_only_lock_dates", { contextCodes: ["course_41"], studentCourseIds: [37] }]]);
 });
@@ -151,6 +159,15 @@ it("reports actionable items across the month and both agendas using the user's 
       },
     },
     {
+      title: "状态尚未核实的作业",
+      context_code: "course_37",
+      assignment: {
+        id: 16, due_at: new Date(2026, 10, 24, 11).toISOString(),
+        submission_types: ["online_upload"],
+        user_submitted: false,
+      },
+    },
+    {
       title: "阅读材料",
       context_code: "course_37",
       assignment: {
@@ -171,8 +188,8 @@ it("reports actionable items across the month and both agendas using the user's 
   });
   render(<MemoryRouter><CalendarPage /></MemoryRouter>);
 
-  const today = await screen.findByRole("button", { name: "11 月 24 日，4 项作业，1 项待处理" });
-  expect(today.querySelectorAll("svg")).toHaveLength(4);
+  const today = await screen.findByRole("button", { name: "11 月 24 日，5 项作业，1 项待处理" });
+  expect(today.querySelectorAll("svg")).toHaveLength(5);
   expect(within(today.parentElement!).getByRole("img", { name: "3 份待批改" })).toBeVisible();
   for (const name of ["11 月 24 日事项", "未来七天"]) {
     const agenda = within(screen.getByRole("region", { name }));
@@ -180,6 +197,37 @@ it("reports actionable items across the month and both agendas using the user's 
     expect(agenda.getAllByRole("link")[0]).toHaveTextContent("待评分的实验");
     expect(agenda.getByRole("img", { name: "已提交" })).toBeVisible();
     expect(agenda.getByRole("img", { name: "已免除" })).toBeVisible();
+    expect(agenda.getByRole("img", { name: "状态未知" })).toBeVisible();
+  }
+});
+
+it("recognizes Canvas submission workflow, missing policy, reassignment and unavailable records", async () => {
+  vi.setSystemTime(new Date(2026, 10, 24, 9));
+  const due = new Date(2026, 10, 24, 18).toISOString();
+  const cases = [
+    ["已评分样例", { workflow_state: "graded", late: true }, "已评分（迟交）"],
+    ["待评分样例", { workflow_state: "pending_review" }, "已提交 · 待评分"],
+    ["重做样例", { workflow_state: "graded", submitted_at: due, redo_request: true }, "待重新提交"],
+    ["提交但缺交标记", { workflow_state: "submitted", late_policy_status: "missing" }, "已提交 · 标记缺交"],
+    ["手工缺交标记", { workflow_state: "unsubmitted", missing: true }, "标记缺交"],
+    ["未知新状态", { workflow_state: "unknown" }, "状态未知"],
+  ] as const;
+  const events = cases.map(([title, submission], index) => ({
+    title, context_code: "course_37",
+    assignment: { id: index + 1, due_at: due, submission_types: ["online_upload"], submission },
+  }));
+  mocks.invoke.mockImplementation(async (command: string) => {
+    if (command === "get_academic_calendar") return null;
+    if (command === "get_colors") return { custom_colors: {} };
+    if (command === "list_courses") return [{ id: 37, name: "示例课程", enrollments: [{ type: "student" }] }];
+    if (command === "list_calendar_events") return events;
+    return { events: [], incomplete: false };
+  });
+  render(<MemoryRouter><CalendarPage /></MemoryRouter>);
+  const agenda = within(screen.getByRole("region", { name: "11 月 24 日事项" }));
+  for (const [title, , label] of cases) {
+    const link = await agenda.findByRole("link", { name: new RegExp(title) });
+    expect(within(link).getByRole("img", { name: label })).toBeVisible();
   }
 });
 

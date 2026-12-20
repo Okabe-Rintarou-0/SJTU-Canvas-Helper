@@ -171,6 +171,7 @@ function loadDatedEvents(sources: CalendarSources, start: Dayjs, end: Dayjs) {
     startDate: start.toISOString(),
     endDate: end.toISOString(),
     includeSubmission: true,
+    studentCourseIds: [...sources.studentCourseIds],
   });
 }
 
@@ -186,44 +187,66 @@ function lockDateCourseCodes(sources: CalendarSources | undefined, range: Calend
   }).map(([code]) => code);
 }
 
+const unknownAssignmentStatus: AssignmentStatus = { label: "状态未知", Icon: HelpOutlineRoundedIcon, color: "default" };
+
 function getAssignmentStatus(assignment: Assignment, isStudent: boolean, now: Dayjs): AssignmentStatus {
   const { submission, needs_grading_count: gradingCount, submission_types: submissionTypes } = assignment;
   if (assignment.published === false) return { label: "未发布", Icon: LockOutlinedIcon, color: "default" };
-  if (!isStudent && gradingCount != null) {
+  if (!isStudent) {
+    if (gradingCount == null) return unknownAssignmentStatus;
     return gradingCount > 0
       ? { label: `${gradingCount} 份待批改`, Icon: RadioButtonUncheckedRoundedIcon, color: "warning", needsAction: true }
       : { label: "暂无待批改", Icon: CheckCircleOutlineRoundedIcon, color: "success" };
   }
   if (submission?.excused) return { label: "已免除", Icon: RemoveCircleOutlineRoundedIcon, color: "default" };
-  if (submission?.workflow_state === "graded" && !submission.missing) {
-    return { label: "已评分", Icon: CheckCircleOutlineRoundedIcon, color: "success" };
-  }
-  if (submission?.workflow_state === "pending_review") {
-    return { label: "已提交 · 待评分", Icon: ScheduleRoundedIcon, color: "info" };
-  }
-  if (submission?.workflow_state === "submitted" || submission?.submitted_at) {
-    return { label: submission.late ? "已提交（迟交）" : "已提交", Icon: CheckCircleOutlineRoundedIcon, color: "success" };
-  }
-  // The calendar response can report whether the student submitted without a submission object.
-  const userSubmitted = isStudent ? assignment.user_submitted : undefined;
-  if (userSubmitted) return { label: "已提交", Icon: CheckCircleOutlineRoundedIcon, color: "success" };
-  if (submissionTypes?.some((type) => type === "none" || type === "not_graded")) {
-    return { label: "无需提交", Icon: RemoveCircleOutlineRoundedIcon, color: "default" };
-  }
-  if ((!submission && userSubmitted !== false) || !submissionTypes?.length) {
-    return { label: "状态未知", Icon: HelpOutlineRoundedIcon, color: "default" };
+
+  // A reassignment can retain the previous submission and grade.
+  const redo = submission?.redo_request === true;
+  const submitted = Boolean(submission?.submitted_at) ||
+    submission?.workflow_state === "submitted" || submission?.workflow_state === "pending_review";
+  const graded = submission?.workflow_state === "graded";
+  const missing = submission?.missing === true || submission?.late_policy_status === "missing";
+  if (!redo) {
+    if (missing && submitted) {
+      return { label: `${graded ? "已评分" : "已提交"} · 标记缺交`, Icon: ErrorOutlineRoundedIcon, color: "warning", needsAction: true };
+    }
+    const late = submission?.late || submission?.late_policy_status === "late" ? "（迟交）" : "";
+    if (graded && !missing) {
+      return { label: `已评分${late}`, Icon: CheckCircleOutlineRoundedIcon, color: "success" };
+    }
+    if (submission?.workflow_state === "pending_review") {
+      return { label: `已提交${late} · 待评分`, Icon: ScheduleRoundedIcon, color: "info" };
+    }
+    if (submitted) {
+      return { label: `已提交${late}`, Icon: CheckCircleOutlineRoundedIcon, color: "success" };
+    }
+    if (submissionTypes?.some((type) => type === "none" || type === "not_graded")) {
+      return { label: "无需提交", Icon: RemoveCircleOutlineRoundedIcon, color: "default" };
+    }
+    // Missing data, or a workflow state we don't understand, cannot establish
+    // that a student has failed to submit their work.
+    if (!submission || !submissionTypes?.length ||
+      (submission.workflow_state !== "unsubmitted" && !(graded && missing))) {
+      return unknownAssignmentStatus;
+    }
   }
 
   const { due_at: due, lock_at: lock, unlock_at: unlock } = assignment;
   if (hasPassed(lock, now)) {
-    return { label: "已关闭 · 未提交", Icon: LockOutlinedIcon, color: "error" };
+    return { label: redo ? "已关闭 · 待重新提交" : "已关闭 · 未提交", Icon: LockOutlinedIcon, color: "error" };
   }
-  if (unlock && dayjs(unlock).isAfter(now)) return { label: "尚未开放", Icon: ScheduleRoundedIcon, color: "info" };
-  if (assignment.locked_for_user) return { label: "已锁定", Icon: LockOutlinedIcon, color: "default" };
-  if (submission?.missing || hasPassed(due, now)) {
-    return { label: "逾期未交", Icon: ErrorOutlineRoundedIcon, color: "error", needsAction: true };
+  if (unlock && dayjs(unlock).isAfter(now)) {
+    return { label: redo ? "待重新提交 · 尚未开放" : "尚未开放", Icon: ScheduleRoundedIcon, color: "info" };
   }
-  const onPaper = submissionTypes.includes("on_paper");
+  if (assignment.locked_for_user) {
+    return { label: redo ? "待重新提交 · 已锁定" : "已锁定", Icon: LockOutlinedIcon, color: "default" };
+  }
+  if (hasPassed(due, now)) {
+    return { label: redo ? "逾期待重新提交" : "逾期未交", Icon: ErrorOutlineRoundedIcon, color: "error", needsAction: true };
+  }
+  if (redo) return { label: "待重新提交", Icon: RadioButtonUncheckedRoundedIcon, color: "warning", needsAction: true };
+  if (missing) return { label: "标记缺交", Icon: ErrorOutlineRoundedIcon, color: "error", needsAction: true };
+  const onPaper = submissionTypes?.includes("on_paper");
   return { label: onPaper ? "待线下提交" : "待提交", Icon: RadioButtonUncheckedRoundedIcon, color: "warning", needsAction: true };
 }
 
@@ -237,7 +260,9 @@ function collectAssignments(sources: CalendarSources, colors: Colors["custom_col
     const date = dayjs(timestamp);
     if (!date.isValid() || date.isBefore(start) || date.isAfter(end)) continue;
     const key = `${course.id}:${event.assignment.id}:${date.valueOf()}`;
-    if (items.has(key)) continue;
+    const status = getAssignmentStatus(event.assignment, sources.studentCourseIds.has(course.id), now);
+    const existing = items.get(key);
+    if (existing && (existing.status !== unknownAssignmentStatus || status === unknownAssignmentStatus)) continue;
     items.set(key, {
       key,
       title: event.title,
@@ -246,7 +271,7 @@ function collectAssignments(sources: CalendarSources, colors: Colors["custom_col
       courseName: course.name || event.context_name,
       date,
       closes: !due && Boolean(lock),
-      status: getAssignmentStatus(event.assignment, sources.studentCourseIds.has(course.id), now),
+      status,
       color: colors[event.context_code],
     });
   }
@@ -653,7 +678,7 @@ export default function CalendarPage() {
           }
         />
 
-        {lockDateError && <Alert severity="warning">部分只设置了关闭日期的作业可能未显示。</Alert>}
+        {lockDateError && <Alert severity="warning">部分仅设关闭日期的作业或提交状态未能读取。</Alert>}
         {(lockLoading || campusLoading) && (
           <Typography variant="caption" color="text.secondary">
             {[lockLoading && "正在补充仅设关闭日期的作业", campusLoading && "正在读取课程和考试安排"].filter(Boolean).join(" · ")}…

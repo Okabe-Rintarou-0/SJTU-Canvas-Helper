@@ -1106,12 +1106,14 @@ async fn list_calendar_events(
     start_date: String,
     end_date: String,
     include_submission: Option<bool>,
+    student_course_ids: Option<Vec<i64>>,
 ) -> Result<Vec<CalendarEvent>> {
     APP.list_calendar_events(
         &context_codes,
         &start_date,
         &end_date,
         include_submission.unwrap_or_default(),
+        &student_course_ids.unwrap_or_default(),
     )
     .await
 }

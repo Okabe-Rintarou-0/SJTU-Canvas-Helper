@@ -436,7 +436,7 @@ impl Tool for ListCalendarEventsTool {
     }
 
     async fn call(&self, args: Self::Args) -> std::result::Result<Self::Output, Self::Error> {
-        APP.list_calendar_events(&args.context_codes, &args.start_date, &args.end_date, false)
+        APP.list_calendar_events(&args.context_codes, &args.start_date, &args.end_date, false, &[])
             .await
             .map_err(Into::into)
     }
