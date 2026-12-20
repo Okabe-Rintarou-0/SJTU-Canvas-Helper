@@ -1290,21 +1290,34 @@ impl App {
         start_date: &str,
         end_date: &str,
         include_submission: bool,
+        student_course_ids: &[i64],
     ) -> Result<Vec<CalendarEvent>> {
         let config = self.config.read().await;
         let mut codes = context_codes.to_vec();
         codes.sort_unstable();
         codes.dedup();
-        let key = format!("calendar_events:{start_date}:{end_date}:{}", codes.join(","));
+        let mut student_courses = student_course_ids.to_vec();
+        student_courses.sort_unstable();
+        student_courses.dedup();
+        let key = format!(
+            "calendar_events:{start_date}:{end_date}:{}:{student_courses:?}",
+            codes.join(",")
+        );
         if include_submission {
             if let Some(events) = self.cache.get_recent(&key, 60)? {
                 return Ok(events);
             }
         }
-        let events = self.client.list_calendar_events(
-            &config.token, context_codes, start_date, end_date, include_submission,
-        ).await?;
-        if include_submission {
+        let mut events = self
+            .client
+            .list_calendar_events(&config.token, context_codes, start_date, end_date)
+            .await?;
+        if include_submission
+            && self
+                .client
+                .refresh_calendar_submissions(&config.token, &mut events, &student_courses)
+                .await
+        {
             self.cache.set_recent(&key, &events)?;
         }
         Ok(events)
@@ -1341,32 +1354,45 @@ impl App {
             }
             result
         };
-        let assignments = futures::stream::iter(student_course_ids)
+        let student_events = futures::stream::iter(student_course_ids)
             .map(|id| async move {
                 let key = format!("calendar_lock_student:{id}");
-                if let Ok(Some(assignments)) = self.cache.get_recent::<Vec<Assignment>>(&key, 120) {
-                    return Ok(assignments);
+                if let Ok(Some(events)) = self.cache.get_recent::<Vec<CalendarEvent>>(&key, 120) {
+                    return Ok((id, events, true));
                 }
                 let assignments = self.client.list_student_calendar_lock_dates(token, id).await?;
-                let _ = self.cache.set_recent(&key, &assignments);
-                Ok::<_, AppError>(assignments)
+                let events = assignments.into_iter().map(|assignment| CalendarEvent {
+                    title: assignment.name.clone(),
+                    context_code: format!("course_{id}"),
+                    assignment,
+                    ..Default::default()
+                }).collect();
+                Ok::<_, AppError>((id, events, false))
             })
             .buffer_unordered(6)
             .collect::<Vec<_>>();
-        let (mut result, student_results) = tokio::join!(calendar_events, assignments);
+        let (mut result, student_results) = tokio::join!(calendar_events, student_events);
+        let mut uncached_courses = Vec::new();
+        let mut uncached_events = Vec::new();
         for student_result in student_results {
             match student_result {
-                Ok(assignments) => result.events.extend(assignments.into_iter().map(|assignment| {
-                    CalendarEvent {
-                        title: assignment.name.clone(),
-                        context_code: format!("course_{}", assignment.course_id),
-                        assignment,
-                        ..Default::default()
-                    }
-                })),
+                Ok((_, events, true)) => result.events.extend(events),
+                Ok((id, events, false)) => {
+                    uncached_courses.push(id);
+                    uncached_events.extend(events);
+                }
                 Err(_) => result.incomplete = true,
             }
         }
+        result.incomplete |= !self.client.refresh_calendar_submissions(token, &mut uncached_events, &uncached_courses).await;
+        for id in uncached_courses {
+            let code = format!("course_{id}");
+            let events: Vec<_> = uncached_events.iter().filter(|event| event.context_code == code).cloned().collect();
+            if events.iter().all(|event| event.assignment.submission.is_some()) {
+                let _ = self.cache.set_recent(&format!("calendar_lock_student:{id}"), &events);
+            }
+        }
+        result.events.extend(uncached_events);
         result
     }
 
@@ -2488,6 +2514,8 @@ pub(super) mod live_proxy_tests {
             assignment: Assignment {
                 id: 1,
                 course_id: 1,
+                published: true,
+                user_submitted: Some(false),
                 ..Default::default()
             },
             ..Default::default()
@@ -2498,8 +2526,7 @@ pub(super) mod live_proxy_tests {
                 .query_param("page", "1")
                 .query_param("context_codes[]", "course_1")
                 .query_param("start_date", "2026-10-01")
-                .query_param("end_date", "2026-11-07")
-                .query_param("include[]", "submission");
+                .query_param("end_date", "2026-11-07");
             then.status(200).json_body_obj(&[&event]);
         });
         let second_batch = server.mock(|when, then| {
@@ -2518,6 +2545,26 @@ pub(super) mod live_proxy_tests {
             then.status(200).json_body(json!([]));
         });
 
+        let submission = Submission {
+            assignment_id: 1,
+            submitted_at: Some("2026-10-01T08:00:00Z".into()),
+            workflow_state: WorkflowState::Submitted,
+            ..Default::default()
+        };
+        let submissions = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses/1/students/submissions")
+                .query_param("assignment_ids[]", "1")
+                .query_param("page", "1");
+            then.status(200).json_body_obj(&[&submission]);
+        });
+        let submissions_end = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses/1/students/submissions")
+                .query_param("page", "2");
+            then.status(200).json_body(json!([]));
+        });
+
         let app = app_with_base_url(&server.base_url(), "synthetic-token");
         for _ in 0..2 {
             assert_eq!(app.list_courses().await.unwrap()[0].id, 1);
@@ -2532,14 +2579,17 @@ pub(super) mod live_proxy_tests {
 
         let mut codes: Vec<_> = (1..=11).map(|id| format!("course_{id}")).collect();
         let events = app
-            .list_calendar_events(&codes, "2026-10-01", "2026-11-07", true)
+            .list_calendar_events(&codes, "2026-10-01", "2026-11-07", true, &[1])
             .await
             .unwrap();
-        assert_eq!(events, vec![event]);
+        let mut expected = event;
+        expected.assignment.user_submitted = None;
+        expected.assignment.submission = Some(submission);
+        assert_eq!(events, vec![expected]);
         codes.reverse();
         codes.push("course_1".into());
         assert_eq!(
-            app.list_calendar_events(&codes, "2026-10-01", "2026-11-07", true)
+            app.list_calendar_events(&codes, "2026-10-01", "2026-11-07", true, &[1])
                 .await
                 .unwrap(),
             events
@@ -2547,8 +2597,10 @@ pub(super) mod live_proxy_tests {
         first_batch.assert_hits(1);
         second_batch.assert_hits(1);
         event_end.assert_hits(1);
+        submissions.assert_hits(1);
+        submissions_end.assert_hits(1);
 
-        app.list_calendar_events(&["course_11".into()], "2026-10-01", "2026-11-07", false)
+        app.list_calendar_events(&["course_11".into()], "2026-10-01", "2026-11-07", false, &[])
             .await
             .unwrap();
         second_batch.assert_hits(2);
@@ -2590,6 +2642,11 @@ pub(super) mod live_proxy_tests {
             published: true,
             lock_at,
             name: "示例作业".into(),
+            submission: Some(Submission {
+                assignment_id: 20,
+                workflow_state: WorkflowState::Unsubmitted,
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let teacher = server.mock(|when, then| {
@@ -2610,8 +2667,7 @@ pub(super) mod live_proxy_tests {
             when.method(GET)
                 .path("/api/v1/courses/20/assignments")
                 .query_param("page", "1")
-                .query_param("bucket", "undated")
-                .query_param("include[]", "submission");
+                .query_param("bucket", "undated");
             then.status(200).json_body_obj(&[&student_assignment]);
         });
         let student_end = server.mock(|when, then| {
@@ -2619,6 +2675,22 @@ pub(super) mod live_proxy_tests {
                 .path("/api/v1/courses/20/assignments")
                 .query_param("page", "2");
             then.status(200).json_body(json!([]));
+        });
+        let actual_submission = Submission {
+            assignment_id: 20,
+            submitted_at: Some("2026-10-01T10:00:00Z".into()),
+            workflow_state: WorkflowState::Submitted,
+            ..Default::default()
+        };
+        let mut batch_failed = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses/20/students/submissions");
+            then.status(403);
+        });
+        let mut individual_failed = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses/20/assignments/20/submissions/self");
+            then.status(403);
         });
         let mut failed = server.mock(|when, then| {
             when.method(GET).path("/api/v1/courses/21/assignments");
@@ -2634,8 +2706,28 @@ pub(super) mod live_proxy_tests {
         assert!(result
             .events
             .iter()
-            .any(|e| e.assignment == student_assignment && e.context_code == "course_20"));
+            .any(|e| e.assignment.id == student_assignment.id
+                && e.assignment.submission.is_none()
+                && e.context_code == "course_20"));
+        batch_failed.assert_hits(1);
+        individual_failed.assert_hits(1);
+        assert!(app
+            .cache
+            .get_recent::<Vec<CalendarEvent>>("calendar_lock_student:20", 120)
+            .unwrap()
+            .is_none());
 
+        batch_failed.delete();
+        individual_failed.delete();
+        let batch = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/courses/20/students/submissions")
+                .query_param("assignment_ids[]", "20")
+                .query_param("page", "1");
+            then.status(200)
+                .header("Link", "<https://example.test/>; rel=\"current\"")
+                .json_body_obj(&[&actual_submission]);
+        });
         failed.delete();
         let recovered = server.mock(|when, then| {
             when.method(GET)
@@ -2648,10 +2740,21 @@ pub(super) mod live_proxy_tests {
             .await;
         assert!(!result.incomplete);
         assert_eq!(result.events.len(), 2);
+        assert!(result.events.iter().any(|event| event.assignment.id == 20
+            && event.assignment.submission.as_ref() == Some(&actual_submission)));
+        let cached = app
+            .list_calendar_assignments_with_only_lock_dates(&["course_30".into()], vec![20, 21])
+            .await;
+        assert!(!cached.incomplete);
+        assert!(cached
+            .events
+            .iter()
+            .any(|event| event.assignment.submission.as_ref() == Some(&actual_submission)));
         teacher.assert_hits(1);
         teacher_end.assert_hits(1);
-        student.assert_hits(1);
-        student_end.assert_hits(1);
+        student.assert_hits(2);
+        student_end.assert_hits(2);
+        batch.assert_hits(1);
         recovered.assert_hits(1);
 
         let submit = server.mock(|when, then| {
@@ -2671,12 +2774,12 @@ pub(super) mod live_proxy_tests {
             .is_none());
         assert!(app
             .cache
-            .get_recent::<Vec<Assignment>>("calendar_lock_student:20", 120)
+            .get_recent::<Vec<CalendarEvent>>("calendar_lock_student:20", 120)
             .unwrap()
             .is_none());
         assert!(app
             .cache
-            .get_recent::<Vec<Assignment>>("calendar_lock_student:21", 120)
+            .get_recent::<Vec<CalendarEvent>>("calendar_lock_student:21", 120)
             .unwrap()
             .is_some());
         assert!(app

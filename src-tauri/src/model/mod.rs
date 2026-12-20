@@ -553,6 +553,8 @@ pub enum WorkflowState {
     Unsubmitted,
     Graded,
     PendingReview,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -569,6 +571,10 @@ pub struct Submission {
     pub excused: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late_policy_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redo_request: Option<bool>,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
     #[serde(default)]
