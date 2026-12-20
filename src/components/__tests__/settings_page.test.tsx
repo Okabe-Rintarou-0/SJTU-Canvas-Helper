@@ -329,6 +329,22 @@ it("returns to the invalid category when saving from another category", async ()
   expect(mocks.saveConfig).not.toHaveBeenCalled();
 });
 
+it("warns about unusual token lengths without blocking testing or saving", async () => {
+  await openSettings();
+  const token = screen.getByLabelText("Canvas Token");
+  const warning = /Token 长度不是 64 位/;
+  expect(screen.getByText(warning)).toBeVisible();
+  fireEvent.change(token, { target: { value: "a".repeat(64) } });
+  expect(screen.queryByText(warning)).not.toBeInTheDocument();
+  fireEvent.change(token, { target: { value: "a".repeat(65) } });
+  expect(screen.getByText(warning)).toBeVisible();
+  fireEvent.change(token, { target: { value: "short" } });
+  fireEvent.click(screen.getByRole("button", { name: "测试 Canvas Token" }));
+  await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("test_token", { token: "short" }));
+  save();
+  await waitFor(() => expect(mocks.saveConfig).toHaveBeenCalledWith(expect.objectContaining({ token: "short" })));
+});
+
 it("retains token visibility, token test, folder selection and account creation", async () => {
   await openSettings();
   expect(within(screen.getByRole("group", { name: "Canvas Token 与校验" })).getByRole("button", { name: "测试 Canvas Token" })).toBeVisible();
