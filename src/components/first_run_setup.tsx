@@ -222,7 +222,9 @@ export function FirstRunSetup({ initialConfig, onComplete, replay = false, onExi
               <MenuItem value="Default">上海交通大学 Canvas</MenuItem><MenuItem value="JI">密院 Canvas</MenuItem>
             </TextField>
             <TextField fullWidth label="Canvas Token" type={showToken ? "text" : "password"} value={draft.token} disabled={busy} autoComplete="off"
-              onChange={(event) => update("token", event.target.value)} error={Boolean(fieldError)} helperText={fieldError || "Token 仅用于连接你的 Canvas 账号，请妥善保管。"}
+              onChange={(event) => update("token", event.target.value)} error={Boolean(fieldError)} helperText={fieldError || (draft.token.trim() && draft.token.trim().length !== 64
+                ? "Token 长度不是 64 位，请检查是否复制完整。仍可继续验证。"
+                : "Token 仅用于连接你的 Canvas 账号，请妥善保管。")}
               slotProps={{ input: { endAdornment: <InputAdornment position="end"><Button disabled={busy} onClick={() => setShowToken(!showToken)} aria-label={showToken ? "隐藏 Token" : "显示 Token"}>{showToken ? "隐藏" : "显示"}</Button></InputAdornment> } }} />
             <Box component="details" sx={{ border: 1, borderColor: "divider", borderRadius: 2, p: 2.5 }} open>
               <Typography component="summary" fontWeight={700} sx={{ cursor: "pointer", mb: 2 }}>如何获取 Canvas Token</Typography>

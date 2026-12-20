@@ -958,7 +958,9 @@ export default function SettingsPage() {
                             error={Boolean(tokenError)}
                             helperText={
                               tokenError ||
-                              "用于访问你的 Canvas 数据，默认隐藏显示。"
+                              (formData?.token && formData.token.length !== 64
+                                ? "Token 长度不是 64 位，请检查是否复制完整。仍可继续测试或保存。"
+                                : "用于访问你的 Canvas 数据，默认隐藏显示。")
                             }
                             autoComplete="off"
                             spellCheck={false}

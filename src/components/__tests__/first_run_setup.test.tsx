@@ -47,6 +47,22 @@ async function saveBasics() {
   await screen.findByRole("heading", { name: "按需连接额外登录态" });
 }
 
+it("warns about unusual token lengths without blocking verification", async () => {
+  renderGate();
+  const token = await screen.findByLabelText("Canvas Token");
+  const warning = /Token 长度不是 64 位/;
+  expect(screen.queryByText(warning)).not.toBeInTheDocument();
+  fireEvent.change(token, { target: { value: "a".repeat(64) } });
+  expect(screen.queryByText(warning)).not.toBeInTheDocument();
+  fireEvent.change(token, { target: { value: "a".repeat(65) } });
+  expect(screen.getByText(warning)).toBeVisible();
+  fireEvent.change(token, { target: { value: "short" } });
+  expect(screen.getByText(warning)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "验证并继续" }));
+  await screen.findByRole("heading", { name: "给课程资料一个固定位置" });
+  expect(mocks.invoke).toHaveBeenCalledWith("test_token", { token: "short", accountType: "Default" });
+});
+
 it("gates unconfigured pages, saves basics, allows skipping login and completes into files", async () => {
   renderGate();
   await screen.findByRole("main", { name: "首次配置向导" });
