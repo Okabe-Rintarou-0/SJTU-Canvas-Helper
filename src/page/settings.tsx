@@ -7,6 +7,7 @@ import KeyRoundedIcon from "@mui/icons-material/KeyRounded";
 import LinkRoundedIcon from "@mui/icons-material/LinkRounded";
 import PreviewRoundedIcon from "@mui/icons-material/PreviewRounded";
 import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
+import NewReleasesOutlinedIcon from "@mui/icons-material/NewReleasesOutlined";
 import VisibilityOffRoundedIcon from "@mui/icons-material/VisibilityOffRounded";
 import VisibilityRoundedIcon from "@mui/icons-material/VisibilityRounded";
 import {
@@ -41,6 +42,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
 import ReactJson from "react-json-view-ts";
 import BasicLayout from "../components/layout";
+import UpdateSuccessDialog from "../components/update_success_dialog";
 import LogModal from "../components/log_modal";
 import LlmBrandIcon from "../components/llm_brand_icon";
 import PrimaryColorField, { DEFAULT_PRIMARY } from "../components/primary_color_field";
@@ -293,6 +295,7 @@ export default function SettingsPage() {
   const [rawConfigError, setRawConfigError] = useState("");
   const [testingToken, setTestingToken] = useState(false);
   const [tokenTestResult, setTokenTestResult] = useState<{ severity: "success" | "error"; text: string } | null>(null);
+  const [showUpdatePreview, setShowUpdatePreview] = useState(false);
   const [showLogModal, setShowLogModal] = useState<boolean>(false);
   const [formData, setFormData] = useState<AppConfig | null>(null);
   const [initialSnapshot, setInitialSnapshot] = useState<string>("");
@@ -1890,7 +1893,7 @@ export default function SettingsPage() {
                     <Box>
                       <Typography variant="h5">实用工具</Typography>
                       <Typography variant="body2" color="text.secondary">
-                        打开配置目录、查看日志，或重新打开首次配置向导。
+                        打开配置目录、查看日志，或预览配置向导和当前版本的更新提示。
                       </Typography>
                     </Box>
 
@@ -1917,6 +1920,9 @@ export default function SettingsPage() {
                       </Button>
                       <Button component={Link} to="/setup" variant="outlined" disabled={dirty} startIcon={<AutoAwesomeRoundedIcon />}>
                         预览配置向导
+                      </Button>
+                      <Button variant="outlined" onClick={() => setShowUpdatePreview(true)} startIcon={<NewReleasesOutlinedIcon />}>
+                        预览更新提示
                       </Button>
                     </Box>
                   </Stack>
@@ -1977,6 +1983,7 @@ export default function SettingsPage() {
             </SettingsPanel>
         </SettingsShell>
 
+        {showUpdatePreview && <UpdateSuccessDialog onClose={() => setShowUpdatePreview(false)} />}
         {showLogModal && <LogModal onClose={() => setShowLogModal(false)} />}
         <CanvasTokenGuideDialog open={showTokenGuide} accountType={formData?.account_type}
           onClose={() => setShowTokenGuide(false)}

@@ -162,6 +162,26 @@ it("defaults to Canvas previews and persists both preview modes", async () => {
   await waitFor(() => expect(mocks.saveConfig).toHaveBeenLastCalledWith(expect.objectContaining({ file_preview_mode: "canvas" })));
 });
 
+it("previews the current release without changing the upgrade baseline or saving drafts", async () => {
+  const key = "sjtu-canvas-helper:update-notice:last-run-version";
+  localStorage.setItem(key, "3.0.11");
+  try {
+    await openSettings();
+    fireEvent.change(screen.getByLabelText("Canvas Token"), { target: { value: "draft-token" } });
+    section("工具与诊断");
+    fireEvent.click(screen.getByRole("button", { name: "预览更新提示" }));
+    const dialog = await screen.findByRole("dialog", { name: "更新成功" });
+    expect(dialog).not.toHaveTextContent("v3.0.11");
+    fireEvent.click(within(dialog).getByRole("button", { name: "开始使用" }));
+    expect(localStorage.getItem(key)).toBe("3.0.11");
+    expect(mocks.saveConfig).not.toHaveBeenCalled();
+    section("账号与连接");
+    expect(screen.getByLabelText("Canvas Token")).toHaveValue("draft-token");
+  } finally {
+    localStorage.removeItem(key);
+  }
+});
+
 it("offers a setup debugging entry and protects unsaved settings", async () => {
   function CurrentPath() { return <div>路径：{useLocation().pathname}</div>; }
   render(<MemoryRouter initialEntries={["/settings"]}><SettingsPage /><CurrentPath /></MemoryRouter>);

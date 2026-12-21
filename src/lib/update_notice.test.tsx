@@ -35,6 +35,8 @@ it("shows the installed upgrade's bundled cumulative notes once, even offline or
   const view = render(<StrictMode><UpdateNoticeProvider>应用</UpdateNoticeProvider></StrictMode>);
   const dialog = await screen.findByRole("dialog", { name: "更新成功" });
   expect(dialog).toHaveTextContent(`已从 v3.0.11 更新至 v${appVersion}`);
+  const fullNotes = within(dialog).queryByRole("button", { name: "完整更新日志" });
+  if (fullNotes) fireEvent.click(fullNotes);
   const notes = within(dialog).getByRole("region", { name: "本次更新内容" });
   expect(notes).toHaveTextContent(/v3.0.13.*v3.0.12/);
   expect(notes).not.toHaveTextContent("v3.0.11");

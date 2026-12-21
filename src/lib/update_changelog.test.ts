@@ -19,6 +19,13 @@ describe("cumulative update changelog", () => {
     expect(getCumulativeChanges("unknown", "3.0.13", [log("3.0.13")])).toEqual([]);
   });
 
+  it("previews only the target and keeps its notes when highlights are malformed", () => {
+    const highlight = { title: "课堂录像", description: "同步到交大云盘", image: "/updates/video.svg" };
+    const target = log("v3.0.16");
+    const logs = [log("3.0.15"), { ...target, highlights: [null, highlight, { title: "缺少说明" }] }];
+    expect(getCumulativeChanges(null, "3.0.16", logs)).toEqual([{ ...target, highlights: [highlight] }]);
+  });
+
   it("compares prereleases and ignores build metadata", () => {
     expect(compareVersions("v3.0.13-beta.2", "3.0.13-beta.10")).toBeLessThan(0);
     expect(compareVersions("3.0.13-beta.10", "3.0.13")).toBeLessThan(0);

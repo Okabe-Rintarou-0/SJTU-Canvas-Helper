@@ -1,7 +1,15 @@
+export interface ReleaseHighlight {
+  title: string;
+  description: string;
+  image?: string;
+  screenshot?: boolean;
+}
+
 export interface ReleaseChangeLog {
   version: string;
   date: string;
   items: string[];
+  highlights?: ReleaseHighlight[];
 }
 
 function parseVersion(version: string) {
@@ -33,29 +41,39 @@ export function compareVersions(left: string, right: string): number | null {
   return 0;
 }
 
-function isReleaseChangeLog(value: unknown): value is ReleaseChangeLog {
+function isHighlight(value: unknown): value is ReleaseHighlight {
   if (!value || typeof value !== "object") return false;
-  const log = value as Partial<ReleaseChangeLog>;
-  return typeof log.version === "string" && parseVersion(log.version) !== null &&
-    typeof log.date === "string" && Array.isArray(log.items) &&
-    log.items.length > 0 && log.items.every((item) => typeof item === "string");
+  const entry = value as Partial<ReleaseHighlight>;
+  return typeof entry.title === "string" && typeof entry.description === "string" &&
+    (entry.screenshot === undefined || typeof entry.screenshot === "boolean") &&
+    (entry.image === undefined || (typeof entry.image === "string" && entry.image.startsWith("/updates/")));
 }
 
-/** Select the bundled release notes between the previously run and current versions. */
+function parseReleaseChangeLog(value: unknown): ReleaseChangeLog | null {
+  if (!value || typeof value !== "object") return null;
+  const { version, date, items, highlights } = value as Partial<ReleaseChangeLog>;
+  if (typeof version !== "string" || typeof date !== "string" ||
+    !Array.isArray(items) || !items.length || !items.every((item) => typeof item === "string")) return null;
+  return { version, date, items, highlights: Array.isArray(highlights) ? highlights.filter(isHighlight) : undefined };
+}
+
+/** A missing previous version previews just the target release. */
 export function getCumulativeChanges(
-  currentVersion: string,
+  previousVersion: string | null,
   targetVersion: string,
   bundledLogs: unknown,
 ): ReleaseChangeLog[] {
   const logs = new Map<string, ReleaseChangeLog>();
   const candidates = Array.isArray(bundledLogs) ? bundledLogs : [];
-  for (const log of candidates) {
-    if (!isReleaseChangeLog(log)) continue;
-    const sinceCurrent = compareVersions(log.version, currentVersion);
+  for (const candidate of candidates) {
+    const log = parseReleaseChangeLog(candidate);
+    if (!log) continue;
     const untilTarget = compareVersions(log.version, targetVersion);
-    if (sinceCurrent !== null && untilTarget !== null && sinceCurrent > 0 && untilTarget <= 0) {
-      logs.set(log.version.replace(/^v/, ""), log);
-    }
+    if (untilTarget === null || untilTarget > 0) continue;
+    const included = previousVersion === null
+      ? untilTarget === 0
+      : (compareVersions(log.version, previousVersion) ?? 0) > 0;
+    if (included) logs.set(log.version.replace(/^v/, ""), log);
   }
   return [...logs.values()].sort((a, b) => compareVersions(b.version, a.version) ?? 0);
 }
