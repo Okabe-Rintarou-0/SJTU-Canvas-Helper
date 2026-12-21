@@ -48,6 +48,7 @@ import { MobileHeaderActionContext } from "./agent_dock_context";
 import { Link, useLocation } from "react-router-dom";
 
 import { useConfigSelector } from "../lib/hooks";
+import { communityThreadUrl, copyFeedbackQQGroup, feedbackQQGroup } from "../lib/community";
 import { checkForUpdates } from "../lib/utils";
 import { useUpdateNotice } from "../lib/update_notice";
 import { ChangeLogModal } from "./change_log_modal";
@@ -62,7 +63,6 @@ const collapsedSidebarKey = "sjtu-canvas-sidebar-collapsed";
 const drawerWidth = 248;
 const collapsedDrawerWidth = 76;
 const pagePadding = { xs: 1.5, md: 2.5 };
-const communityThreadUrl = "https://shuiyuan.sjtu.edu.cn/t/topic/245275";
 
 const utilityButtonSx = {
   width: "100%", minWidth: 0, minHeight: 36, borderRadius: "9px",
@@ -366,6 +366,10 @@ export function AppShell({ children }: PropsWithChildren) {
           <MenuItem onClick={() => { setSupportAnchor(null); setShowLogModal(true); }}>
             <ListItemIcon><ForumRoundedIcon fontSize="small" /></ListItemIcon>
             <ListItemText>反馈</ListItemText>
+          </MenuItem>
+          <MenuItem title="点击复制群号" onClick={() => void copyFeedbackQQGroup(messageApi)}>
+            <ListItemIcon><GroupsRoundedIcon fontSize="small" /></ListItemIcon>
+            <ListItemText primary="反馈 QQ 群" secondary={feedbackQQGroup} />
           </MenuItem>
           <MenuItem component="a" href={communityThreadUrl} onClick={(event) => {
             event.preventDefault();

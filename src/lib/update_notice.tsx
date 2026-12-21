@@ -1,6 +1,5 @@
 import {
   Alert,
-  Box,
   Button,
   Dialog,
   DialogActions,
@@ -8,10 +7,8 @@ import {
   DialogTitle,
   Divider,
   ListItemText,
-  Link,
   Menu,
   MenuItem,
-  Stack,
   Typography,
 } from "@mui/material";
 import ArrowDropDownRoundedIcon from "@mui/icons-material/ArrowDropDownRounded";
@@ -19,10 +16,9 @@ import { check } from "@tauri-apps/plugin-updater";
 import { createContext, ReactNode, useContext, useEffect, useMemo, useState } from "react";
 import { useAppMessage } from "./message";
 import { checkForUpdates } from "./utils";
-import { compareVersions, getCumulativeChanges } from "./update_changelog";
-import localChangeLogs from "./change_logs.json";
+import { compareVersions } from "./update_changelog";
 import { version as appVersion } from "../../package.json";
-import { ChangeLogText } from "../components/change_log_text";
+import UpdateSuccessDialog from "../components/update_success_dialog";
 
 const NEVER_REMIND_KEY = "sjtu-canvas-helper:update-notice:never-remind";
 const SKIPPED_VERSION_KEY = "sjtu-canvas-helper:update-notice:skipped-version";
@@ -155,13 +151,6 @@ export function UpdateNoticeProvider({ children }: { children: ReactNode }) {
     [availableVersion, isNoticeSuppressed, previewOnly]
   );
 
-  const changes = updatedFromVersion
-    ? getCumulativeChanges(updatedFromVersion, appVersion, localChangeLogs)
-    : [];
-  const hasTargetChanges = changes.some((log) =>
-    compareVersions(log.version, appVersion) === 0
-  );
-
   return (
     <UpdateNoticeContext.Provider value={contextValue}>
       {children}
@@ -214,52 +203,9 @@ export function UpdateNoticeProvider({ children }: { children: ReactNode }) {
           </Button>
         </DialogActions>
       </Dialog>
-      <Dialog
-        open={updatedFromVersion !== null}
-        onClose={() => setUpdatedFromVersion(null)}
-        aria-labelledby="update-success-title"
-        maxWidth="sm"
-        fullWidth
-      >
-        <DialogTitle id="update-success-title">更新成功</DialogTitle>
-        <DialogContent dividers sx={{ maxHeight: "65vh", overflowWrap: "anywhere" }}>
-          <Typography>
-            SJTU Canvas Helper 已从 v{updatedFromVersion} 更新至 v{appVersion}。
-          </Typography>
-          <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
-            以下为本次升级包含的更新内容，按版本倒序展示。
-          </Typography>
-          {!hasTargetChanges && (
-            <Typography variant="body2" color="text.secondary" sx={{ mt: 2 }}>
-              当前版本的详细更新内容尚未收录。
-              <Link
-                href={`https://github.com/Okabe-Rintarou-0/SJTU-Canvas-Helper/releases/tag/app-v${encodeURIComponent(appVersion)}`}
-                target="_blank"
-                rel="noreferrer"
-              >
-                查看发布说明
-              </Link>
-            </Typography>
-          )}
-          <Stack component="section" aria-label="本次更新内容" spacing={2} sx={{ mt: 2 }}>
-            {changes.map((log) => (
-              <Box key={log.version}>
-                <Typography variant="subtitle2">{log.version} · {log.date}</Typography>
-                <Box component="ul" sx={{ my: 0.75, pl: 2.5 }}>
-                  {log.items.map((item, index) => (
-                    <Typography key={index} component="li" variant="body2" color="text.secondary" sx={{ mb: 0.75 }}>
-                      <ChangeLogText>{item}</ChangeLogText>
-                    </Typography>
-                  ))}
-                </Box>
-              </Box>
-            ))}
-          </Stack>
-        </DialogContent>
-        <DialogActions sx={{ px: 3, py: 2 }}>
-          <Button variant="contained" onClick={() => setUpdatedFromVersion(null)}>开始使用</Button>
-        </DialogActions>
-      </Dialog>
+      {updatedFromVersion && (
+        <UpdateSuccessDialog previousVersion={updatedFromVersion} onClose={() => setUpdatedFromVersion(null)} />
+      )}
       <Menu
         anchorEl={reminderMenuAnchor}
         open={Boolean(reminderMenuAnchor)}
