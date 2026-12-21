@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="550" height="200" viewBox="0 0 550 200" font-family="Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" fill="#21354b">
+  <defs>
+    <linearGradient id="sky" x2="1" y2="1"><stop stop-color="#fff1ca"/><stop offset="1" stop-color="#ffded6"/></linearGradient>
+    <filter id="lift" x="-40%" y="-50%" width="180%" height="220%">
+      <feDropShadow dx="0" dy="6" stdDeviation="7" flood-color="#d77934" flood-opacity=".18"/>
+      <feDropShadow dx="0" dy="1" stdDeviation="1" flood-color="#233959" flood-opacity=".08"/>
+    </filter>
+    <pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="8" cy="8" r=".8" fill="#d77934" opacity=".16"/>
+    </pattern>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h550v200H0z"/>
+  <path fill="url(#grid)" d="M0 0h550v200H0z"/>
+  <ellipse cx="275" cy="100" rx="275" ry="64" fill="none" stroke="white" stroke-width="1.5" opacity=".85" transform="rotate(-13 275 100)"/>
+  <path fill="#d77934" opacity=".65" d="M65 44q0 10 10 10-10 0-10 10 0-10-10-10 10 0 10-10M483 137q0 8 8 8-8 0-8 8 0-8-8-8 8 0 8-8"/>
+  <g filter="url(#lift)" transform="rotate(-5 192 95)">
+    <rect x="93" y="27" width="202" height="145" rx="13" fill="#fff"/>
+    <path d="M93 65V40q0-13 13-13h176q13 0 13 13v25z" fill="#f4865b"/>
+    <path d="M126 21v16m136-16v16" stroke="#593b45" stroke-width="6" stroke-linecap="round"/>
+    <text x="193" y="53" font-weight="700" font-size="16" text-anchor="middle" fill="#fff">12 月</text>
+    <circle cx="142" cy="130" r="11" fill="#f4865b"/>
+    <g font-size="12" text-anchor="middle" font-weight="600">
+      <text x="116" y="87" fill="#998a87"><tspan>一</tspan><tspan x="142">二</tspan><tspan x="168">三</tspan><tspan x="194">四</tspan><tspan x="220">五</tspan><tspan x="246">六</tspan><tspan x="272">日</tspan></text>
+      <text x="116" y="111"><tspan>7</tspan><tspan x="142">8</tspan><tspan x="168">9</tspan><tspan x="194">10</tspan><tspan x="220">11</tspan><tspan x="246">12</tspan><tspan x="272">13</tspan></text>
+      <text x="116" y="134"><tspan>14</tspan><tspan x="142" fill="white">15</tspan><tspan x="168">16</tspan><tspan x="194">17</tspan><tspan x="220">18</tspan><tspan x="246">19</tspan><tspan x="272">20</tspan></text>
+      <text x="116" y="157"><tspan>21</tspan><tspan x="142">22</tspan><tspan x="168">23</tspan><tspan x="194">24</tspan><tspan x="220">25</tspan><tspan x="246">26</tspan><tspan x="272">27</tspan></text>
+    </g>
+  </g>
+  <g filter="url(#lift)" font-weight="600" font-size="13" transform="translate(21)">
+    <rect x="252" y="34" width="198" height="38" rx="9" fill="#fff"/>
+    <rect x="267" y="81" width="198" height="38" rx="9" fill="#fff"/>
+    <rect x="252" y="128" width="198" height="38" rx="9" fill="#fff"/>
+    <path d="M265 45v16" stroke="#457feb" stroke-width="4" stroke-linecap="round"/>
+    <path d="M280 92v16" stroke="#ac77da" stroke-width="4" stroke-linecap="round"/>
+    <path d="M265 139v16" stroke="#f59a34" stroke-width="4" stroke-linecap="round"/>
+    <g fill="#59677d">
+      <text x="277" y="58">08:00</text>
+      <text x="292" y="105">14:00</text>
+      <text x="277" y="152">23:59</text>
+    </g>
+    <text x="328" y="58">大学物理</text>
+    <text x="343" y="105">线性代数 · 考试</text>
+    <text x="328" y="152">实验报告</text>
+    <rect x="388" y="137" width="51" height="21" rx="10" fill="#fff0d6"/>
+    <text x="397" y="152" fill="#ae5a07" font-size="11">待提交</text>
+  </g>
+</svg>

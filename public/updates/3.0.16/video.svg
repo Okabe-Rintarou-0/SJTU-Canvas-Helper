@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="550" height="200" viewBox="0 0 550 200" font-family="Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" fill="#21354b">
+  <defs>
+    <linearGradient id="sky" x2="1" y2="1"><stop stop-color="#dbe4ff"/><stop offset="1" stop-color="#cceff8"/></linearGradient>
+    <filter id="lift" x="-40%" y="-50%" width="180%" height="220%">
+      <feDropShadow dx="0" dy="6" stdDeviation="7" flood-color="#4864ce" flood-opacity=".18"/>
+      <feDropShadow dx="0" dy="1" stdDeviation="1" flood-color="#233959" flood-opacity=".08"/>
+    </filter>
+    <pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="8" cy="8" r=".8" fill="#4864ce" opacity=".16"/>
+    </pattern>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h550v200H0z"/>
+  <path fill="url(#grid)" d="M0 0h550v200H0z"/>
+  <ellipse cx="275" cy="100" rx="275" ry="64" fill="none" stroke="white" stroke-width="1.5" opacity=".85" transform="rotate(-13 275 100)"/>
+  <path fill="#4864ce" opacity=".65" d="M65 44q0 10 10 10-10 0-10 10 0-10-10-10 10 0 10-10M483 137q0 8 8 8-8 0-8 8 0-8-8-8 8 0 8-8"/>
+  <g filter="url(#lift)">
+    <rect x="116" y="19" width="318" height="162" rx="13" fill="#14263e"/>
+    <rect x="122" y="25" width="306" height="119" rx="9" fill="#253c61"/>
+    <g stroke="#a2c6ff" fill="none" stroke-width="2" stroke-linejoin="round">
+      <path d="M154 119h99V47z" fill="#91cfff" fill-opacity=".14"/>
+      <path d="M243 119v-10h10m-68 10q0-10-6-18"/>
+    </g>
+    <g fill="#fff" font-family="Georgia,serif" font-style="italic">
+      <text x="297" y="77" font-size="23">a² + b² = c²</text>
+      <text x="200" y="135">a</text><text x="261" y="86">b</text><text x="194" y="75">c</text>
+    </g>
+    <path d="M137 154h276" stroke="#56708b" stroke-width="3" stroke-linecap="round"/>
+    <path d="M137 154h114" stroke="#70deed" stroke-width="3" stroke-linecap="round"/>
+    <circle cx="251" cy="154" r="4" fill="white"/>
+    <path d="M137 163v10l8-5zM412 167v-4h-4m-6 0h-4v4m0 2v4h4m6 0h4v-4" fill="white" stroke="white"/>
+    <text x="155" y="172" fill="white" font-size="10">18:42 / 45:00</text>
+  </g>
+  <g filter="url(#lift)">
+    <rect x="81" y="34" width="77" height="32" rx="10" fill="#5873ea"/>
+    <path fill="white" d="M94 44v12l10-6z"/>
+    <text x="110" y="55" fill="white" font-size="13" font-weight="700">第 3 节</text>
+    <rect x="310" y="97" width="157" height="56" rx="12" fill="white"/>
+    <circle cx="339" cy="125" r="18" fill="#e8edff"/>
+    <path d="M332 133a6 6 0 0 1-1-12 9 9 0 0 1 17 1 6 6 0 0 1-1 11z" fill="#5165cf"/>
+    <path d="M339 130v-9m-4 4 4-4 4 4" stroke="white" fill="none" stroke-width="1.8" stroke-linecap="round"/>
+    <text x="367" y="121" font-size="12" font-weight="600">同步到交大云盘</text>
+    <path d="M368 134h83" stroke="#e1e9ff" stroke-width="6" stroke-linecap="round"/>
+    <path d="M368 134h56" stroke="#6481ef" stroke-width="6" stroke-linecap="round"/>
+  </g>
+</svg>

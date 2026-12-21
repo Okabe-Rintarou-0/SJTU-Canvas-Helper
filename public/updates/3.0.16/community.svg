@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="550" height="200" viewBox="0 0 550 200" font-family="Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" fill="#21354b">
+  <defs>
+    <linearGradient id="sky" x2="1" y2="1"><stop stop-color="#dcefff"/><stop offset="1" stop-color="#efe6ff"/></linearGradient>
+    <filter id="lift" x="-40%" y="-50%" width="180%" height="220%">
+      <feDropShadow dx="0" dy="6" stdDeviation="7" flood-color="#6178d1" flood-opacity=".18"/>
+      <feDropShadow dx="0" dy="1" stdDeviation="1" flood-color="#233959" flood-opacity=".08"/>
+    </filter>
+    <pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="8" cy="8" r=".8" fill="#6178d1" opacity=".16"/>
+    </pattern>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h550v200H0z"/>
+  <path fill="url(#grid)" d="M0 0h550v200H0z"/>
+  <ellipse cx="275" cy="100" rx="275" ry="64" fill="none" stroke="white" stroke-width="1.5" opacity=".85" transform="rotate(-13 275 100)"/>
+  <path fill="#6178d1" opacity=".65" d="M65 44q0 10 10 10-10 0-10 10 0-10-10-10 10 0 10-10M483 137q0 8 8 8-8 0-8 8 0-8-8-8 8 0 8-8"/>
+  <g filter="url(#lift)">
+    <path d="M112 34h153q17 0 17 17v64q0 17-17 17h-91l-36 23v-23h-26q-17 0-17-17V51q0-17 17-17" fill="#fff"/>
+    <circle cx="132" cy="67" r="19" fill="#e1efff"/>
+    <g fill="#4f7fda">
+      <circle cx="132" cy="63" r="5"/>
+      <path d="M122 77a10 9 0 0 1 20 0z"/>
+    </g>
+    <text x="163" y="73" font-size="16" font-weight="700" fill="#2d518a">反馈 QQ 群</text>
+    <path d="M119 99h132m-132 13h80" stroke="#dce8fa" stroke-width="6" stroke-linecap="round"/>
+    <path d="M229 102h43q11 0 11 11v13q0 11-11 11h-5v10l-15-10h-23q-11 0-11-11v-13q0-11 11-11" fill="#5282ed"/>
+    <g fill="#fff">
+      <circle cx="237" cy="119" r="3"/><circle cx="250" cy="119" r="3"/><circle cx="263" cy="119" r="3"/>
+    </g>
+  </g>
+  <g filter="url(#lift)">
+    <path d="M307 92l58-42q9-6 18 0l58 42v62q0 10-10 10H317q-10 0-10-10z" fill="#8974db"/>
+    <rect x="318" y="58" width="112" height="98" rx="8" fill="#fff"/>
+    <text x="374" y="91" font-size="14" font-weight="700" fill="#604eb1" text-anchor="middle">助教功能维护</text>
+    <path d="M344 103h60m-48 10h36" stroke="#e3defa" stroke-width="5" stroke-linecap="round"/>
+    <path d="M307 92l67 43 67-43v62q0 10-10 10H317q-10 0-10-10z" fill="#b4a6f4"/>
+    <path d="M310 161l57-39q7-5 14 0l57 39q-3 3-7 3H317q-5 0-7-3" fill="#9884e8"/>
+    <g transform="translate(374 48)">
+      <path d="M-17 0v13q17 11 34 0V0" fill="#765ed5"/>
+      <path d="M-29-2 0-15 29-2 0 10z" fill="#5443a6"/>
+      <path d="M0-3l21 4v12" fill="none" stroke="#ffcb70" stroke-width="2" stroke-linecap="round"/>
+      <circle cx="21" cy="14" r="2.6" fill="#ffcb70"/>
+    </g>
+  </g>
+</svg>
