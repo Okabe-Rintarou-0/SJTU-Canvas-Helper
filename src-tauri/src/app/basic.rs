@@ -1135,6 +1135,18 @@ impl App {
         Ok(())
     }
 
+    #[cfg(windows)]
+    pub(crate) async fn export_drag_file(&self, id: i64, course: Option<i64>, module: bool, path: &Path) -> Result<()> {
+        // Resolve the attachment with this account. Never accept a download URL or local path from the webview.
+        let token = self.config.read().await.token.clone();
+        let file = if module {
+            self.get_reference_module_file(id, course).await?
+        } else {
+            self.client.get_reference_file(id, course, &token).await?
+        };
+        self.client.download_file_to_path(&file, &token, path, |_| {}).await
+    }
+
     pub async fn download_file<F: Fn(ProgressPayload) + Send>(
         &self,
         file: &File,

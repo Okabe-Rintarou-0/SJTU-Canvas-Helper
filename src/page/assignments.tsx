@@ -466,7 +466,7 @@ export default function AssignmentsPage() {
                 variant="h5"
                 fontWeight={700}
                 sx={{ overflowWrap: "anywhere" }}
-                {...agentDock.referenceDragProps(reference)}
+                {...agentDock.referenceDragProps(reference, baseURL.data)}
               >
                 {assignment.name}
               </Typography>

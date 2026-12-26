@@ -1,3 +1,6 @@
+import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
+import { appMessage } from "./message";
+import { BASE_URL } from "./constants";
 import { SplitDock } from "./split_context";
 import { useCallback, useContext, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { useAccountTransitioning } from "./account_transition";
@@ -5,6 +8,21 @@ import { useReferenceLocation } from "./agent_reference_location";
 import type { AgentReference, PdfExcerptReference } from "./agent_references";
 import { canvasAgentSession, type VideoSummaryChoices, type VideoSummaryDraftOptions } from "./canvas_agent_session";
 import type { VideoSummaryCache } from "./video_summary_cache";
+
+function exportPayload(reference: AgentReference, canvas = BASE_URL) {
+  if (reference.kind === "file") return { kind: "file", id: reference.fileId, name: reference.label,
+    course: reference.courseId, module: !!reference.moduleItem };
+  if (reference.kind === "assignment") return { kind: "text",
+    text: canvas + "/courses/" + reference.courseId + "/assignments/" + reference.assignmentId };
+  if (reference.kind === "video" || reference.kind === "videoLesson") {
+    // Media URLs contain short-lived playback credentials. Share the authenticated course entry.
+    const id = reference.scope.source === "canvas" ? reference.scope.id :
+      reference.kind === "video" ? reference.canvasCourseId : undefined;
+    const url = id ? BASE_URL + "/courses/" + id + "/external_tools/8329" :
+      "https://v.sjtu.edu.cn/jy-application-resourcemanage-ui/";
+    return { kind: "text", text: reference.label + " " + url };
+  }
+}
 
 function positionReferenceDragPreview(element: HTMLDivElement, { x, y }: { x: number; y: number }) {
   const horizontal = x + element.offsetWidth + 12 > window.innerWidth && x > window.innerWidth / 2
@@ -61,66 +79,99 @@ export function useCanvasAgentDock(active = true) {
     setComposerFocus(0);
   }, []);
 
-  function beginReferenceDrag(event: ReactPointerEvent<HTMLElement>, reference: AgentReference) {
-    if (!available || !event.isPrimary || event.button !== 0 || event.pointerType === "touch") return;
+  function beginReferenceDrag(event: ReactPointerEvent<HTMLElement>, reference: AgentReference, canvas?: string) {
+    if (!available || !event.isPrimary || event.button !== 0 || event.pointerType === "touch" || event.pointerType === "pen") return;
     cancelDrag.current?.();
     dragOrigin.current = undefined;
     const { pointerId, clientX: x, clientY: y, currentTarget: origin } = event;
+    const windows = navigator.userAgent.includes("Windows") && isTauri();
+    const payload = windows ? exportPayload(reference, canvas) : undefined;
+    if (windows) origin.setPointerCapture?.(pointerId);
     let dragging = false;
-    const targetAt = ({ clientX, clientY }: PointerEvent) =>
-      document.elementFromPoint(clientX, clientY)?.closest<HTMLElement>("[data-agent-drop-target]")?.dataset.agentDropTarget;
-    const close = () => {
+    const targetAt = (x: number, y: number) =>
+      document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-agent-drop-target]")?.dataset.agentDropTarget;
+    const detach = () => {
+      origin.removeEventListener("lostpointercapture", cancel);
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", drop);
       window.removeEventListener("pointercancel", cancel);
-      window.removeEventListener("keydown", escape);
+      window.removeEventListener("keydown", handleKey);
       window.removeEventListener("blur", close);
       if (origin.hasPointerCapture?.(pointerId)) origin.releasePointerCapture(pointerId);
+    };
+    const close = () => {
+      detach();
       cancelDrag.current = undefined;
       dragPosition.current = undefined;
       if (dragging) setDrag(undefined);
     };
+    const position = (x: number, y: number) => {
+      dragPosition.current = { x, y };
+      if (dragPreview.current) positionReferenceDragPreview(dragPreview.current, { x, y });
+      const target = targetAt(x, y);
+      setDrag((previous) => previous?.target === target && previous?.reference === reference ? previous : { reference, target });
+    };
+    const finish = (target?: string) => {
+      if (cancelDrag.current !== close) return;
+      close();
+      if (!target) return;
+      const { historyLoading, managingData } = canvasAgentSession.getSnapshot();
+      if (historyLoading || managingData) return;
+      const selection = { sidebar: true, reference, preservePending: true };
+      if (target === "visible" && inAgent) canvasAgentSession.addDraftReference(reference);
+      else if (target === "draft") canvasAgentSession.newConversation(undefined, selection);
+      else void canvasAgentSession.selectConversation(target, selection);
+      setSummaryChoices(undefined);
+      setShowList(false);
+      setOpen(true);
+    };
+    type Point = [number, number] | null;
     const move = (next: PointerEvent) => {
       if (next.pointerId !== pointerId) return;
       if (!dragging) {
         if (Math.hypot(next.clientX - x, next.clientY - y) < 6) return;
         dragging = true;
         dragOrigin.current = origin;
-        origin.setPointerCapture?.(pointerId);
+        if (!windows) origin.setPointerCapture?.(pointerId);
         void canvasAgentSession.loadHistory();
       }
       next.preventDefault();
-      const position = { x: next.clientX, y: next.clientY };
-      dragPosition.current = position;
-      if (dragPreview.current) positionReferenceDragPreview(dragPreview.current, position);
-      const target = targetAt(next);
-      setDrag((previous) => previous?.target === target && previous?.reference === reference ? previous : { reference, target });
+      position(next.clientX, next.clientY);
+      if (!payload) return;
+
+      // One OLE session now owns capture until release or Esc, including trips
+      // outside the webview. Only the originating page can resolve its reference.
+      detach();
+      const moves = new Channel<Point>();
+      moves.onmessage = point => {
+        if (cancelDrag.current !== close) return;
+        if (point) position(point[0] * innerWidth, point[1] * innerHeight);
+        else position(-1000, -1000);
+      };
+      void invoke<Point>("start_canvas_drag", { payload, moves }).then(point => {
+        if (cancelDrag.current !== close) return;
+        finish(point ? targetAt(point[0] * innerWidth, point[1] * innerHeight) : undefined);
+      }).catch(error => {
+        if (cancelDrag.current !== close) return;
+        close();
+        appMessage().error("拖出失败 · " + String(error));
+      });
     };
     const drop = (next: PointerEvent) => {
-      if (next.pointerId !== pointerId) return;
-      const target = dragging ? targetAt(next) : undefined;
-      close();
-      if (!target) return;
-      const { historyLoading, managingData } = canvasAgentSession.getSnapshot();
-      if (historyLoading || managingData) return;
-      const selection = { sidebar: true, reference, preservePending: true };
-      if (target === "draft") canvasAgentSession.newConversation(undefined, selection);
-      else void canvasAgentSession.selectConversation(target, selection);
-      setSummaryChoices(undefined);
-      setShowList(false);
-      setOpen(true);
+      if (next.pointerId === pointerId) finish(dragging ? targetAt(next.clientX, next.clientY) : undefined);
     };
     const cancel = (next: PointerEvent) => { if (next.pointerId === pointerId) close(); };
-    const escape = (next: KeyboardEvent) => {
+    const handleKey = (next: KeyboardEvent) => {
       if (next.key !== "Escape" || !dragging) return;
       next.preventDefault();
       close();
     };
+    origin.addEventListener("lostpointercapture", cancel);
     cancelDrag.current = close;
     window.addEventListener("pointermove", move, { passive: false });
     window.addEventListener("pointerup", drop);
     window.addEventListener("pointercancel", cancel);
-    window.addEventListener("keydown", escape);
+    window.addEventListener("keydown", handleKey);
     window.addEventListener("blur", close);
   }
 
@@ -134,12 +185,12 @@ export function useCanvasAgentDock(active = true) {
     referenceDrag: available ? drag : undefined,
     setReferenceDragPreview,
     beginReferenceDrag,
-    referenceDragProps(reference?: AgentReference) {
+    referenceDragProps(reference?: AgentReference, canvas?: string) {
       if (!available || !reference) return {};
       const dragging = drag?.reference.id === reference.id;
       const style: CSSProperties = { cursor: dragging ? "grabbing" : "grab", userSelect: "none", opacity: dragging ? 0.55 : undefined };
-      return { onPointerDown: (event: ReactPointerEvent<HTMLElement>) => beginReferenceDrag(event, reference),
-        style, title: "拖动到 Agents 以添加引用" };
+      return { onPointerDown: (event: ReactPointerEvent<HTMLElement>) => beginReferenceDrag(event, reference, canvas),
+        style, title: navigator.userAgent.includes("Windows") ? (reference.kind === "file" ? "拖到 Agents 引用，或拖到文件夹保存" : "拖到 Agents 引用，或拖出窗口分享链接") : "拖动到 Agents 以添加引用" };
     },
     // Pointer capture can dispatch a click to the source even after a drop.
     isReferenceDragClick: (element: HTMLElement) => dragOrigin.current === element,

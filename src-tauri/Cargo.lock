@@ -10004,6 +10004,8 @@ dependencies = [
  "tracing-subscriber",
  "urlencoding",
  "uuid",
+ "windows",
+ "windows-core 0.61.2",
  "windows-sys 0.61.2",
  "zip 4.3.0",
 ]

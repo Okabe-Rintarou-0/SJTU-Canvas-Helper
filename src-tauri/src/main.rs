@@ -22,6 +22,8 @@ mod app;
 mod canvas_agent;
 mod client;
 mod diagnostics;
+#[cfg(windows)]
+mod system_drag;
 mod error;
 mod external_agent;
 mod agent_reference;
@@ -1675,6 +1677,8 @@ async fn main() -> Result<()> {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
+            #[cfg(windows)]
+            system_drag::start_canvas_drag,
             app_data,
             read_log_content,
             read_diagnostic_report,
