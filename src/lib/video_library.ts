@@ -100,6 +100,7 @@ export interface SubtitleProofreadResult {
     promptTokens: number;
     completionTokens: number;
     cached: boolean;
+    glossary?: string[];
     displayCues?: number;
     excludeFromSummary?: { id: number; reason: "chatter" }[];
     topic?: string | null;

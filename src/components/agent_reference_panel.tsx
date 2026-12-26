@@ -78,8 +78,8 @@ function ReferencedVideo({ reference, seekRequest, active, onClose }: {
   const seconds = timeMs == null ? undefined : timeMs / 1000;
   if (result?.error) return <Alert severity="error">无法打开录像。{result.error}</Alert>;
   if (!session) return <CircularProgress size={22} aria-label="正在读取录像" />;
-  return <VideoLibraryPlayer compact visible={active} session={session} initialKey={recordingKey}
-    seconds={seconds} seekRequest={seekRequest} onClose={onClose} />;
+  return <VideoLibraryPlayer compact visible={active} referenceCourseId={canvasReferenceCourseId(reference)} session={session} initialKey={recordingKey}
+    recordingReference={() => reference} seconds={seconds} seekRequest={seekRequest} onClose={onClose} />;
 }
 
 function ReferencedLesson({ reference, active, onClose }: {
@@ -92,7 +92,11 @@ function ReferencedLesson({ reference, active, onClose }: {
   const first = videos.find((video) => video.playable || video.alternatives?.some((item) => item.playable)) ?? videos[0];
   return <Stack spacing={1}>
     {!!unavailable && <Alert severity="warning">有 {unavailable} 个小节暂时无法打开。</Alert>}
-    <VideoLibraryPlayer compact visible={active} session={{ id: reference.lessonId, title: reference.label, videos }}
+    <VideoLibraryPlayer compact visible={active} referenceCourseId={canvasReferenceCourseId(reference)} session={{ id: reference.lessonId, title: reference.label, videos }}
+      recordingReference={(video) => {
+        const target = reference.recordings.find(item => item.recordingKey === recordingKey(video));
+        return target && { ...target, kind: "video", id: "ui-video-" + target.recordingKey, label: video.videoName };
+      }}
       initialKey={recordingKey(first)} onClose={onClose} />
   </Stack>;
 }

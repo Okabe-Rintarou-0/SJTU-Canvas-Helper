@@ -175,6 +175,34 @@ describe("video player compatibility", () => {
     await waitFor(() => expect(video.querySelector("track")).toHaveAttribute("src", "blob:caption-2"));
     expect(revoke).toHaveBeenCalledWith("blob:caption-1");
   });
+  it("cancels only the active proofreading turn and allows another attempt", async () => {
+    vi.stubGlobal("URL", class extends URL { static createObjectURL = () => "blob:original"; static revokeObjectURL = vi.fn(); });
+    const turns: string[] = [];
+    let cancel: () => void;
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      const data = args as { requestId: string; canvasCourseId: number };
+      if (command === "proofread_video_subtitles") {
+        expect(data.canvasCourseId).toBe(10);
+        turns.push(data.requestId);
+        if (turns.length > 1) throw new Error("retry reached model");
+        return new Promise<never>((_, reject) => { cancel = () => reject(new Error("精校已取消")); });
+      }
+      if (command === "stop_canvas_agent") {
+        expect(data.requestId).toBe(turns[0]);
+        cancel();
+        return undefined as never;
+      }
+      return captions("1\n00:00:01,000 --> 00:00:02,000\n原文\n") as never;
+    });
+    await load();
+    fireEvent.click(screen.getByRole("button", { name: "字幕" }));
+    fireEvent.click(await screen.findByRole("button", { name: "AI 精校字幕" }));
+    fireEvent.click(await screen.findByRole("button", { name: "取消精校" }));
+    fireEvent.click(await screen.findByRole("button", { name: "AI 精校字幕" }));
+    await screen.findByText(/retry reached model/);
+    expect(new Set(turns).size).toBe(2);
+    expect(document.querySelector("track")).toHaveAttribute("src", "blob:original");
+  });
   it("keeps the existing caption track when proofreading fails", async () => {
     vi.stubGlobal("URL", class extends URL { static createObjectURL = () => "blob:original"; static revokeObjectURL = vi.fn(); });
     vi.mocked(invoke).mockImplementation(async (command: string) => {

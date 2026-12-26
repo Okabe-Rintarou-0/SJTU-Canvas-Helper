@@ -23,6 +23,75 @@ beforeEach(() => { vi.resetAllMocks(); dataMock.reset(); localStorage.clear(); }
 afterEach(cleanup);
 
 describe("Canvas Agent lifetime", () => {
+  it("keeps proofreading in the background and restores the recording for follow-ups", async () => {
+    const session = new CanvasAgentSession();
+    await session.loadHistory();
+    session.update({ input: "待发送的草稿" });
+    const ref: AgentReference = { kind: "video", id: "video-1", recordingKey: "canvas:1",
+      scope: { source: "canvas", id: 42 }, label: "课堂录像" };
+    const task = await session.beginProofread("turn", ref.recordingKey, ref, "第一节", "Default");
+    const tool = { id: "slides", name: "read_slides", label: "查阅本节幻灯片", input: {},
+      durationMs: null, resultCount: null, failure: null };
+    task.event({ type: "status", text: "正在分析字幕" });
+    task.event({ type: "tool", tool: { ...tool, status: "running" } });
+    expect(session.getSnapshot()).toMatchObject({ runningIds: ["turn"], input: "待发送的草稿" });
+    await session.selectConversation("turn", { sidebar: true });
+    expect(session.getSnapshot()).toMatchObject({ loading: true, canStop: true });
+    expect(session.getSnapshot().messages[1].activities).toMatchObject([{ kind: "tool", status: "running" }]);
+    task.event({ type: "tool", tool: { ...tool, status: "completed", durationMs: 900, resultCount: 2 } });
+    task.event({ type: "reasoning", id: "proofread-basis", text: "讲义采用 FFT。" });
+    await task.finish("修改 2 句", "success");
+    const reopened = new CanvasAgentSession();
+    await reopened.loadHistory();
+    const { updatedAt, unread } = reopened.getSnapshot().conversations[0];
+    expect(unread).toBe(true);
+    await reopened.markRead("turn");
+    const restored = new CanvasAgentSession();
+    await restored.loadHistory();
+    expect(restored.getSnapshot().conversations[0]).toMatchObject({ updatedAt, unread: false });
+    await reopened.selectConversation("turn");
+    expect(reopened.getSnapshot().messages[1].activities).toMatchObject([
+      { kind: "tool", status: "completed", durationMs: 900, resultCount: 2 },
+      { kind: "reasoning", text: "讲义采用 FFT。" },
+    ]);
+    mocks.invoke.mockImplementation(async command => command === "canvas_agent_chat" ? { text: "修订说明", references: [] } : null);
+    await reopened.send("为什么这样改？");
+    expect(mocks.invoke).toHaveBeenCalledWith("canvas_agent_chat", expect.objectContaining({
+      messages: [expect.objectContaining({ content: expect.stringContaining(ref.recordingKey) }),
+        expect.objectContaining({ content: "修改 2 句" }), expect.objectContaining({ content: "为什么这样改？" })],
+    }));
+    const onUpdate = vi.fn();
+    const unsubscribe = reopened.subscribeSubtitles(onUpdate);
+    mocks.invoke.mockImplementation(async (command, args) => {
+      if (command !== "canvas_agent_chat") return null;
+      expect(args.proofreadTarget).toMatchObject({ recordingKey: ref.recordingKey, scope: ref.scope });
+      args.onEvent.onmessage({ type: "subtitle_update", key: "canvas:other" });
+      args.onEvent.onmessage({ type: "subtitle_update", key: ref.recordingKey, track: { srt: "FFT" } });
+      return { text: "修改 1 句", references: [] };
+    });
+    await reopened.send("保留 FFT");
+    expect(onUpdate).toHaveBeenCalledTimes(1);
+    unsubscribe();
+    expect(reopened.getSnapshot().conversations).toMatchObject([{ id: "turn", proofreadKey: "canvas:1", courseId: 42 }]);
+    expect(reopened.getSnapshot().messages.map(item => item.content)).toEqual([
+      expect.any(String), "修改 2 句", "为什么这样改？", "修订说明", expect.stringContaining("保留 FFT"), "修改 1 句",
+    ]);
+  });
+
+  it("routes stop to the active subtitle request and drops late completion after reset", async () => {
+    const session = new CanvasAgentSession();
+    const ref: AgentReference = { kind: "video", id: "video-1", recordingKey: "canvas:1",
+      scope: { source: "canvas", id: 42 }, label: "课堂录像" };
+    const task = await session.beginProofread("turn", ref.recordingKey, ref, "第一节");
+    await session.selectConversation("turn");
+    await session.stop();
+    expect(mocks.invoke).toHaveBeenCalledWith("stop_canvas_agent", { requestId: "turn" });
+    session.reset();
+    await task.finish("精校已取消", "cancelled");
+    await session.loadHistory();
+    expect(session.getSnapshot().conversations).toHaveLength(0);
+  });
+
   it("keeps saved Canvas history and supported preferences when an external Agent is retired", async () => {
     const collection = "canvas-agent";
     const put = (category: "history" | "state", key: string, value: unknown) =>

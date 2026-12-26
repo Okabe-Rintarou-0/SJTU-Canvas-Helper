@@ -68,7 +68,7 @@ const AGENT_NAMES: Record<AgentProvider, string> = { canvas: "Canvas Agent", ...
 const historyLabels = { chat: "普通对话", ...SUMMARY_KIND_LABELS };
 type HistoryKind = keyof typeof historyLabels;
 const historyKinds = Object.keys(historyLabels) as HistoryKind[];
-const defaultHistoryKinds = historyKinds;
+const defaultHistoryKinds = historyKinds.filter(kind => kind !== "subtitleProofread");
 const historyKindsKey = "canvas-agent-history-kinds";
 
 function readHistoryKinds() {
@@ -298,6 +298,11 @@ const Message = memo(function Message({ message, progress, canStop, onOpenRefere
       "& pre": { overflow: "auto", bgcolor: "action.hover", borderRadius: "6px", p: 1.25, fontSize: "0.875em" },
     }}>
       <AgentTurnActivity message={message} />
+      {!!message.proofreadSteps?.length && <Box component="details" sx={{ color: "text.secondary", typography: "body2", mb: 1,
+        "& summary": { cursor: "pointer", lineHeight: "28px" }, "& ol": { my: 0.5, pl: 3 } }}>
+        <summary>精校过程 · {message.proofreadSteps.length} 步</summary>
+        <ol>{message.proofreadSteps.map((step, index) => <li key={index}>{step}</li>)}</ol>
+      </Box>}
       {message.content && (
         <Box data-agent-reply={message.pending || message.error ? undefined : ""} sx={{ color: message.error ? "error.main" : "text.primary" }}>
           <AssistantText content={message.content} pending={message.pending} />
@@ -363,7 +368,7 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
   const [kinds, setKinds] = useState(readHistoryKinds);
   const [filterAnchor, setFilterAnchor] = useState<HTMLElement | null>(null);
   const filterCounts = useMemo(() => {
-    const counts = { chat: 0, fileSummary: 0, videoSummary: 0 };
+    const counts = { chat: 0, fileSummary: 0, videoSummary: 0, subtitleProofread: 0 };
     for (const chat of conversations) counts[conversationSummaryKind(chat) ?? "chat"]++;
     return counts;
   }, [conversations]);
@@ -434,8 +439,9 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
   const providerDisabled = provider !== "canvas" && !externalAgentEnabled(provider, config);
   const lastReply = messages[messages.length - 1];
   const lastPrompt = messages[messages.length - 2];
-  const failedPrompt = lastReply?.error && lastPrompt?.role === "user" ? lastPrompt : undefined;
-  const editablePrompt = currentId && !busy && provider === "canvas" && lastReply?.role === "assistant" && !lastReply.pending
+  const initialProofread = lastReply?.proofread || !!lastReply?.proofreadSteps;
+  const failedPrompt = !initialProofread && lastReply?.error && lastPrompt?.role === "user" ? lastPrompt : undefined;
+  const editablePrompt = !initialProofread && currentId && !busy && provider === "canvas" && lastReply?.role === "assistant" && !lastReply.pending
     && lastPrompt?.role === "user" ? lastPrompt : undefined;
   const editOpen = !!editingPrompt && editablePrompt?.id === editingPrompt.id && visible;
   const openEditPrompt = useCallback((item: CanvasAgentChatMessage) => setEditingPrompt({ id: item.id, content: item.content }), []);
@@ -980,7 +986,7 @@ export function CanvasAgentWorkspace({ embedded = false, visible = true, compose
                 historyKey={currentId ?? `draft:${provider}`}
                 onSend={send} sendWithModifier={!!config?.agent_send_with_modifier}
                 disabled={changingAccount}
-                placeholder={pdfQuestionDraft ? "想问这段 PDF 摘录的什么？" : timedVideoDraft
+                placeholder={current?.proofreadKey ? "询问校订依据，或直接描述需要修改的字幕" : pdfQuestionDraft ? "想问这段 PDF 摘录的什么？" : timedVideoDraft
                   ? "想问这个时间点附近的什么？" : "描述你的需求，@ 引用资料，$ 引用会话"}
               />
               <Stack direction="row" flexWrap="wrap" alignItems="center" gap={0.5}>

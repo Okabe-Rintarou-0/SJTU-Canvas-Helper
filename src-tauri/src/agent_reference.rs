@@ -24,7 +24,7 @@ impl Scope {
             .or_else(|| positive(&input["teaching_class_id"]).map(Self::VideoSpace))
     }
 
-    fn course(self) -> Result<VideoCourseScope> {
+    pub(crate) fn course(self) -> Result<VideoCourseScope> {
         match self {
             Self::Canvas(id) if id > 0 => Ok(VideoCourseScope::Canvas(id)),
             Self::VideoSpace(id) if id > 0 => Ok(VideoCourseScope::VideoSpace(id)),

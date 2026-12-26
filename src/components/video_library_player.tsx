@@ -1,3 +1,6 @@
+import SubtitlesOutlinedIcon from "@mui/icons-material/SubtitlesOutlined";
+import { canvasAgentSession, type AgentEvent } from "../lib/canvas_agent_session";
+import type { AgentReference } from "../lib/agent_references";
 import VideoPlayerControls, { PlayerIcon, PlayerPill, type PlayerPanel } from "./video_player_controls";
 import CheckRoundedIcon from "@mui/icons-material/CheckRounded";
 import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
@@ -5,7 +8,7 @@ import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
 import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
 import SwapHorizRoundedIcon from "@mui/icons-material/SwapHorizRounded";
 import ChatBubbleOutlineRoundedIcon from "@mui/icons-material/ChatBubbleOutlineRounded";
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { Alert, Box, Button, Chip, CircularProgress, Card, Dialog, DialogActions, DialogContent, DialogTitle, Divider, FormControlLabel, IconButton, Popover, Slider, Stack, Switch, Tooltip, Typography } from "@mui/material";
 import Draggable from "react-draggable";
@@ -39,11 +42,13 @@ function playbackURL(url: string, port: number, source: CanvasVideo["source"]): 
 }
 
 type PlayerProps = {
-  course?: DownloadCourse; account?: string; syncStatus?: VideoSyncStatus; initialSource?: PlaybackSource;
+  course?: DownloadCourse; referenceCourseId?: number; account?: string; syncStatus?: VideoSyncStatus; initialSource?: PlaybackSource;
   session: VideoSession; initialKey: string; seconds?: number; seekRequest?: string; compact?: boolean; visible?: boolean;
   onActiveChange?: (key: string) => void; topics?: Record<string, string>;
   onTopicChange?: (key: string, topic: string) => void; onClose: () => void; onSummarize?: (video: CanvasVideo) => void;
   onDownload?: (video: CanvasVideo, track: number) => void;
+  recordingReference?: (video: CanvasVideo) => AgentReference | undefined;
+  onOpenProofread?: (id: string) => void;
   onAsk?: (video: CanvasVideo, timeMs: number) => boolean;
 };
 
@@ -60,7 +65,7 @@ type PlaybackPrompt = { key: string; kind: "leading" | "trailing" | "ended" | "t
 const subtitleLabels = { canvas: "Canvas 原始字幕", canvasAi: "Canvas AI+", local: "AI 精校字幕" };
 const emptyPlayback = { paused: true, time: 0, duration: 0, buffered: [] as { start: number; end: number }[] };
 
-function PlayerSession({ session, course, account, syncStatus, initialSource, initialKey, seconds = 0, seekRequest, compact, visible = true, onActiveChange, topics = {}, onTopicChange, onClose, onSummarize, onDownload, onAsk }: PlayerProps) {
+function PlayerSession({ session, course, referenceCourseId, account, syncStatus, initialSource, initialKey, seconds = 0, seekRequest, compact, visible = true, onActiveChange, topics = {}, onTopicChange, onClose, onSummarize, onDownload, onAsk, recordingReference, onOpenProofread }: PlayerProps) {
   const [active, setActive] = useState(() => session.videos.some((v) => recordingKey(v) === initialKey) ? initialKey : recordingKey(session.videos.find((v) => canPlayRecording(v, syncStatus)) ?? session.videos[0]));
   useEffect(() => { onActiveChange?.(active); }, [active, onActiveChange]);
   const [tracks, setTracks] = useState<VideoPlayInfo[]>([]);
@@ -121,6 +126,7 @@ function PlayerSession({ session, course, account, syncStatus, initialSource, in
   const selectedSubtitle = mediaKey === active ? subtitleVersions.find((track) => track.source === subtitleSource) : undefined;
   const [subtitleLoading, setSubtitleLoading] = useState(true);
   const [subtitleError, setSubtitleError] = useState(false);
+  const proofreadRequest = useRef<string | undefined>(undefined);
   const [proofreading, setProofreading] = useState<{ key: string; running: boolean; message: string; error?: boolean }>();
   const activeRef = useRef(active);
   activeRef.current = active;
@@ -195,27 +201,98 @@ function PlayerSession({ session, course, account, syncStatus, initialSource, in
     const element = mainRef.current;
     if (!element || !Number.isFinite(element.currentTime)) return;
     const timeMs = Math.max(0, Math.round(element.currentTime * 1000));
-    if (onAsk?.(video, timeMs) && !element.paused) element.pause();
+    const opened = onAsk?.(video, timeMs);
+    if (!opened) return;
+    setPanel(undefined);
+    if (fullscreen) void toggleFullscreen();
+    if (!element.paused) element.pause();
   };
 
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  const hasProofreadHistory = !!onOpenProofread;
+  useEffect(() => { if (hasProofreadHistory && visible) void canvasAgentSession.loadHistory(); }, [hasProofreadHistory, visible, account]);
+  const proofreadId = useSyncExternalStore(canvasAgentSession.subscribe, () => {
+    if (!onOpenProofread) return;
+    // A follow-up on an older run must not replace the latest run for this recording.
+    let latest: { id: string; time: string } | undefined;
+    for (const chat of canvasAgentSession.getSnapshot().conversations) {
+      if (chat.proofreadKey !== active) continue;
+      const time = chat.proofreadAt ?? chat.updatedAt;
+      if (!latest || time > latest.time) latest = { id: chat.id, time };
+    }
+    return latest?.id;
+  });
+  const openProofread = () => {
+    if (!proofreadId || !onOpenProofread) return;
+    setPanel(undefined);
+    if (fullscreen) void toggleFullscreen();
+    onOpenProofread(proofreadId);
+  };
+  const installTrack = useCallback((key: string, track: VideoSubtitleTrack, topic?: string | null) => {
+    if (key !== activeRef.current) return;
+    if (validVideoTopic(topic)) onTopicChange?.(key, topic);
+    setSubtitleSrt(track.srt);
+    setSubtitleSource("local");
+    setShowChatter(false);
+    setSubtitleVersions(previous => [track, ...previous.filter(item => item.source !== "local")]);
+    subtitleChoices.current.set(key, "local");
+  }, [onTopicChange]);
+  useEffect(() => canvasAgentSession.subscribeSubtitles(({ key, track, topic }) => {
+    if (key !== activeRef.current) return;
+    installTrack(key, track, topic);
+    setProofreading({ key, running: false, message: "已更新本节精校字幕" });
+  }), [installTrack]);
+
   const proofread = async () => {
-    if (proofreading?.running) return;
+    if (proofreadRequest.current) return;
+    const requestId = crypto.randomUUID();
+    proofreadRequest.current = requestId;
+    const reference = recordingReference?.(video);
+    const canvasCourseId = referenceCourseId ?? (reference?.kind === "video"
+      ? reference.scope.source === "canvas" ? reference.scope.id : reference.canvasCourseId
+      : Number(course?.id));
+    const refresh = subtitleVersions.some(track => track.source === "local");
     const key = recordingKey(video);
     setProofreading({ key, running: true, message: "正在准备字幕精校" });
-    const onStatus = new Channel<string>();
-    onStatus.onmessage = (message) => { if (mounted.current) setProofreading({ key, running: true, message }); };
+    const onEvent = new Channel<AgentEvent>();
+    let conversation: Awaited<ReturnType<typeof canvasAgentSession.beginProofread>> | undefined;
+    onEvent.onmessage = (event) => {
+      conversation?.event(event);
+      const message = event.type === "status" ? event.text :
+        event.type === "tool" && event.tool.status === "running" ? "正在" + event.tool.label : undefined;
+      if (!message) return;
+      if (mounted.current && proofreadRequest.current === requestId) setProofreading({ key, running: true, message });
+    };
     try {
-      const { material, report, track } = await invoke<SubtitleProofreadResult>("proofread_video_subtitles", { request: recordingRequest(video), onStatus });
+      if (reference) {
+        const title = [video.courseBeginTime?.slice(0, 16), video.videoName || session.title].filter(Boolean).join(" · ");
+        conversation = await canvasAgentSession.beginProofread(requestId, key, reference, title, account);
+      }
+      const { material, report, track } = await invoke<SubtitleProofreadResult>("proofread_video_subtitles", {
+        request: recordingRequest(video), requestId, refresh, onEvent,
+        canvasCourseId: canvasCourseId && Number.isSafeInteger(canvasCourseId) && canvasCourseId > 0 ? canvasCourseId : undefined,
+      });
+      void conversation?.finish([
+        report.cached ? "已复用本节的精校字幕。" : `精校完成，共 ${report.lineCount} 句，修改 ${report.changedLines} 句。`,
+        report.topic && `主题 · ${report.topic}`,
+        report.glossary?.length && `课程术语 · ${report.glossary.join("、")}`,
+        material.warnings?.join("；"),
+      ].filter(Boolean).join("\n\n"), "success");
       if (mounted.current) {
-        if (validVideoTopic(report.topic)) onTopicChange?.(key, report.topic);
-        if (activeRef.current === key) { setSubtitleSrt(material.srt); setSubtitleSource("local"); setShowChatter(false);
-          setSubtitleVersions((previous) => [track ?? { source: "local", srt: material.srt, fullSrt: material.srt, chatterCount: 0 }, ...previous.filter((item) => item.source !== "local")]);
-          subtitleChoices.current.set(key, "local"); }
+        if (activeRef.current !== key && validVideoTopic(report.topic)) onTopicChange?.(key, report.topic);
+        installTrack(key, track ?? { source: "local", srt: material.srt, fullSrt: material.srt, chatterCount: 0 }, report.topic);
         setProofreading({ key, running: false, message: `${report.cached ? "已复用精校结果" : `精校完成 · ${(report.elapsedMs / 1000).toFixed(1)} 秒`} · 修改 ${report.changedLines} 句${report.topic ? ` · ${report.topic}` : ""}${material.warnings?.length ? `；${material.warnings.join("；")}` : " · 已保存"}` });
       }
     } catch (error) {
-      if (mounted.current) setProofreading({ key, running: false, message: `字幕精校失败：${videoErrorMessage(error)}；继续使用当前字幕。`, error: true });
+      const reason = videoErrorMessage(error);
+      const cancelled = reason.includes("精校已取消");
+      void conversation?.finish(cancelled ? "精校已取消" : `精校失败，${reason}`, cancelled ? "cancelled" : "error");
+      if (mounted.current) setProofreading(cancelled
+        ? { key, running: false, message: "精校已取消" }
+        : { key, running: false, message: `字幕精校失败：${reason}；继续使用当前字幕。`, error: true });
+    } finally {
+      onEvent.onmessage = () => {};
+      proofreadRequest.current = undefined;
     }
   };
 
@@ -568,10 +645,16 @@ function PlayerSession({ session, course, account, syncStatus, initialSource, in
   useEffect(() => {
     if (!visible) return;
     const key = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
-      if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable]:not([contenteditable=false]), [role=textbox], [role=combobox], [role=slider], [role=menu]")) return;
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey
+          || document.querySelector(".MuiModal-root:not([aria-hidden=true])")) return;
+      if (event.target instanceof Element) {
+        if (event.target.closest("input, textarea, select, [contenteditable]:not([contenteditable=false]), [role=textbox], [role=combobox], [role=slider], [role=menu], [role=separator], [role=tablist], [role=tree], [role=dialog]")) return;
+        if ((compact || event.target.closest("aside, header")) && !stageRef.current?.contains(event.target)) return;
+      }
+      const pane = mainRef.current?.closest("[data-pane]");
+      if (pane && document.querySelector("[data-pane=secondary]") && !pane.contains(event.target as Node)) return;
       const shortcut = event.code === "Space" ? " " : event.key.toLowerCase();
-      if (shortcut === " " && event.target instanceof Element && event.target.closest("button, a")) return;
+      if (shortcut === " " && event.target instanceof Element && event.target.closest("button, a, summary, [role=button]")) return;
       const element = mainRef.current;
       if (!element) return;
       switch (shortcut) {
@@ -719,13 +802,13 @@ function PlayerSession({ session, course, account, syncStatus, initialSource, in
   const hideNativeCaptions = (track: HTMLTrackElement | null) => {
     if (track?.track) track.track.mode = "hidden";
   };
+  const supportsProofread = !!subtitleSrt && !subtitleVersions.some(track => track.source === "canvasAi");
   const activeProofread = proofreading?.key === active ? proofreading : undefined;
+  const proofreadBatch = activeProofread?.running && activeProofread.message.match(/(\d+\/\d+)\s*批/)?.[1];
   const alerts = <>
     {error && (proxyError
       ? <PlaybackProxyAlert error={proxyError} onRetry={() => setRetry((value) => value + 1)} />
       : <Alert severity="error" action={<Button onClick={() => setRetry((value) => value + 1)}>重试</Button>}>{error}</Alert>)}
-    {activeProofread && (activeProofread.running || activeProofread.error) && <Alert
-      severity={activeProofread.error ? "error" : "info"} icon={activeProofread.running ? <CircularProgress size={18} /> : undefined}>{activeProofread.message}</Alert>}
   </>;
   const popoverContent: Record<PlayerPanel, ReactNode> = {
     chapters: chapters.map((chapter) => {
@@ -794,13 +877,19 @@ function PlayerSession({ session, course, account, syncStatus, initialSource, in
       {!subtitleSrt && <Typography sx={{ fontSize: 12, color: "rgba(255,255,255,.58)" }}>
         {subtitleStatus}
       </Typography>}
-      {!!subtitleSrt && !subtitleVersions.some((track) => track.source === "canvasAi") && <>
+      {supportsProofread && <>
         {panelDivider}
-        {subtleAction(
-          proofreading?.running ? "精校中…" : subtitleVersions.some((track) => track.source === "local") ? "重新精校字幕" : "AI 精校字幕",
-          () => void proofread(),
-          loading || !!proofreading?.running,
-          "将当前小节字幕发送至设置中的模型服务，精校后更新播放字幕并生成课程主题。",
+        {activeProofread?.running ? subtleAction("取消精校", () => {
+          const requestId = proofreadRequest.current;
+          if (requestId) void invoke("stop_canvas_agent", { requestId }).catch(() => {
+            if (mounted.current && proofreadRequest.current === requestId) {
+              setProofreading({ key: active, running: true, message: "未能取消精校，请重试" });
+            }
+          });
+        }) : subtleAction(
+            subtitleVersions.some((track) => track.source === "local") ? "重新精校字幕" : "AI 精校字幕",
+            () => void proofread(), loading || !!proofreading?.running,
+            "按需查阅本节幻灯片和本课讲义，精校后可切回原字幕。重新精校将再次调用模型。",
         )}
       </>}
     </>,
@@ -937,7 +1026,7 @@ function PlayerSession({ session, course, account, syncStatus, initialSource, in
           {fullscreen && <Stack spacing={0.5} sx={{ pointerEvents: "auto" }}>{alerts}</Stack>}
           {sourceNotice && <PlayerPill onDismiss={() => setSourceNotice("")}>{sourceNotice}</PlayerPill>}
           {downloadNotice && <PlayerPill onDismiss={() => setDownloadNotice("")}>{downloadNotice}</PlayerPill>}
-          {activeProofread && !activeProofread.running && !activeProofread.error &&
+          {activeProofread && !activeProofread.running &&
             <PlayerPill onDismiss={() => setProofreading(undefined)}>{activeProofread.message}</PlayerPill>}
         </Stack>
         {currentPrompt && <Box sx={{
@@ -1009,11 +1098,18 @@ function PlayerSession({ session, course, account, syncStatus, initialSource, in
           {quietSuggestion && <Button size="small" onClick={() => chooseAudio(0)}>检测到无声 · 借用机位 1 声音</Button>}
         </Stack>
         <Stack direction="row" alignItems="center" gap={0.25} flexWrap="wrap" sx={{ ml: "auto" }}>
-          {onAsk && <Button size="small" startIcon={<ChatBubbleOutlineRoundedIcon />} onClick={askAtCurrentTime}
-            disabled={loading || !mainUrl || !!error} title="引用当前位置并提问">问 Agents</Button>}
-          {onSummarize && <Button size="small" startIcon={<AutoAwesomeRoundedIcon />} disabled={!canSummarizeRecording(video)} onClick={() => onSummarize(video)}>总结当前小节</Button>}
+          {onAsk && <Button size="small" startIcon={<ChatBubbleOutlineRoundedIcon />} onClick={() => askAtCurrentTime()}
+            disabled={loading || !mainUrl || !!error} title="引用当前位置并提问" aria-label="问 Agents">提问</Button>}
+          {onSummarize && <Button size="small" startIcon={<AutoAwesomeRoundedIcon />} disabled={!canSummarizeRecording(video)} title="总结当前小节" aria-label="总结当前小节" onClick={() => onSummarize(video)}>总结</Button>}
+          {(proofreadId || supportsProofread) && <Button size="small"
+            startIcon={activeProofread?.running ? <CircularProgress size={14} color="inherit" /> : <SubtitlesOutlinedIcon />}
+            disabled={!proofreadId && (loading || !!proofreading?.running)}
+            title={activeProofread?.running ? activeProofread.message : proofreadId ? "查看精校过程或继续提问" : "用本课资料精校当前小节字幕"}
+            onClick={proofreadId ? openProofread : () => void proofread()}>
+            {activeProofread?.running ? proofreadBatch ? "精校 " + proofreadBatch : "精校中" : proofreadId ? "精校记录" : "精校"}
+          </Button>}
           {tracks[main] && <Button size="small" startIcon={<DownloadRoundedIcon />}
-            onClick={() => setDownload({ video, track: tracks[main], index: main })}>下载当前小节</Button>}
+            onClick={() => setDownload({ video, track: tracks[main], index: main })} title="下载当前小节" aria-label="下载当前小节">下载</Button>}
           {primarySource === "cloud" && cloudFile && <Button size="small" onClick={() => {
             void openVideoCloudFile(cloudFile.path).catch((error) => setSourceNotice(`打开云盘文件失败：${videoErrorMessage(error)}`));
           }}>在浏览器打开云盘视频</Button>}

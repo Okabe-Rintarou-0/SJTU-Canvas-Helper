@@ -134,6 +134,8 @@ export interface CanvasAgentChatMessage {
     createdAt: string;
     pending?: boolean;
     activities?: CanvasAgentActivity[];
+    proofread?: boolean;
+    proofreadSteps?: string[]; // Legacy status-only runs
     interactions?: AgentInteractionRecord[];
     references?: AgentReference[];
     generateRecordingTopics?: boolean;

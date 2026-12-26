@@ -1,4 +1,5 @@
 use super::{Client, LlmSnapshot};
+use crate::canvas_agent::turn::{self, TaskTools};
 use crate::{
     error::{AppError, Result},
     model::{
@@ -21,19 +22,20 @@ use tokio::sync::Mutex;
 pub const POLICY: &str = "subtitle-proofread-v7";
 pub const TOPIC_MAX_CHARS: usize = 24;
 const SYSTEM_PROTOCOL: &str = r#"只输出JSON对象：{"complete":true,"edits":[{"id":整数,"text":"修改后的本句全文"}],"joinNext":[整数]}。
-检查完本批全部待校对句子后complete才为true；edits仅列实际改动句子，joinNext仅列本批内相邻边界；没有则用空数组。禁止返回只读上下文id、时间戳、解释或其他字段。"#;
+检查完本批全部待校对句子后complete才为true；edits仅列实际改动句子，joinNext仅填当前 rows 中相邻两行的前一个全局 id，最后一行不可填，不可重复；没有则用空数组。禁止返回只读上下文id、时间戳、解释或其他字段。"#;
 
 const TOPIC_INSTRUCTION: &str = r#"主题（已启用）
 - topic概括本小节具体授课内容，纯文本、不超过24个字符，如“CNN：输出尺寸、池化”“LR：分析、项目集构造”；证据不足为null。
 - 并列重点用“、：；”等标点，避免“与、及、和、and”串联；优先惯用英文缩写，不创造缩写。
 - 不重复课程名、日期、教师或讲次，不输出Markdown、公式或解释。"#;
 
-const PLAN_PROTOCOL: &str = r#"只输出JSON：{"topic":null,"terms":["术语"],"leadingChatterEndId":null,"trailingChatterStartId":null}。"#;
+const PLAN_PROTOCOL: &str = r#"basis 是展示给学生的简短校订依据。用一句话指出可核对的术语及出处，限120字；只引用确实读到的资料或字幕，不摘录长文，不输出思考过程，没有明确依据时为 null。
+只输出JSON：{"basis":null,"topic":null,"terms":["术语"],"leadingChatterEndId":null,"trailingChatterStartId":null}。"#;
 
 #[derive(Default)]
 struct CacheState {
     generation: u64,
-    results: HashMap<String, ProofreadResult>,
+    results: HashMap<(String, String), ProofreadResult>,
 }
 
 #[derive(Default)]
@@ -106,7 +108,7 @@ struct Edits {
     complete: bool,
     edits: Vec<Edit>,
     #[serde(default)]
-    join_next: Vec<usize>,
+    join_next: serde_json::Value,
 }
 #[derive(Deserialize)]
 struct Edit {
@@ -142,6 +144,7 @@ pub fn config_hash(snapshot: &LlmSnapshot, options: &VideoProofreadOptions) -> S
         Md5::digest(
             serde_json::json!([
                 POLICY,
+                "course-agent-v2",
                 correction_system(),
                 analysis_system(options),
                 snapshot.base_url,
@@ -186,6 +189,7 @@ fn prompt(
     lines: &[CanvasVideoSubTitle],
     range: &std::ops::Range<usize>,
     glossary: &[String],
+    instructions: &str,
 ) -> String {
     let rows = |range: std::ops::Range<usize>| {
         range
@@ -195,6 +199,7 @@ fn prompt(
     serde_json::json!({
         "title": title.chars().take(200).collect::<String>(),
         "terminologyCandidates": glossary,
+        "userProofreadingInstructions": instructions,
         "contextBefore": lines[range.start.saturating_sub(3)..range.start].iter().map(|line|&line.res).collect::<Vec<_>>(),
         "rows": rows(range.clone()),
         "contextAfter": lines[range.end..(range.end+3).min(lines.len())].iter().map(|line|&line.res).collect::<Vec<_>>()
@@ -214,12 +219,14 @@ fn apply_edits(
     }
     let mut seen = HashSet::new();
     let markup = regex::Regex::new(r"(?m)\*\*|__|`|\$[^$\n]+\$|\\[A-Za-z]+|\\[\[\]()]|</?[A-Za-z][^>]*>|\[[^\]]+\]\([^)]+\)|^#{1,6}\s").unwrap();
-    let mut boundaries = HashSet::new();
-    for id in &response.join_next {
-        if !range.contains(id) || *id >= range.end.saturating_sub(1) || !boundaries.insert(*id) {
-            return Err(error("精校返回无效的合并边界，保留原字幕"));
-        }
-    }
+    // joinNext is a display hint, independent of the validated text edits.
+    // Never merge into read-only context or reinterpret batch-local offsets.
+    let mut joins = response.join_next.as_array().into_iter().flatten()
+        .filter_map(|value| usize::try_from(value.as_u64()?).ok())
+        .filter(|id| range.contains(id) && *id < range.end.saturating_sub(1))
+        .collect::<Vec<_>>();
+    joins.sort_unstable();
+    joins.dedup();
     // Validate the entire batch before touching any row.
     for edit in &response.edits {
         if !range.contains(&edit.id) || !seen.insert(edit.id) {
@@ -238,7 +245,7 @@ fn apply_edits(
     for edit in response.edits {
         lines[edit.id].res = edit.text.trim().into();
     }
-    Ok(response.join_next)
+    Ok(joins)
 }
 
 fn edge_exclusions(
@@ -476,12 +483,99 @@ fn plan_rows(source: &[CanvasVideoSubTitle]) -> Vec<usize> {
     ids
 }
 
+#[derive(Default)]
+pub(crate) struct ProofreadContext<'a> {
+    pub snapshot: Option<&'a LlmSnapshot>,
+    pub recording: &'a str,
+    pub instructions: &'a str,
+    pub course_id: Option<i64>,
+    pub refresh: bool,
+    pub tools: Option<TaskTools>,
+}
+
+impl ProofreadContext<'_> {
+    pub fn identity(&self, snapshot: &LlmSnapshot, options: &VideoProofreadOptions) -> String {
+        let mut base = config_hash(snapshot, options);
+        if !self.instructions.is_empty() {
+            base.push_str(&format!(":revision:{:x}", Md5::digest(self.instructions.as_bytes())));
+        }
+        match self.course_id {
+            Some(id) => format!("{base}:course:{id}"),
+            None => base,
+        }
+    }
+}
+
+async fn complete_json(
+    snapshot: &LlmSnapshot,
+    system: &str,
+    input: &str,
+    non_thinking: bool,
+    max_tokens: u64,
+    timeout_secs: u64,
+) -> Result<turn::Reply> {
+    let mut builder = snapshot
+        .client
+        .agent(&snapshot.model)
+        .preamble(system)
+        .max_tokens(max_tokens)
+        .temperature(0.0);
+    if non_thinking {
+        builder = builder.additional_params(serde_json::json!({"thinking":{"type":"disabled"},"response_format":{"type":"json_object"}}));
+    }
+    let agent = builder.build();
+    let completion = async {
+        let request = agent
+            .completion(input, Vec::<rig::completion::Message>::new())
+            .await
+            .map_err(|_| error("精校模型请求失败，请检查模型配置"))?;
+        request
+            .send()
+            .await
+            .map_err(|_| error("精校模型调用失败，原字幕未替换"))
+    };
+    let response = tokio::time::timeout(Duration::from_secs(timeout_secs), completion)
+        .await
+        .map_err(|_| error("本批精校超时，原字幕未替换"))??;
+    let finish = response
+        .raw_response
+        .choices
+        .first()
+        .map(|choice| choice.finish_reason.as_str())
+        .unwrap_or("unknown");
+    if finish != "stop" {
+        return Err(error(format!(
+            "精校输出未正常结束（{finish}），原字幕未替换"
+        )));
+    }
+    let text = response
+        .choice
+        .iter()
+        .filter_map(|part| match part {
+            AssistantContent::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    let usage = response.raw_response.usage.as_ref();
+    Ok(turn::Reply {
+        text,
+        prompt_tokens: usage.map(|u| u.prompt_tokens as u64).unwrap_or(0),
+        completion_tokens: usage
+            .map(|u| u.total_tokens.saturating_sub(u.prompt_tokens) as u64)
+            .unwrap_or(0),
+    })
+}
+
 async fn lecture_plan(
     snapshot: &LlmSnapshot,
     title: &str,
     source: &[CanvasVideoSubTitle],
     non_thinking: bool,
     options: &VideoProofreadOptions,
+    tools: Option<TaskTools>,
+    instructions: &str,
+    on_status: &(dyn Fn(String) + Send + Sync),
 ) -> Result<(
     Vec<String>,
     Vec<SummaryExclusion>,
@@ -500,54 +594,37 @@ async fn lecture_plan(
             serde_json::json!({"id":id,"text":source[id].res.chars().take(160).collect::<String>()})
         })
         .collect();
-    let input = serde_json::json!({"title":title.chars().take(200).collect::<String>(),"totalRows":source.len(),"rows":rows,"topicContext":topic_context}).to_string();
-    let mut builder = snapshot
-        .client
-        .agent(&snapshot.model)
-        .preamble(&analysis_system(options))
-        .temperature(0.0)
-        .max_tokens(1500);
-    if non_thinking {
-        builder = builder.additional_params(serde_json::json!({"thinking":{"type":"disabled"},"response_format":{"type":"json_object"}}));
+    let input = serde_json::json!({"title":title.chars().take(200).collect::<String>(),"totalRows":source.len(),"rows":rows,"topicContext":topic_context,"userProofreadingInstructions":instructions});
+    let system = analysis_system(options);
+    let prompt = input.to_string();
+    let mut result = None;
+    let events = tools.as_ref().map(|tools| tools.events.clone());
+    if let Some(tools) = tools {
+        let turn = turn::task(snapshot, &system, &prompt, tools, non_thinking);
+        match tokio::time::timeout(Duration::from_secs(120), turn).await {
+            Ok(Ok(reply)) => result = Some(reply),
+            Ok(Err(_)) => on_status("资料查阅不可用，继续根据字幕分析".into()),
+            Err(_) => return Err(error("全课分析超时")),
+        }
     }
-    let agent = builder.build();
-    let completion = async {
-        let request = agent
-            .completion(&input, Vec::<rig::completion::Message>::new())
-            .await
-            .map_err(|_| error("术语整理请求失败"))?;
-        request.send().await.map_err(|_| error("术语整理失败"))
+    // Endpoints without streaming/tool support keep the original single,
+    // subtitle-only analysis. No emulated tool protocol or provider switch.
+    let response = match result {
+        Some(reply) => reply,
+        None => complete_json(snapshot, &system, &prompt, non_thinking, 1500, 45).await?,
     };
-    let response = tokio::time::timeout(Duration::from_secs(45), completion)
-        .await
-        .map_err(|_| error("术语整理超时"))??;
-    if response
-        .raw_response
-        .choices
-        .first()
-        .is_none_or(|choice| choice.finish_reason != "stop")
-    {
-        return Err(error("术语整理未完成"));
-    }
-    let text = response
-        .choice
-        .iter()
-        .filter_map(|part| match part {
-            AssistantContent::Text(text) => Some(text.text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("");
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Plan {
         terms: Vec<String>,
         #[serde(default)]
+        basis: Option<String>,
+        #[serde(default)]
         topic: Option<String>,
         leading_chatter_end_id: Option<usize>,
         trailing_chatter_start_id: Option<usize>,
     }
-    let plan: Plan = serde_json::from_str(&text).map_err(|_| error("全课分析无效"))?;
+    let plan: Plan = serde_json::from_str(&response.text).map_err(|_| error("全课分析无效"))?;
     let shown: HashSet<_> = shown.into_iter().collect();
     if plan
         .leading_chatter_end_id
@@ -563,6 +640,15 @@ async fn lecture_plan(
         plan.leading_chatter_end_id,
         plan.trailing_chatter_start_id,
     )?;
+    // Publish only the short, student-facing explanation from the validated
+    // plan. Streaming analysis and raw tool output stay out of chat history.
+    if let (Some(events), Some(text)) = (events, plan.basis.as_deref().map(str::trim)) {
+        if !text.is_empty() && text.chars().count() <= 120 && !text.contains(['\n', '\r', '<', '>']) {
+            let _ = events.send(crate::external_agent::Event::Reasoning {
+                id: "proofread-basis".into(), text: text.to_owned(),
+            });
+        }
+    }
     let terms = plan
         .terms
         .into_iter()
@@ -573,7 +659,6 @@ async fn lecture_plan(
         })
         .take(32)
         .collect();
-    let usage = response.raw_response.usage.as_ref();
     Ok((
         terms,
         excluded,
@@ -581,10 +666,8 @@ async fn lecture_plan(
         BatchMetric {
             lines: 0,
             elapsed_ms: started.elapsed().as_millis() as u64,
-            prompt_tokens: usage.map(|u| u.prompt_tokens as u64).unwrap_or(0),
-            completion_tokens: usage
-                .map(|u| u.total_tokens.saturating_sub(u.prompt_tokens) as u64)
-                .unwrap_or(0),
+            prompt_tokens: response.prompt_tokens,
+            completion_tokens: response.completion_tokens,
         },
     ))
 }
@@ -604,6 +687,8 @@ async fn run(
     source: &[CanvasVideoSubTitle],
     on_status: &(dyn Fn(String) + Send + Sync),
     options: &VideoProofreadOptions,
+    tools: Option<TaskTools>,
+    instructions: &str,
 ) -> Result<ProofreadResult> {
     if source.is_empty()
         || source.len() > 10_000
@@ -633,7 +718,18 @@ async fn run(
     let mut topic = None;
     {
         on_status("正在分析字幕".into());
-        match lecture_plan(snapshot, title, source, non_thinking, options).await {
+        match lecture_plan(
+            snapshot,
+            title,
+            source,
+            non_thinking,
+            options,
+            tools,
+            instructions,
+            on_status,
+        )
+        .await
+        {
             Ok((terms, excluded, planned_topic, metric)) => {
                 glossary = terms;
                 topic = if options.generate_topics {
@@ -655,50 +751,17 @@ async fn run(
             started.elapsed().as_secs()
         ));
         let batch_started = Instant::now();
-        let mut builder = snapshot
-            .client
-            .agent(&snapshot.model)
-            .preamble(&correction_system())
-            .max_tokens(8192)
-            .temperature(0.0);
-        if non_thinking {
-            builder = builder.additional_params(serde_json::json!({"thinking":{"type":"disabled"},"response_format":{"type":"json_object"}}));
-        }
-        let agent = builder.build();
-        let input = prompt(title, source, range, &glossary);
-        let completion = async {
-            let request = agent
-                .completion(&input, Vec::<rig::completion::Message>::new())
-                .await
-                .map_err(|_| error("精校模型请求失败，请检查模型配置"))?;
-            request
-                .send()
-                .await
-                .map_err(|_| error("精校模型调用失败，原字幕未替换"))
-        };
-        let response = tokio::time::timeout(Duration::from_secs(480), completion)
-            .await
-            .map_err(|_| error("本批精校超时，原字幕未替换"))??;
-        let finish = response
-            .raw_response
-            .choices
-            .first()
-            .map(|choice| choice.finish_reason.as_str())
-            .unwrap_or("unknown");
-        if finish != "stop" {
-            return Err(error(format!(
-                "精校输出未正常结束（{finish}），原字幕未替换"
-            )));
-        }
-        let text = response
-            .choice
-            .iter()
-            .filter_map(|part| match part {
-                AssistantContent::Text(text) => Some(text.text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("");
+        let input = prompt(title, source, range, &glossary, instructions);
+        let response = complete_json(
+            snapshot,
+            &correction_system(),
+            &input,
+            non_thinking,
+            8192,
+            480,
+        )
+        .await?;
+        let text = response.text;
         let edits = apply_edits(&text, &mut lines, range);
         #[cfg(test)]
         if edits.is_err() {
@@ -708,19 +771,17 @@ async fn run(
         }
         let joins = edits?;
         join_next.extend(joins);
-        let usage = response.raw_response.usage.as_ref();
         metrics.push(BatchMetric {
             lines: range.len(),
             elapsed_ms: batch_started.elapsed().as_millis() as u64,
-            prompt_tokens: usage.map(|u| u.prompt_tokens as u64).unwrap_or(0),
-            completion_tokens: usage
-                .map(|u| u.total_tokens.saturating_sub(u.prompt_tokens) as u64)
-                .unwrap_or(0),
+            prompt_tokens: response.prompt_tokens,
+            completion_tokens: response.completion_tokens,
         });
     }
     if lines.iter().all(|line| line.res.trim().is_empty()) {
         return Err(error("精校移除了全部字幕，保留原字幕"));
     }
+    on_status("正在校验精校字幕".into());
     let display_cues = display_subtitles(&lines, &join_next).len();
     Ok(ProofreadResult {
         changed_lines: lines
@@ -760,6 +821,7 @@ impl Client {
     }
     pub async fn cached_proofread_subtitles(
         &self,
+        recording: &str,
         source: &[CanvasVideoSubTitle],
     ) -> Option<ProofreadResult> {
         self.subtitle_proofread
@@ -767,21 +829,27 @@ impl Client {
             .lock()
             .await
             .results
-            .get(&source_hash(source))
+            .get(&(recording.to_owned(), source_hash(source)))
             .cloned()
     }
 
-    pub async fn proofread_subtitles(
+    pub(crate) async fn proofread_subtitles(
         &self,
         title: &str,
         source: &[CanvasVideoSubTitle],
         on_status: &(dyn Fn(String) + Send + Sync),
         generation: u64,
         options: &VideoProofreadOptions,
+        context: ProofreadContext<'_>,
     ) -> Result<ProofreadResult> {
         let _work = self.subtitle_proofread.work.lock().await;
-        let key = source_hash(source);
-        let snapshot = self.llm_snapshot().await?;
+        let key = (context.recording.to_owned(), source_hash(source));
+        // Pin the configured endpoint and model for the whole run, including the queue wait.
+        let snapshot = match context.snapshot {
+            Some(approved) => approved.clone(),
+            None => self.llm_snapshot().await?,
+        };
+        let identity = context.identity(&snapshot, options);
         {
             let state = self.subtitle_proofread.state.lock().await;
             if state.generation != generation {
@@ -790,14 +858,15 @@ impl Client {
             if let Some(result) = state
                 .results
                 .get(&key)
-                .filter(|r| r.config_hash == config_hash(&snapshot, options) && r.policy == POLICY)
+                .filter(|r| !context.refresh && r.config_hash == identity && r.policy == POLICY)
             {
                 let mut result = result.clone();
                 result.cached = true;
                 return Ok(result);
             }
         }
-        let result = run(&snapshot, title, source, on_status, options).await?;
+        let mut result = run(&snapshot, title, source, on_status, options, context.tools, context.instructions).await?;
+        result.config_hash = identity;
         let mut state = self.subtitle_proofread.state.lock().await;
         if state.generation != generation {
             return Err(error("账号已切换，已丢弃本次精校结果"));
@@ -860,7 +929,8 @@ mod tests {
             (0..400).collect::<Vec<_>>()
         );
         let data: serde_json::Value =
-            serde_json::from_str(&prompt("课程", &lines, &chunks[1], &[])).unwrap();
+            serde_json::from_str(&prompt("课程", &lines, &chunks[1], &[], "保留 FFT")).unwrap();
+        assert_eq!(data["userProofreadingInstructions"], "保留 FFT");
         assert_eq!(data["rows"][0]["id"], chunks[1].start);
         assert_eq!(data["contextBefore"].as_array().unwrap().len(), 3);
         assert!(data["rows"][0].get("bg").is_none());
@@ -909,6 +979,23 @@ mod tests {
         assert_eq!(playback_subtitles(&report, false), vec![lines[1].clone()]);
         assert_eq!(playback_subtitles(&report, true), lines);
         assert_eq!(report.lines.len(), 3);
+    }
+
+    #[test]
+    fn invalid_display_hints_do_not_discard_valid_edits_or_escape_a_batch() {
+        let mut lines = vec![line("原文"); 6];
+        let result = apply_edits(
+            r#"{"complete":true,"edits":[{"id":2,"text":"校订"}],"joinNext":[1,3,2,2,-1,4,5,999,null,[2,3]]}"#,
+            &mut lines, &(2..5),
+        ).unwrap();
+        assert_eq!(result, vec![2, 3]);
+        assert_eq!(lines[2].res, "校订");
+        let previous = lines.clone();
+        assert!(apply_edits(
+            r#"{"complete":true,"edits":[{"id":2,"text":"不能生效"},{"id":5,"text":"越界"}],"joinNext":[4]}"#,
+            &mut lines, &(2..5),
+        ).is_err());
+        assert_eq!(lines, previous);
     }
 
     #[test]
@@ -1067,6 +1154,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn temporary_agent_reads_evidence_before_editing_and_keeps_recordings_separate() {
+        use httpmock::{Method::POST, MockServer};
+        use serde_json::{json, Value};
+        struct Slides;
+        impl rig::tool::Tool for Slides {
+            const NAME: &'static str = "read_slides";
+            type Args = Value;
+            type Output = Value;
+            type Error = std::io::Error;
+
+            async fn definition(&self, _: String) -> rig::completion::ToolDefinition {
+                rig::completion::ToolDefinition {
+                    name: Self::NAME.into(),
+                    description: "test slides".into(),
+                    parameters: json!({"type":"object","properties":{}}),
+                }
+            }
+            async fn call(&self, _: Value) -> std::io::Result<Value> {
+                Ok(json!(["SlideEvidence: Fourier transform"]))
+            }
+        }
+        let server = MockServer::start();
+        let stream = |delta: Value, reason: &str| {
+            let frame = |choices: Value, usage: Value| {
+                format!(
+                    "data: {}\n\n",
+                    json!({
+                        "id":"lecture","object":"chat.completion.chunk","created":1,"model":"test",
+                        "choices":choices, "usage":usage
+                    })
+                )
+            };
+            frame(
+                json!([{"index":0,"delta":delta,"finish_reason":null}]),
+                Value::Null,
+            ) + &frame(
+                json!([{"index":0,"delta":{},"finish_reason":reason}]),
+                Value::Null,
+            ) + &frame(
+                json!([]),
+                json!({"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}),
+            ) + "data: [DONE]\n\n"
+        };
+        let first = server.mock(|when,then| {
+            when.method(POST).path("/chat/completions")
+                .body_contains("\"stream\":true")
+                .body_contains("\"name\":\"read_slides\"")
+                .matches(|r| !String::from_utf8_lossy(r.body.as_deref().unwrap_or_default()).contains("SlideEvidence"));
+            then.header("content-type","text/event-stream").body(stream(json!({
+                "role":"assistant","content":"我先查看幻灯片。",
+                "tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_slides","arguments":"{}"}}]
+            }),"tool_calls"));
+        });
+        let next = server.mock(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_contains("SlideEvidence")
+                .body_contains("\"role\":\"tool\"");
+            then.header("content-type","text/event-stream").body(stream(json!({
+                "role":"assistant","content":json!({"terms":["Fourier"],"topic":null,"basis":"幻灯片中的 Fourier 是人名。"}).to_string()
+            }),"stop"));
+        });
+        let edits = server.mock(|when,then| {
+            when.method(POST).path("/chat/completions").body_contains("terminologyCandidates").body_contains("Fourier");
+            then.json_body(json!({
+                "id":"lecture","object":"chat.completion","created":1,"model":"test",
+                "choices":[{"index":0,"message":{"role":"assistant","content":json!({"complete":true,"edits":[{"id":0,"text":"Fourier"}],"joinNext":[]}).to_string()},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}
+            }));
+        });
+        let client = Client::new_without_proxy(
+            "https://example.test",
+            "test-key",
+            &server.base_url(),
+            "test",
+            None,
+        );
+        let lines = [line("父里叶")];
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let events = tauri::ipc::Channel::new(move |body| {
+            tx.send(body.deserialize().unwrap()).unwrap();
+            Ok(())
+        });
+        let progress = std::sync::Mutex::new(Vec::new());
+        let result = client
+            .proofread_subtitles(
+                "信号",
+                &lines,
+                &|s| progress.lock().unwrap().push(s),
+                0,
+                &VideoProofreadOptions::default(),
+                ProofreadContext {
+                    recording: "canvas:1",
+                    course_id: Some(20),
+                    tools: Some(TaskTools {
+                        instructions: "Use read_slides.",
+                        events,
+                        tools: vec![Box::new(Slides)],
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        first.assert_hits(1);
+        next.assert_hits(1);
+        edits.assert_hits(1);
+        let started = rx.try_recv().unwrap();
+        let finished = rx.try_recv().unwrap();
+        assert_eq!(started["type"], "tool");
+        assert_eq!(started["tool"]["status"], "running");
+        assert_eq!(started["tool"]["name"], "read_slides");
+        assert_eq!(finished["tool"]["id"], started["tool"]["id"]);
+        assert_eq!(finished["tool"]["status"], "completed");
+        assert!(!finished.to_string().contains("SlideEvidence"));
+        let basis = rx.try_recv().unwrap();
+        assert_eq!(basis["type"], "reasoning");
+        assert_eq!(basis["text"], "幻灯片中的 Fourier 是人名。");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(result.prompt_tokens, 30);
+        assert_eq!(result.lines[0].res, "Fourier");
+        assert_eq!(result.lines[0].bg, lines[0].bg);
+        assert!(client
+            .cached_proofread_subtitles("canvas:2", &lines)
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn caches_only_complete_results_and_clears_them_on_account_change() {
         use httpmock::{Method::POST, MockServer};
         let server = MockServer::start();
@@ -1094,7 +1310,14 @@ mod tests {
             generate_topics: true,
         };
         let result = client
-            .proofread_subtitles("课程", &lines, &|_| {}, 0, &options)
+            .proofread_subtitles(
+                "课程",
+                &lines,
+                &|_| {},
+                0,
+                &options,
+                ProofreadContext::default(),
+            )
             .await
             .unwrap();
         assert_eq!(result.lines[1].res, "移入规约");
@@ -1106,7 +1329,14 @@ mod tests {
         assert_eq!(result.completion_tokens, 35);
         assert!(
             client
-                .proofread_subtitles("课程", &lines, &|_| {}, 0, &options)
+                .proofread_subtitles(
+                    "课程",
+                    &lines,
+                    &|_| {},
+                    0,
+                    &options,
+                    ProofreadContext::default()
+                )
                 .await
                 .unwrap()
                 .cached
@@ -1116,19 +1346,36 @@ mod tests {
         client
             .configure_video_auth("another-account", "", false)
             .await;
-        assert!(client.cached_proofread_subtitles(&lines).await.is_none());
         assert!(client
-            .proofread_subtitles("课程", &lines, &|_| {}, 0, &options)
+            .cached_proofread_subtitles("", &lines)
+            .await
+            .is_none());
+        assert!(client
+            .proofread_subtitles(
+                "课程",
+                &lines,
+                &|_| {},
+                0,
+                &options,
+                ProofreadContext::default()
+            )
             .await
             .is_err());
         // The second batch's invalid ID must prevent even the valid first batch
         // from replacing any source material or entering the shared cache.
         let many = vec![line("一路规约"); 121];
         assert!(client
-            .proofread_subtitles("课程", &many, &|_| {}, 1, &options)
+            .proofread_subtitles(
+                "课程",
+                &many,
+                &|_| {},
+                1,
+                &options,
+                ProofreadContext::default()
+            )
             .await
             .is_err());
-        assert!(client.cached_proofread_subtitles(&many).await.is_none());
+        assert!(client.cached_proofread_subtitles("", &many).await.is_none());
     }
 
     #[tokio::test]
@@ -1166,14 +1413,28 @@ mod tests {
         );
         let source = vec![line("课堂正文")];
         let result = client
-            .proofread_subtitles("课程", &source, &|_| {}, 0, &options)
+            .proofread_subtitles(
+                "课程",
+                &source,
+                &|_| {},
+                0,
+                &options,
+                ProofreadContext::default(),
+            )
             .await
             .unwrap();
         assert!(result.topic.is_none());
         assert_eq!(result.config_hash, original);
         assert!(
             client
-                .proofread_subtitles("课程", &source, &|_| {}, 0, &options)
+                .proofread_subtitles(
+                    "课程",
+                    &source,
+                    &|_| {},
+                    0,
+                    &options,
+                    ProofreadContext::default()
+                )
                 .await
                 .unwrap()
                 .cached
@@ -1205,6 +1466,8 @@ mod tests {
             &lines,
             &|message| println!("{message}"),
             &VideoProofreadOptions::from(&config),
+            None,
+            "",
         )
         .await
         .unwrap();

@@ -7,13 +7,14 @@ export type FileSummaryReference = Extract<AgentReference, { kind: "file" }>;
 export const VIDEO_SUMMARY_REQUEST = "总结所附课堂录像。";
 
 export function conversationSummaryKind(conversation: {
-  fileSummary?: FileSummaryReference; videoSummaryKey?: string; summaryKind?: "videoSummary";
+  proofreadKey?: string; fileSummary?: FileSummaryReference; videoSummaryKey?: string; summaryKind?: "videoSummary";
 }) {
+  if (conversation.proofreadKey) return "subtitleProofread";
   if (conversation.fileSummary) return "fileSummary";
   if (conversation.summaryKind === "videoSummary" || conversation.videoSummaryKey !== undefined) return "videoSummary";
 }
 
-export const SUMMARY_KIND_LABELS = { fileSummary: "文件总结", videoSummary: "课堂总结" };
+export const SUMMARY_KIND_LABELS = { fileSummary: "文件总结", videoSummary: "课堂总结", subtitleProofread: "字幕精校" };
 
 export function summaryTitleWithoutCourse(title: string, courseName?: string) {
   if (!courseName || !title.startsWith(courseName)) return title;

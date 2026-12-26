@@ -497,6 +497,7 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
         {player && <VideoLibraryPlayer course={player.course} account={account} syncStatus={syncStatus} initialSource={player.source} visible={active} onTopicChange={updateTopic}
           onActiveChange={setActiveRecordingKey} session={player.session} initialKey={player.key} seconds={player.seconds}
           seekRequest={player.nonce} onClose={() => setPlayer(undefined)} onAsk={askAtPlaybackPoint}
+          recordingReference={recordingReference} onOpenProofread={agentDock.selectConversation}
           onDownload={player.course ? (video, track) => download([{ id: recordingKey(video), title: video.videoName, videos: [video] }], undefined, track, player.course) : undefined}
           onSummarize={(video) => summarize([{ ...player.session, id: recordingKey(video), title: `${player.session.title} · ${video.courseBeginTime?.slice(11, 16) || video.videoName}`, videos: [video] }])} />}
       </Box>;

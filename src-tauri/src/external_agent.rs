@@ -172,6 +172,11 @@ fn own_windows_process_tree(child: &Child) -> std::io::Result<std::os::windows::
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Event {
     Ready,
+    SubtitleUpdate {
+        key: String,
+        track: Box<crate::app::video_library::VideoSubtitleTrack>,
+        topic: Option<String>,
+    },
     Status {
         text: String,
     },

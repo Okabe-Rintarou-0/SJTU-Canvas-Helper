@@ -13,6 +13,8 @@ use std::{
 };
 
 mod agent;
+pub(crate) mod revision;
+mod lecture;
 pub(crate) use agent::VideoCourseScope;
 pub(super) use agent::AgentTranscriptions;
 
@@ -107,7 +109,7 @@ pub struct ProofreadVideoResult {
     track: VideoSubtitleTrack,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoSubtitleTrack {
     source: &'static str,
@@ -118,7 +120,7 @@ pub struct VideoSubtitleTrack {
     edges: SubtitleEdges,
 }
 
-#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SubtitleEdges {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -432,7 +434,7 @@ impl App {
                     .await
                 {
                     Ok(Some(report)) => Some(report),
-                    Ok(None) => self.client.cached_proofread_subtitles(&original).await,
+                    Ok(None) => self.client.cached_proofread_subtitles(&request.key, &original).await,
                     Err(error) => {
                         warnings.push(format!("本地精校读取失败：{error}"));
                         None
@@ -545,7 +547,7 @@ impl App {
                             }
                             Ok(None) => {
                                 if let Some(report) =
-                                    self.client.cached_proofread_subtitles(&fine).await
+                                    self.client.cached_proofread_subtitles(&request.key, &fine).await
                                 {
                                     warnings.push("精校成果目前仅保留在内存，本地尚未保存".into());
                                     return Ok(SelectedSubtitles::refined(report, warnings));
@@ -666,10 +668,18 @@ impl App {
     }
 
     pub async fn proofread_video_subtitles(
-        &self,
+        &'static self,
         request: RecordingRequest,
-        on_status: &(dyn Fn(String) + Send + Sync),
+        course_id: Option<i64>,
+        refresh: bool,
+        instructions: &str,
+        events: tauri::ipc::Channel<crate::external_agent::Event>,
     ) -> Result<ProofreadVideoResult> {
+        let on_status = |text| { let _ = events.send(crate::external_agent::Event::Status { text }); };
+        if instructions.chars().count() > 500 {
+            return Err(failure("精校要求请控制在 500 字内"));
+        }
+        let refresh = refresh || !instructions.is_empty();
         let generation = self.client.subtitle_proofread_generation().await;
         let account = self.video_data_account().await?;
         on_status("正在读取 Canvas 优先版本字幕".into());
@@ -684,26 +694,43 @@ impl App {
             return Err(failure("暂无可精校的字幕"));
         }
         let options = crate::model::VideoProofreadOptions::from(&*self.config.read().await);
-        let identity = crate::client::subtitle_proofread::config_hash(
-            &self.client.llm_snapshot().await?,
-            &options,
-        );
+        let snapshot = self.client.llm_snapshot().await?;
+        let context = crate::client::subtitle_proofread::ProofreadContext {
+            snapshot: Some(&snapshot),
+            recording: &request.key,
+            instructions,
+            course_id,
+            refresh,
+            tools: Some(lecture::tools(self, &request, course_id, events.clone())),
+        };
+        let identity = context.identity(&snapshot, &options);
         let saved = self
             .saved_video_proofread(&account, &request.key, &lines)
             .await?;
-        let (report, from_disk) = if let Some(report) = saved.filter(|r| r.config_hash == identity)
+        let (report, from_disk) = if let Some(report) = saved.filter(|r| !refresh && r.config_hash == identity)
         {
             (report, true)
         } else {
+            let course = match course_id {
+                Some(id) => tokio::time::timeout(std::time::Duration::from_secs(4), self.list_courses())
+                    .await.ok().and_then(Result::ok).unwrap_or_default()
+                    .into_iter().find(|c| c.id == id).map(|c| c.name).unwrap_or_default(),
+                None => String::new(),
+            };
+            let date = request.candidates.first().map(|v| v.course_begin_time.as_str()).unwrap_or_default();
+            let title = format!("{course} · {date} · {}", request.title);
             (
                 self.client
-                    .proofread_subtitles(&request.title, &lines, on_status, generation, &options)
+                    .proofread_subtitles(&title, &lines, &on_status, generation, &options, context)
                     .await?,
                 false,
             )
         };
         let mut warnings = Vec::new();
         if !from_disk {
+            if self.client.subtitle_proofread_generation().await != generation || self.video_data_account().await? != account {
+                return Err(failure("账号或缓存已切换，已丢弃本次精校结果"));
+            }
             if let Err(error) = self
                 .save_video_proofread(&account, &request.key, lines, &report)
                 .await

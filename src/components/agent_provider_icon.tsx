@@ -1,3 +1,4 @@
+import SubtitlesOutlinedIcon from "@mui/icons-material/SubtitlesOutlined";
 import PsychologyRoundedIcon from "@mui/icons-material/PsychologyRounded";
 import DescriptionOutlinedIcon from "@mui/icons-material/DescriptionOutlined";
 import SmartDisplayOutlinedIcon from "@mui/icons-material/SmartDisplayOutlined";
@@ -36,7 +37,7 @@ export function AgentConversationProvider({ provider, agentLabel }: {
 }
 
 export function AgentConversationTitle({ title, summaryKind }: { title: string; summaryKind?: keyof typeof SUMMARY_KIND_LABELS }) {
-  const SummaryIcon = summaryKind === "fileSummary" ? DescriptionOutlinedIcon : SmartDisplayOutlinedIcon;
+  const SummaryIcon = summaryKind === "subtitleProofread" ? SubtitlesOutlinedIcon : summaryKind === "fileSummary" ? DescriptionOutlinedIcon : SmartDisplayOutlinedIcon;
   return <>{summaryKind && <SummaryIcon titleAccess={SUMMARY_KIND_LABELS[summaryKind]}
     aria-hidden="true" sx={{ fontSize: 15, mr: 0.5, verticalAlign: "-3px", color: "text.secondary" }} />}{title}</>;
 }

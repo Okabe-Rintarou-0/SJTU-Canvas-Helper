@@ -1,3 +1,4 @@
+import type { VideoSubtitleTrack } from "./video_library";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { mergeNativeHistory, type NativeTurn } from "./native_agent_history";
 import { configStore } from "./store";
@@ -17,7 +18,9 @@ import { validVideoTopic, videoTopicIndex } from "./video_topics";
 
 export type AgentProvider = "canvas" | ExternalAgentProvider;
 type OptionKind = "model" | "effort";
+type SubtitleUpdate = { type: "subtitle_update"; key: string; track: VideoSubtitleTrack; topic?: string | null };
 export type AgentEvent =
+  | SubtitleUpdate
   | { type: "ready" }
   | { type: "text" | "status"; text: string }
   | { type: "reasoning"; id: string; text: string }
@@ -79,6 +82,8 @@ export interface AgentConversation {
   summaryKind?: "videoSummary";
   videoSummaryKey?: string;
   videoSummaryNamespace?: string;
+  proofreadKey?: string;
+  proofreadAt?: string;
   messages: CanvasAgentChatMessage[];
 }
 
@@ -138,13 +143,18 @@ function isConversation(value: unknown): value is StoredConversation {
       && Number.isSafeInteger(item.fileSummary.fileId) && item.fileSummary.fileId > 0
       && typeof item.fileSummary.id === "string" && typeof item.fileSummary.label === "string"))
     && item.videoSummaryKey === undefined
+    && (item.proofreadAt === undefined || typeof item.proofreadAt === "string")
     && (item.unread === undefined || typeof item.unread === "boolean")
+    && (item.proofreadKey === undefined || typeof item.proofreadKey === "string")
     && (item.courseScope == null || isCourseScope(item.courseScope))
     && (item.courseId == null || validCourseId(item.courseId))
     && Array.isArray(item.messages) && item.messages.every((message) => message
       && ["user", "assistant"].includes(message.role) && typeof message.id === "string"
       && typeof message.content === "string" && typeof message.createdAt === "string"
       && (message.references === undefined || Array.isArray(message.references))
+      && (message.proofread === undefined || typeof message.proofread === "boolean")
+      && (message.proofreadSteps === undefined || (Array.isArray(message.proofreadSteps)
+        && message.proofreadSteps.every((step) => typeof step === "string")))
       && (message.activities === undefined || Array.isArray(message.activities)));
 }
 
@@ -1029,6 +1039,62 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
     }
   };
 
+  // Keep the player in control of the subtitle track. The conversation owns
+  // progress, stop and history even when its player has been unmounted.
+  beginProofread = async (requestId: string, key: string, reference: AgentReference, title: string, account?: string) => {
+    const epoch = this.generation;
+    await this.loadHistory();
+    if (epoch !== this.generation || this.state.managingData || isAccountTransitioning()
+        || (account && this.storage && account !== this.storage.account)) throw new Error("账号或数据正在切换，请稍后重试");
+    if (this.state.conversations.some(chat => chat.proofreadKey === key && this.state.runningIds.includes(chat.id))) {
+      throw new Error("本节已有任务进行中，请打开精校记录");
+    }
+    const prompt = "精校本节字幕，按需查阅本课资料核对术语。";
+    const user = aiMessage("user", prompt, { references: [reference] });
+    const chat: AgentConversation = {
+      id: requestId, provider: "canvas", title, courseId: singleCanvasCourse([reference]), proofreadKey: key,
+      proofreadAt: user.createdAt, updatedAt: user.createdAt, messages: [user],
+    };
+    const runtime: ConversationRuntime = { view: createConversationView("canvas", chat), epoch };
+    runtime.canvasTurnId = requestId;
+    runtime.stopping = false;
+    this.runtimes.set(chat.id, runtime);
+    this.upsert(chat);
+    const startedAt = Date.now();
+    const pending = aiMessage("assistant", "", { pending: true });
+    let activities: CanvasAgentActivity[] = [];
+    this.patch(runtime, { messages: [...chat.messages, pending], loading: true, canStop: true,
+      progress: { startedAt, lastActivityAt: startedAt, steps: ["正在准备字幕精校"] } });
+    return {
+      event: (event: AgentEvent) => {
+        if (!this.alive(runtime) || runtime.canvasTurnId !== requestId) return;
+        if (event.type === "status" && !runtime.stopping) this.report(runtime, event.text);
+        const next = updateActivities(activities, event);
+        if (next === activities) return;
+        activities = next;
+        this.patch(runtime, { messages: [...chat.messages, { ...pending, activities }] });
+        if (event.type === "tool" && !runtime.stopping) this.report(runtime, toolProgress(event.tool));
+      },
+      finish: async (content: string, outcome: "success" | "error" | "cancelled") => {
+        if (!this.alive(runtime) || runtime.canvasTurnId !== requestId) return;
+        runtime.canvasTurnId = undefined;
+        const reply = aiMessage("assistant", content, { proofread: true, activities: finishActivities(activities), error: outcome === "error",
+          stopped: outcome === "cancelled", stopSource: outcome === "cancelled" ? "app" : undefined });
+        const messages = [...chat.messages, reply];
+        this.patch(runtime, { messages, loading: false, canStop: false, progress: undefined });
+        await this.saveMessages({ ...chat, messages, unread: outcome !== "cancelled", updatedAt: reply.createdAt });
+        this.releaseInactive(runtime);
+      },
+    };
+  };
+
+  private subtitleListeners = new Set<(event: SubtitleUpdate) => void>();
+
+  subscribeSubtitles = (listener: (event: SubtitleUpdate) => void) => {
+    this.subtitleListeners.add(listener);
+    return () => { this.subtitleListeners.delete(listener); };
+  };
+
   private report(runtime: ConversationRuntime, step: string) {
     const progress = runtime.view.progress;
     if (!progress) return;
@@ -1044,7 +1110,7 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
     const lastPrompt = runtime.view.messages[runtime.view.messages.length - 2];
     const lastReply = runtime.view.messages[runtime.view.messages.length - 1];
     const replacing = replacingPromptId !== undefined;
-    if (replacing && (provider !== "canvas" || !initial || this.removingId === initial.id
+    if (replacing && (lastReply?.proofread || lastReply?.proofreadSteps || provider !== "canvas" || !initial || this.removingId === initial.id
       || lastPrompt?.role !== "user" || lastPrompt.id !== replacingPromptId
       || lastReply?.role !== "assistant" || lastReply.pending)) return;
     let previousMessages = replacing ? runtime.view.messages.slice(0, -2) : runtime.view.messages;
@@ -1141,9 +1207,20 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
           progress: progress && { ...progress, lastActivityAt },
         });
       };
+      const source = conversation.proofreadKey && messages[0]?.references?.find(
+        ref => ref.kind === "video" && ref.recordingKey === conversation.proofreadKey);
+      const proofreadTarget = source && source.kind === "video"
+        ? { scope: source.scope, recordingKey: source.recordingKey, canvasCourseId: source.canvasCourseId } : undefined;
       const onEvent = new Channel<AgentEvent>();
       onEvent.onmessage = (event) => {
         if (!this.alive(runtime) || !runtime.view.loading) return;
+        if (event.type === "subtitle_update") {
+          if (event.key === proofreadTarget?.recordingKey) {
+            conversation = { ...conversation, proofreadAt: new Date().toISOString() };
+            this.subtitleListeners.forEach(listener => listener(event));
+          }
+          return;
+        }
         if (event.type === "interaction") {
           const { id, message, schema, approval } = event;
           const interaction = { id, message, schema, approval };
@@ -1195,7 +1272,7 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
           }));
           runtime.canvasTurnId = pending.id;
           const result = await invoke<CanvasAgentReply>("canvas_agent_chat", {
-            requestId: pending.id, messages: payload, onEvent, ...turnOptions,
+            requestId: pending.id, messages: payload, onEvent, ...turnOptions, ...(proofreadTarget && { proofreadTarget }),
             ...(canvasModelProfile && { modelProfile: canvasModelProfile }), ...(historyAccess && { historyAccess }),
           });
           response = result.text;

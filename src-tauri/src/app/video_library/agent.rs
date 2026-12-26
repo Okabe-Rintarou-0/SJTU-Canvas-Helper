@@ -261,7 +261,7 @@ impl App {
             .ok_or_else(|| failure("当前课程没有这条录像，请重新列出课堂视频"))
     }
 
-    async fn agent_recording_request(
+    pub(super) async fn agent_recording_request(
         &self,
         scope: VideoCourseScope,
         key: &str,
@@ -464,7 +464,7 @@ fn subtitle_in_window(cue: &CanvasVideoSubTitle, window: Option<&RangeInclusive<
     window.is_none_or(|range| cue.ed >= *range.start() && cue.bg <= *range.end())
 }
 
-fn recording_ocr<'a>(
+pub(super) fn recording_ocr<'a>(
     slides: &'a [CanvasVideoPPT],
     window: Option<&'a RangeInclusive<u64>>,
 ) -> impl Iterator<Item = (Option<u64>, String, bool)> + 'a {

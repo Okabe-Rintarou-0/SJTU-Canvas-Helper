@@ -80,7 +80,8 @@ function ActivityEntry({ activity, live, thinking }: { activity: CanvasAgentActi
   const { kind } = activity;
   const Icon = kind === "tool" ? TuneRoundedIcon : kind === "subagent" ? AccountTreeOutlinedIcon
     : kind === "plan" ? ChecklistRoundedIcon : LightbulbOutlinedIcon;
-  const label = kind === "tool" || kind === "subagent" ? activity.label : kind === "plan" ? "执行计划" : thinking ? "推理中" : "推理";
+  const label = kind === "tool" || kind === "subagent" ? activity.label : kind === "plan" ? "执行计划"
+    : activity.id === "proofread-basis" ? "校订依据" : thinking ? "推理中" : "推理";
   return (
     <Box component="details" open={live && kind === "plan"}>
       <Box component="summary" sx={disclosure}>

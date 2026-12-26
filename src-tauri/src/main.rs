@@ -828,9 +828,10 @@ async fn canvas_agent_chat(
     model_profile: Option<String>,
     history_access: Option<canvas_agent::conversation_history::HistoryAccess>,
     recording_topic_keys: Option<Vec<String>>,
+    proofread_target: Option<app::video_library::revision::Target>,
     on_event: tauri::ipc::Channel<external_agent::Event>,
 ) -> Result<canvas_agent::ChatReply> {
-    canvas_agent::chat(&request_id, &messages, model_profile.as_deref(), history_access, recording_topic_keys, on_event).await
+    canvas_agent::chat(&request_id, &messages, model_profile.as_deref(), history_access, recording_topic_keys, proofread_target, on_event).await
 }
 
 #[tauri::command]
@@ -1414,9 +1415,16 @@ async fn reset_video_subtitle_proofread(request: app::video_library::RecordingRe
 #[tauri::command]
 async fn proofread_video_subtitles(
     request: app::video_library::RecordingRequest,
-    on_status: tauri::ipc::Channel<String>,
+    request_id: String,
+    canvas_course_id: Option<i64>,
+    refresh: bool,
+    instructions: Option<String>,
+    on_event: tauri::ipc::Channel<external_agent::Event>,
 ) -> Result<app::video_library::ProofreadVideoResult> {
-    APP.proofread_video_subtitles(request, &move |status| { let _ = on_status.send(status); }).await
+    canvas_agent::run_temporary(&request_id, APP.proofread_video_subtitles(
+        request, canvas_course_id.filter(|id| *id > 0), refresh, instructions.as_deref().unwrap_or_default().trim(),
+        on_event,
+    )).await?.ok_or_else(|| crate::error::AppError::LLMError("精校已取消".into()))
 }
 
 #[tauri::command]
