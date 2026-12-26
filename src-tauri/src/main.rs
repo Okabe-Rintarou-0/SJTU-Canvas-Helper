@@ -49,12 +49,12 @@ async fn generate_annual_report(year: i32) -> Result<AnnualReport> {
     APP.generate_annual_report(year).await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn read_log_content() -> Result<String> {
     App::read_log_content()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn read_diagnostic_report() -> String {
     diagnostics::report()
 }
@@ -244,12 +244,12 @@ async fn collect_relationship() -> Result<RelationshipTopo> {
     APP.collect_relationship().await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn create_account(account: Account) -> Result<()> {
     App::create_account(&account)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn read_account_info() -> Result<AccountInfo> {
     App::read_account_info()
 }
@@ -264,7 +264,7 @@ async fn delete_account(account: Account) -> Result<()> {
     APP.delete_account(&account).await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_accounts() -> Result<Vec<Account>> {
     App::list_accounts()
 }
@@ -810,7 +810,7 @@ async fn get_raw_config() -> Result<String> {
     APP.get_raw_config().await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn check_path(path: String) -> bool {
     App::check_path(&path)
 }
@@ -1510,7 +1510,7 @@ async fn get_video_media(account: String, keys: Vec<String>) -> Result<Vec<app::
     APP.video_media_urls(&account, &keys).await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn create_video_export_directory(directory: String, course: String) -> Result<String> {
     app::video_library::create_export_directory(&directory, &course)
 }

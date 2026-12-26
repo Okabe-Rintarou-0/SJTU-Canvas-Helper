@@ -14,7 +14,8 @@ import { alpha, useTheme } from "@mui/material/styles";
 import { memo, useContext, useMemo, useRef, type HTMLAttributes } from "react";
 
 import { COURSE_FAVORITE_LIMIT, CourseFavoritesContext, EMPTY_COURSE_FAVORITES } from "../lib/course_favorites";
-import { translateCourseTermSeasons } from "../lib/course_terms";
+import { useWorkspace } from "../lib/workspace_preferences";
+import { courseTitle, courseNumber, coursePriority, currentTerm, translateCourseTermSeasons } from "../lib/course_terms";
 import { Course } from "../lib/model";
 import { useWorkspacePopup } from "../lib/workspace_activity";
 
@@ -27,6 +28,7 @@ export default memo(function CourseSelect({
   onChange,
   value,
   getSourceLabel,
+  asTitle = false,
   compareCourses = byNewestTerm,
   getCourseKeys = canvasCourseKeys,
 }: {
@@ -34,10 +36,12 @@ export default memo(function CourseSelect({
   disabled?: boolean;
   onChange?: (courseId: number) => void;
   value?: number;
+  asTitle?: boolean;
   getSourceLabel?: (course: Course) => string | undefined;
   compareCourses?: (a: Course, b: Course) => number;
   getCourseKeys?: (course: Course) => readonly string[];
 }) {
+  const { role } = useWorkspace();
   const favoriteStore = useContext(CourseFavoritesContext);
   const favorites = favoriteStore?.entries ?? EMPTY_COURSE_FAVORITES;
   const saveFavorites = favoriteStore?.save;
@@ -65,24 +69,28 @@ export default memo(function CourseSelect({
       .slice(0, 2)
       .join("、") || "未知教师";
     const sourceLabel = getSourceLabel?.(course);
-    const details = [termLabel, teacherLabel, sourceLabel].filter(Boolean).join(" · ");
+    const number = courseNumber(course, role === "teaching");
+    const details = [number, termLabel, teacherLabel, sourceLabel].filter(Boolean).join(" · ");
     return {
       ...course,
-      termLabel,
+      current: currentTerm(course.term),
+      termLabel, number,
       teacherLabel,
       sourceLabel,
-      label: `${course.name}（${details}）`,
+      label: `${courseTitle(course.name)}（${details}）`,
     };
-  }), [courses, getSourceLabel]);
+  }), [courses, getSourceLabel, role]);
 
   const orderedCourses = useMemo(() => {
     const position = (course: Course) => favoritePositions.get(course.id) ?? COURSE_FAVORITE_LIMIT;
-    return [...formattedCourses].sort((a, b) => position(a) - position(b) || compareCourses(a, b));
-  }, [formattedCourses, compareCourses, favoritePositions]);
+    return [...formattedCourses].sort((a, b) => position(a) - position(b) ||
+      coursePriority(a, role === "teaching") - coursePriority(b, role === "teaching") || compareCourses(a, b));
+  }, [formattedCourses, compareCourses, favoritePositions, role]);
 
   const selectedCourse =
     formattedCourses.find((course) => course.id === value) ?? null;
 
+  const title = asTitle && selectedCourse ? courseTitle(selectedCourse.name) : "";
   const hasCourses = courses.length > 0;
   const theme = useTheme();
 
@@ -90,7 +98,24 @@ export default memo(function CourseSelect({
     <Autocomplete
       {...popup}
       fullWidth
-      sx={{ minWidth: 0 }}
+      size="small"
+      sx={{ minWidth: 0, ...(title && {
+        maxWidth: "100%", width: "min(100%, 460px)",
+        "& .MuiOutlinedInput-root": {
+          typography: "h4", fontWeight: 700, px: 0,
+          "&:not(.Mui-focused)": { bgcolor: "transparent", "& fieldset": { borderColor: "transparent" } },
+          "&:hover:not(.Mui-focused)": { bgcolor: "action.hover" },
+          "& .MuiAutocomplete-input": { textOverflow: "ellipsis" },
+        },
+        "&:not(.Mui-focused)": {
+          width: "fit-content",
+          "& .MuiOutlinedInput-root": { flexWrap: "nowrap" },
+          "& .MuiAutocomplete-input": {
+            width: Math.max(4, Array.from(title).length) + "em !important", fieldSizing: "content", minWidth: "0 !important",
+            "@supports (field-sizing: content)": { width: "auto !important", flexGrow: 0 },
+          },
+        },
+      }) }}
       disableClearable={Boolean(selectedCourse)}
       disabled={disabled || !hasCourses}
       options={orderedCourses}
@@ -108,15 +133,16 @@ export default memo(function CourseSelect({
         event.defaultMuiPrevented = true;
         if (!event.repeat) star.click();
       }}
-      getOptionLabel={(option) => option.label}
+      getOptionLabel={(option) => title ? courseTitle(option.name) : option.label}
       getOptionKey={(option) => option.id}
       isOptionEqualToValue={(option, currentValue) => option.id === currentValue.id}
       noOptionsText="暂无可用课程"
       slotProps={{
+        popper: { sx: { minWidth: "min(340px, calc(100vw - 32px))" } },
         paper: {
           sx: {
             mt: 1,
-            borderRadius: "14px",
+            borderRadius: "8px",
             border: "1px solid",
             borderColor: "divider",
             boxShadow: "0 12px 32px rgba(15, 23, 42, 0.1)",
@@ -156,15 +182,16 @@ export default memo(function CourseSelect({
               <Box sx={{ minWidth: 0, width: "100%" }}>
                 <Box sx={{ display: "flex", alignItems: "center", columnGap: 0.75, rowGap: 0.25, flexWrap: "wrap" }}>
                   <Typography variant="body2" sx={{ fontWeight: 600, lineHeight: 1.4, overflowWrap: "anywhere" }}>
-                    {option.name}
+                    {courseTitle(option.name)}
                   </Typography>
-                  {isTA && <Chip size="small" color="error" label="助教" sx={{ height: 18, fontSize: 11 }} />}
+                  {option.current && <Typography component="span" variant="caption" fontWeight={650} color="primary.main">本学期</Typography>}
+                  {isTA && <Chip size="small" color="info" label="助教" sx={{ height: 18, fontSize: 11 }} />}
                   {option.sourceLabel && (
                     <Chip size="small" color="primary" variant="outlined" label={option.sourceLabel} sx={{ height: 18, fontSize: 11 }} />
                   )}
                 </Box>
                 <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 0.25, lineHeight: 1.4, overflowWrap: "anywhere" }}>
-                  {option.termLabel} · {option.teacherLabel}
+                  {[option.number, option.termLabel, option.teacherLabel].filter(Boolean).join(" · ")}
                 </Typography>
               </Box>
             </Box>
@@ -209,32 +236,33 @@ export default memo(function CourseSelect({
         }
 
         return options.filter((course) => {
-          const nameMatch = course.label.toLowerCase().includes(keyword);
+          const nameMatch = course.label.toLowerCase().includes(keyword) || course.name.toLowerCase().includes(keyword);
           const termMatch = course.term.name.toLowerCase().includes(keyword);
           const teacherMatch =
             course.teachers?.some((teacher) =>
               teacher?.display_name?.toLowerCase().includes(keyword)
             ) || false;
 
-          return nameMatch || termMatch || teacherMatch;
+          return nameMatch || termMatch || teacherMatch || (course.current && keyword === "本学期") || (course.course_code ?? "").toLowerCase().includes(keyword);
         });
       }}
       renderInput={(params) => (
         <TextField
           {...params}
           inputRef={inputRef}
+          title={title ? title + " · 切换课程" : undefined}
           placeholder={hasCourses ? "请选择或搜索课程…" : "暂无可用课程"}
           inputProps={{ ...params.inputProps, "aria-label": "课程", "aria-keyshortcuts": favoriteStore ? "Shift+Enter" : undefined }}
           sx={{
             "& .MuiOutlinedInput-root": {
-              minHeight: 56,
-              borderRadius: "14px",
+              minHeight: 42,
+              borderRadius: "8px",
               bgcolor: alpha(theme.palette.background.paper, 0.72),
             },
           }}
           InputProps={{
             ...params.InputProps,
-            startAdornment: (
+            startAdornment: title ? null : (
               <>
                 <InputAdornment position="start">
                   <SchoolRoundedIcon color="action" />
@@ -246,5 +274,6 @@ export default memo(function CourseSelect({
         />
       )}
     />
+
   );
 });

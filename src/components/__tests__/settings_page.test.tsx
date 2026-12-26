@@ -131,7 +131,7 @@ it("defaults recording topics and campus schedule off and saves the experiment s
 it("defaults to the original video UI and persists both choices from appearance settings", async () => {
   await openSettings();
   section("界面偏好");
-  const toggle = screen.getByRole("switch", { name: "使用新版视频工作台" });
+  const toggle = screen.getByRole("switch", { name: "优先显示课堂时间轴" });
   expect(toggle).not.toBeChecked();
   fireEvent.click(toggle);
   expect(mocks.saveConfig).not.toHaveBeenCalled();

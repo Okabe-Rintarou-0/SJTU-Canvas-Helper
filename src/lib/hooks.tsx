@@ -1,6 +1,8 @@
+import { usePageActivity } from "./page_activity";
 /* eslint react-refresh/only-export-components: "off" -- These hooks also provide dialog content. */
+import { PaneCourse } from "./split_context";
 import { invoke } from "@tauri-apps/api/core";
-import dayjs from "dayjs";
+import { currentTerm, isTeachingCourse } from "./course_terms";
 import {
   CSSProperties,
   MutableRefObject,
@@ -10,6 +12,7 @@ import {
   ReactNode,
   SetStateAction,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -221,6 +224,12 @@ export function useLoginModal({ onLogin }: { onLogin?: () => void }) {
   return { modal, showModal, closeModal };
 }
 
+const loadingLabels: Record<string, string> = {
+  list_courses: "正在读取课程", list_user_submissions: "正在读取提交记录", list_course_assignments: "正在读取作业",
+  list_course_students: "正在读取学生名单", list_course_folders: "正在读取目录", list_folder_folders: "正在读取目录",
+  list_folder_files: "正在读取文件", list_external_module_items: "正在读取课程资料", collect_relationship: "正在整理课程关系",
+};
+
 export function useData<T>(
   command: string,
   shouldFetch: boolean,
@@ -231,6 +240,7 @@ export function useData<T>(
   const [error, setError] = useState<unknown>();
   const [isLoading, setIsLoading] = useState(shouldFetch);
 
+  usePageActivity(isLoading && shouldFetch ? loadingLabels[command] ?? "正在加载数据" : undefined);
   const latestRequest = useRef({ id: 0 });
   const mutate = useCallback(async () => {
     const request = ++latestRequest.current.id;
@@ -292,10 +302,10 @@ export function useTAOrTeacherCourses(notifyOnError = true) {
 export function useCurrentTermCourses() {
   const courses = useCourses();
   const data = useMemo(() => {
-    const now = dayjs();
-    return courses.data.filter((course) =>
-      now.isBefore(dayjs(course.term.end_at)) || course.enrollments.some((enroll) => enroll.role === "TaEnrollment")
-    );
+    return courses.data.filter(course => {
+      const end = course.term?.end_at;
+      return isTeachingCourse(course) || (end ? Date.parse(end) > Date.now() : currentTerm(course.term));
+    });
   }, [courses.data]);
   return { ...courses, data };
 }
@@ -423,7 +433,7 @@ export function useSelectedCourse() {
       dispatch(courseSlice.actions.setSelectedCourseId(courseId)),
     [dispatch]
   );
-  return { selectedCourseId, setSelectedCourseId };
+  return useContext(PaneCourse) ?? { selectedCourseId, setSelectedCourseId };
 }
 
 export function useAutoLoadCourse(
@@ -433,6 +443,7 @@ export function useAutoLoadCourse(
   const { selectedCourseId } = useSelectedCourse();
   const loadedRef = useRef(-1);
   useEffect(() => {
+    if (selectedCourseId <= 0) loadedRef.current = -1;
     if (
       ready !== false &&
       selectedCourseId > 0 &&

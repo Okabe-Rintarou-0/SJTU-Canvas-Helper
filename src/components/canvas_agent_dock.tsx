@@ -1,3 +1,7 @@
+import SidebarGrip from "./sidebar_grip";
+import { courseTitle } from "../lib/course_terms";
+import { PaneSurface, SplitDock, type OpenRecording } from "../lib/split_context";
+import { useWorkspace } from "../lib/workspace_preferences";
 import AddRoundedIcon from "@mui/icons-material/AddRounded";
 import AssignmentOutlinedIcon from "@mui/icons-material/AssignmentOutlined";
 import KeyboardDoubleArrowRightRoundedIcon from "@mui/icons-material/KeyboardDoubleArrowRightRounded";
@@ -5,9 +9,9 @@ import LinkRoundedIcon from "@mui/icons-material/LinkRounded";
 import InsertDriveFileOutlinedIcon from "@mui/icons-material/InsertDriveFileOutlined";
 import SmartDisplayOutlinedIcon from "@mui/icons-material/SmartDisplayOutlined";
 import { Alert, Box, Button, Chip, CircularProgress, IconButton, List, ListItemButton, ListItemText, Portal, Stack, Tooltip, Typography } from "@mui/material";
-import { lazy, Suspense, useEffect, useMemo, useRef, type ReactNode } from "react";
+import { lazy, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
 import { useReferenceLocation } from "../lib/agent_reference_location";
-import { canvasReferenceCourseId, type AgentReference } from "../lib/agent_references";
+import { canvasReferenceCourseId } from "../lib/agent_references";
 import { conversationSummaryKind, SUMMARY_KIND_LABELS, summaryTitleWithoutCourse } from "../lib/agent_summaries";
 import { useAISession } from "../lib/ai_session_store";
 import { canvasAgentSession as session, type AgentConversation, type VideoSummaryChoices } from "../lib/canvas_agent_session";
@@ -26,8 +30,6 @@ export function CanvasAgentReferenceButton({ onClick, label = "引用到 Agents"
   </Tooltip>;
 }
 
-type OnVideoCitation = (reference: Extract<AgentReference, { kind: "video" }>) => boolean;
-const dockInset = "var(--page-desktop-inset, 12px)";
 const dockScrollBoundary = { overflow: "hidden", overscrollBehaviorY: "contain", overflowAnchor: "none" } as const;
 
 function SidebarConversationList({ courseNames, referenceDrag, priorityCourseId, summaryChoices, focusHeading, onNew, onSelect, headerAction }: {
@@ -106,7 +108,7 @@ function SidebarConversationList({ courseNames, referenceDrag, priorityCourseId,
 
 function SidebarContent({ showList, composerFocus, showConversationList, startConversation, selectConversation, summaryChoices, courseNames, priorityCourseId, onVideoCitation, headerAction }: Pick<
   ReturnType<typeof useCanvasAgentDock>, "showList" | "composerFocus" | "showConversationList" | "startConversation" | "selectConversation" | "summaryChoices"
-> & { courseNames: ReadonlyMap<number, string>; priorityCourseId?: number; onVideoCitation?: OnVideoCitation; headerAction: ReactNode }) {
+> & { courseNames: ReadonlyMap<number, string>; priorityCourseId?: number; onVideoCitation?: OpenRecording; headerAction: ReactNode }) {
   useAISession(session);
   const hasConversation = session.sidebarIsActive();
   return <>
@@ -127,41 +129,77 @@ export default function CanvasAgentDock({ active, open, show, hide, showList, co
   referenceDrag, setReferenceDragPreview, children, courses, onVideoCitation, priorityCourseId }: ReturnType<typeof useCanvasAgentDock> & {
   children: ReactNode;
   courses: readonly Course[];
-  onVideoCitation?: OnVideoCitation;
+  onVideoCitation?: OpenRecording;
   priorityCourseId?: number;
 }) {
-  const courseNames = useMemo(() => new Map(courses.map(({ id, name }) => [id, name])), [courses]);
+  const surface = useContext(PaneSurface);
+  const shared = useContext(SplitDock);
+  const inAgent = !!shared?.inAgent;
+  const register = shared?.registerRecording;
+  const reveal = shared?.revealConversation;
+  const claim = shared?.claim;
+  // A dedicated Agents pane already owns the session and its editor. Route
+  // actions there. Only the explicit destination picker needs a temporary panel.
+  useLayoutEffect(() => {
+    if (active && register && onVideoCitation) return register(onVideoCitation);
+  }, [active, register, onVideoCitation]);
+  useLayoutEffect(() => {
+    if (!inAgent || !open || showList) return;
+    reveal?.();
+    hide();
+  }, [inAgent, open, showList, reveal, hide]);
+  const renderDock = open && (!inAgent || showList);
+  useLayoutEffect(() => {
+    if (renderDock && claim) return claim(hide);
+  }, [renderDock, claim, hide]);
+  const docked = open && !shared;
+  const { layout } = useWorkspace();
+  const reversed = layout === "reverse";
+  const equal = !shared && layout === "equal";
+  const widthKey = equal ? "canvas-agent-equal-width" : "canvas-agent-panel-width";
+  const preferred = equal ? "var(--canvas-agent-equal-width, calc(50% - 12px))" : "var(--canvas-agent-panel-width, 404px)";
+  const dockWidth = "clamp(344px, " + preferred + ", 100% - 400px)";
+  const courseNames = useMemo(() => new Map(courses.map(({ id, name }) => [id, courseTitle(name)])), [courses]);
   const DragIcon = referenceDrag?.reference.kind === "file" ? InsertDriveFileOutlinedIcon
     : referenceDrag?.reference.kind === "assignment" ? AssignmentOutlinedIcon : SmartDisplayOutlinedIcon;
-  return <Box sx={{ display: "grid", "--canvas-agent-dock-width": { xs: "0px", lg: open ? "400px" : "0px" },
-    gridTemplateColumns: open ? { xs: "minmax(0, 1fr)", lg: "minmax(0, 1fr) var(--canvas-agent-dock-width)" }
-      : "minmax(0, 1fr)", gap: open ? { xs: 0, lg: 2 } : 0, alignItems: "start" }}>
-    <Box sx={{ minWidth: 0 }}>
+  return <Box data-agent-docked={docked || undefined} sx={{ display: "grid", "--canvas-agent-dock-width": { xs: "0px", lg: docked ? dockWidth : "0px" },
+    gridTemplateColumns: docked ? { xs: "minmax(0, 1fr)", lg: reversed ? "var(--canvas-agent-dock-width) minmax(0, 1fr)" : "minmax(0, 1fr) var(--canvas-agent-dock-width)" }
+      : "minmax(0, 1fr)", gap: docked ? { xs: 0, lg: 3 } : 0, alignItems: "start",
+    ...(docked && { [reversed ? "ml" : "mr"]: { lg: "calc(-1 * var(--page-gutter))" }, mt: { lg: "calc(-1 * var(--page-top))" } }) }}>
+    <Box sx={{ minWidth: 0, order: { lg: docked && reversed ? 1 : 0 }, pt: docked ? { lg: "var(--page-top)" } : 0 }}>
       <PdfQuestionContext.Provider value={{ ask: askAboutPdf, courseId: priorityCourseId }}>
         {children}
       </PdfQuestionContext.Provider>
     </Box>
-    {active && !open && <AgentDockAction onOpen={() => show()} />}
-    {open && <Box component="aside" aria-label="Agents 侧栏"
+    {active && !inAgent && <AgentDockAction open={open} onToggle={open ? hide : () => show()} />}
+    {renderDock && (!shared || shared.target) && <Portal disablePortal={!shared} container={shared?.target}><Box component="aside" data-focus-region="" tabIndex={-1} aria-label="Agents 侧栏"
       sx={{ display: "flex", flexDirection: "column", minWidth: 0, position: { xs: "fixed", lg: "sticky" },
-        top: { xs: 0, lg: dockInset }, bottom: { xs: 0, lg: "auto" }, right: 0, zIndex: "drawer",
+        top: { xs: "var(--bar-height)", lg: 0 }, bottom: { xs: 0, lg: "auto" }, [reversed ? "left" : "right"]: reversed ? { xs: "var(--navigation-width, 0px)", lg: 0 } : 0, zIndex: "drawer",
         visibility: referenceDrag ? "hidden" : "visible",
-        width: { xs: "min(100%, 420px)", lg: "auto" }, height: { lg: `calc(100dvh - 2 * ${dockInset})` },
+        width: { xs: "min(calc(100% - var(--navigation-width, 0px)), clamp(344px, " + preferred + ", 90vw))", lg: "auto" }, height: { lg: "calc(100dvh - var(--bar-height))" },
+        ...(shared && { position: "relative", top: 0, height: "100%", flexShrink: 0,
+          width: shared.inAgent ? "100%" : "clamp(344px, " + preferred + ", 100vw - var(--navigation-width, 0px) - 420px)",
+          "@media (max-width: 759px)": { width: "100%", "& > [role=separator]": { display: "none" } } }),
         ...dockScrollBoundary,
-        bgcolor: "background.paper", borderLeft: 1, borderColor: "divider", boxShadow: { xs: 4, lg: 0 } }}>
+        bgcolor: "background.paper", [reversed ? "borderRight" : "borderLeft"]: 1, borderColor: "divider", boxShadow: { xs: 4, lg: 0 } }}>
+      {!shared?.inAgent && <SidebarGrip label=" Agents 侧栏" preference={widthKey} left={reversed} min={344} max={Math.max(780, window.innerWidth - 400)}
+        from={shared ? undefined : "sm"} close={hide} />}
+      {inAgent ? <SidebarConversationList courseNames={courseNames} priorityCourseId={priorityCourseId} focusHeading
+        onNew={startConversation} onSelect={selectConversation} summaryChoices={summaryChoices}
+        headerAction={<Button size="small" onClick={hide}>返回会话</Button>} /> :
       <SidebarContent showList={showList} composerFocus={composerFocus} showConversationList={showConversationList} startConversation={startConversation}
         selectConversation={selectConversation} summaryChoices={summaryChoices} courseNames={courseNames} priorityCourseId={priorityCourseId} onVideoCitation={onVideoCitation}
         headerAction={<Tooltip title="收起侧栏">
-          <IconButton size="small" aria-label="收起 Agents 侧栏" onClick={hide}><KeyboardDoubleArrowRightRoundedIcon fontSize="small" /></IconButton>
-        </Tooltip>} />
-    </Box>}
-    {referenceDrag && <Box component="aside" aria-label="Agents 拖放侧栏"
-      sx={{ display: "flex", flexDirection: "column", position: "fixed", top: 0, bottom: 0, right: 0,
+          <IconButton size="small" aria-label="收起 Agents 侧栏" onClick={hide}><KeyboardDoubleArrowRightRoundedIcon fontSize="small" sx={{ transform: reversed ? "scaleX(-1)" : "none" }} /></IconButton>
+        </Tooltip>} />}
+    </Box></Portal>}
+    {referenceDrag && (!inAgent || renderDock) && <Portal disablePortal={!surface} container={surface}><Box component="aside" aria-label="Agents 拖放侧栏"
+      sx={{ display: "flex", flexDirection: "column", position: surface ? "absolute" : "fixed", top: 0, bottom: 0, [reversed ? "left" : "right"]: 0,
         ...dockScrollBoundary,
-        zIndex: "modal", width: "min(400px, 100%)", bgcolor: "background.paper", borderLeft: 1,
+        zIndex: "modal", width: "min(400px, 100%)", bgcolor: "background.paper", [reversed ? "borderRight" : "borderLeft"]: 1,
         borderColor: "divider", boxShadow: 4 }}>
       <SidebarConversationList courseNames={courseNames} referenceDrag={referenceDrag} priorityCourseId={priorityCourseId} />
-    </Box>}
+    </Box></Portal>}
     {referenceDrag && <Portal>
       <Stack ref={setReferenceDragPreview} direction="row" gap={1} alignItems="center" aria-hidden="true"
         sx={{ position: "fixed", top: 0, left: 0, zIndex: (theme) => theme.zIndex.modal + 1,

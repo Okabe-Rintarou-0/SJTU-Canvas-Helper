@@ -1,5 +1,5 @@
 import { CssBaseline, GlobalStyles } from "@mui/material";
-import { alpha, createTheme, ThemeProvider } from "@mui/material/styles";
+import { alpha, createTheme, darken, getContrastRatio, lighten, ThemeProvider } from "@mui/material/styles";
 import { useMemo } from "react";
 
 import AppRouter from "./components/router";
@@ -9,10 +9,9 @@ import { AppMessageProvider } from "./lib/message";
 import { UpdateNoticeProvider } from "./lib/update_notice";
 import { useAppZoom } from "./lib/app_zoom";
 
-const FONT_DISPLAY =
-  '"Iowan Old Style", "Palatino Linotype", "Georgia", "STZhongsong", "SimSun", "Songti SC", serif';
-const FONT_BODY =
-  '"Aptos", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
+import { DEFAULT_PRIMARY } from "./components/primary_color_field";
+
+const FONT_BODY = "var(--font-body)";
 
 function App() {
   useAppZoom();
@@ -20,20 +19,29 @@ function App() {
 
   const muiTheme = useMemo(() => {
     const mode = (config?.theme ?? document.documentElement.dataset.theme) === "dark" ? "dark" : "light";
-    const primary = config?.color_primary ?? "#00b96b";
+    const accent = config?.color_primary ?? DEFAULT_PRIMARY;
+    const dark = mode === "dark";
+    // Keep custom hues readable on the page, including the default bright green.
+    const canvas = dark ? "#17191d" : "#ffffff";
+    let primary = accent;
+    for (let step = 1; step <= 10 && getContrastRatio(primary, canvas) < 4.5; step++) {
+      primary = (dark ? lighten : darken)(accent, step / 10);
+    }
 
     const divider =
-      mode === "dark" ? "rgba(224, 236, 229, 0.1)" : "rgba(31, 42, 36, 0.09)";
-    const textPrimary = mode === "dark" ? "#e8f0ea" : "#1f2a24";
-    const textSecondary = mode === "dark" ? "#93a79c" : "#6f7f76";
+      mode === "dark" ? "rgba(223, 228, 240, 0.1)" : "rgba(38, 48, 60, 0.09)";
+    const textPrimary = mode === "dark" ? "#eceef1" : "#1d232d";
+    const textSecondary = mode === "dark" ? "#a7afb9" : "#5e6876";
     const hoverFill =
-      mode === "dark" ? "rgba(232, 244, 237, 0.06)" : "rgba(31, 42, 36, 0.045)";
+      mode === "dark" ? "rgba(232, 244, 237, 0.06)" : "rgba(38, 48, 60, 0.045)";
 
     return createTheme({
+      transitions: { duration: { enteringScreen: 140, leavingScreen: 100 } },
       palette: {
         mode,
         primary: {
           main: primary,
+          contrastText: dark ? "#111418" : "#fff",
         },
         secondary: {
           main: "#3f8f6b",
@@ -50,16 +58,7 @@ function App() {
         info: {
           main: "#4a8fbf",
         },
-        background:
-          mode === "dark"
-            ? {
-                default: "#0f1613",
-                paper: "#16201b",
-              }
-            : {
-                default: "#f5f9f7",
-                paper: "#ffffff",
-              },
+        background: { default: canvas, paper: canvas },
         text: {
           primary: textPrimary,
           secondary: textSecondary,
@@ -71,47 +70,41 @@ function App() {
         },
       },
       shape: {
-        borderRadius: 14,
+        borderRadius: 7,
       },
       typography: {
         fontFamily: FONT_BODY,
         h1: {
-          fontFamily: FONT_DISPLAY,
           fontSize: 40,
           fontWeight: 700,
           letterSpacing: "-0.02em",
           lineHeight: 1.12,
         },
         h2: {
-          fontFamily: FONT_DISPLAY,
           fontSize: 32,
           fontWeight: 700,
           letterSpacing: "-0.02em",
           lineHeight: 1.15,
         },
         h3: {
-          fontFamily: FONT_DISPLAY,
           fontSize: 27,
           fontWeight: 700,
           letterSpacing: "-0.015em",
           lineHeight: 1.18,
         },
         h4: {
-          fontFamily: FONT_DISPLAY,
           fontSize: 22,
           fontWeight: 700,
           letterSpacing: "-0.01em",
           lineHeight: 1.2,
         },
         h5: {
-          fontFamily: FONT_DISPLAY,
           fontSize: 19,
           fontWeight: 700,
           letterSpacing: "-0.01em",
           lineHeight: 1.25,
         },
         h6: {
-          fontFamily: FONT_DISPLAY,
           fontSize: 16.5,
           fontWeight: 700,
           letterSpacing: "-0.005em",
@@ -156,10 +149,8 @@ function App() {
         MuiCssBaseline: {
           styleOverrides: {
             body: {
-              backgroundColor: mode === "dark" ? "#0f1613" : "#f5f9f7",
-              backgroundImage: `radial-gradient(900px 460px at 15% -10%, ${
-                mode === "dark" ? alpha(primary, 0.08) : alpha(primary, 0.05)
-              }, transparent 60%)`,
+              backgroundColor: canvas,
+              "--focus-color": primary,
               color: textPrimary,
               WebkitFontSmoothing: "antialiased",
               MozOsxFontSmoothing: "grayscale",
@@ -177,30 +168,30 @@ function App() {
           styleOverrides: {
             root: {
               backgroundImage: "none",
-              borderRadius: 16,
-              border: `1px solid ${divider}`,
-              boxShadow:
-                mode === "dark"
-                  ? "inset 0 1px 0 rgba(255,255,255,0.03)"
-                  : "0 1px 2px rgba(31, 42, 36, 0.04)",
+              borderRadius: 8,
+              boxShadow: "none",
             },
           },
+        },
+        MuiButtonBase: {
+          defaultProps: { disableRipple: true },
+          styleOverrides: { root: { "&.Mui-focusVisible": { outline: `2px solid ${primary}`, outlineOffset: -2 } } },
         },
         MuiButton: {
           styleOverrides: {
             root: {
-              borderRadius: 999,
+              borderRadius: 7,
               textTransform: "none",
               fontWeight: 600,
             },
             contained: {
               boxShadow: "none",
+              "&.Mui-focusVisible": { outlineColor: "currentColor", outlineOffset: -4 },
               "&:hover": {
                 boxShadow: "none",
               },
             },
             containedPrimary: {
-              color: "#ffffff",
               backgroundColor: primary,
               "&:hover": {
                 backgroundColor: alpha(primary, 0.82),
@@ -219,7 +210,7 @@ function App() {
         MuiListItemButton: {
           styleOverrides: {
             root: {
-              borderRadius: 10,
+              borderRadius: 7,
               "&:hover": {
                 backgroundColor: hoverFill,
               },
@@ -230,8 +221,8 @@ function App() {
           styleOverrides: {
             root: {
               borderBottom: `1px solid ${divider}`,
-              paddingTop: 12,
-              paddingBottom: 12,
+              paddingTop: 10,
+              paddingBottom: 10,
             },
             head: {
               fontWeight: 700,
@@ -256,8 +247,8 @@ function App() {
         MuiTabs: {
           styleOverrides: {
             indicator: {
-              height: 3,
-              borderRadius: 999,
+              height: 2,
+              borderRadius: 7,
             },
           },
         },
@@ -273,14 +264,14 @@ function App() {
         MuiOutlinedInput: {
           styleOverrides: {
             root: {
-              borderRadius: 12,
+              borderRadius: 8,
             },
           },
         },
         MuiDialog: {
           styleOverrides: {
             paper: {
-              borderRadius: 18,
+              borderRadius: 12,
               border: `1px solid ${divider}`,
               backgroundImage: "none",
             },
@@ -289,7 +280,7 @@ function App() {
         MuiMenu: {
           styleOverrides: {
             paper: {
-              borderRadius: 12,
+              borderRadius: 8,
               backgroundImage: "none",
             },
           },
@@ -323,7 +314,7 @@ function App() {
         MuiAlert: {
           styleOverrides: {
             root: {
-              borderRadius: 12,
+              borderRadius: 8,
             },
           },
         },
@@ -349,9 +340,7 @@ function App() {
         }}
       />
       <AppMessageProvider>
-        <UpdateNoticeProvider>
-          <AppRouter />
-        </UpdateNoticeProvider>
+          <UpdateNoticeProvider><AppRouter /></UpdateNoticeProvider>
       </AppMessageProvider>
     </ThemeProvider>
   );

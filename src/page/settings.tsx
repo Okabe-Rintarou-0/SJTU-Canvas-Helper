@@ -1,11 +1,13 @@
+import { usePageState } from "../lib/page_memory";
+import { SettingToggle, ThemeChoice } from "../components/settings_controls";
 import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
 import AccountBalanceWalletRoundedIcon from "@mui/icons-material/AccountBalanceWalletRounded";
 import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
 import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
 import FolderOpenRoundedIcon from "@mui/icons-material/FolderOpenRounded";
 import KeyRoundedIcon from "@mui/icons-material/KeyRounded";
-import LinkRoundedIcon from "@mui/icons-material/LinkRounded";
-import PreviewRoundedIcon from "@mui/icons-material/PreviewRounded";
+import PageActivity from "../components/page_activity";
+import VisibilityOutlinedIcon from "@mui/icons-material/VisibilityOutlined";
 import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
 import NewReleasesOutlinedIcon from "@mui/icons-material/NewReleasesOutlined";
 import VisibilityOffRoundedIcon from "@mui/icons-material/VisibilityOffRounded";
@@ -24,12 +26,10 @@ import {
   DialogContent,
   DialogTitle,
   Divider,
-  FormControlLabel,
   IconButton,
   InputAdornment,
   MenuItem,
   Stack,
-  Switch,
   TextField,
   Tooltip,
   Typography
@@ -274,7 +274,7 @@ export default function SettingsPage() {
   const focusProxyPort = settingsParams.get("focus") === "proxy-port";
   const focusPptCleanup = settingsParams.get("focus") === "ppt-cleanup";
   const requestedSection = settingsParams.get("section");
-  const [activeSection, setActiveSection] = useState<SettingsSection>(() => {
+  const [activeSection, setActiveSection] = usePageState<SettingsSection>("settings:section", () => {
     if (focusProxyPort || focusPptCleanup) return "advanced";
     if (requestedSection === "ai" || requestedSection === "storage" || requestedSection === "tools") return requestedSection;
     return "account";
@@ -347,6 +347,7 @@ export default function SettingsPage() {
       setLoadingModels(false);
     }
   }, []);
+  const [manageDownloads, setManageDownloads] = useState(false);
   const [extraLoginReady, setExtraLoginReady] = useState<boolean | null>(null);
   const [checkingExtraLogin, setCheckingExtraLogin] = useState(true);
 
@@ -370,7 +371,8 @@ export default function SettingsPage() {
 
   useEffect(() => {
     if (focusProxyPort || focusPptCleanup) setActiveSection("advanced");
-  }, [focusProxyPort, focusPptCleanup]);
+    else if (requestedSection === "ai" || requestedSection === "storage" || requestedSection === "tools") setActiveSection(requestedSection);
+  }, [focusProxyPort, focusPptCleanup, requestedSection, setActiveSection]);
 
   useEffect(() => {
     if (loading || activeSection !== "advanced") return;
@@ -647,7 +649,7 @@ export default function SettingsPage() {
     } catch (e) {
       messageApi.error(e as string);
     }
-  }, [formData, messageApi, rawConfig, validateForm, proxyPortError]);
+  }, [formData, messageApi, rawConfig, validateForm, proxyPortError, setActiveSection]);
 
   const handleTestToken = async () => {
     const token = formData?.token ?? "";
@@ -803,7 +805,7 @@ export default function SettingsPage() {
   };
 
   return (
-    <BasicLayout>
+    <BasicLayout scrollKey={activeSection}>
       {contextHolder}
       {loading ? (
         <Box sx={{ minHeight: "100%", display: "grid", placeItems: "center" }}>
@@ -818,77 +820,29 @@ export default function SettingsPage() {
       >
         <SettingsShell active={activeSection} onSectionChange={setActiveSection} dirty={dirty} onSave={() => void handleSaveConfig()}>
             <SettingsPanel id="account" active={activeSection}>
-              <Card sx={cardSx}>
-                <CardContent sx={{ p: { xs: 2.5, md: 3 } }}>
-                  <Stack spacing={2.5}>
-                    <Stack
-                      direction={{ xs: "column", sm: "row" }}
-                      justifyContent="space-between"
-                      spacing={1.5}
-                      sx={{ width: "100%" }}
-                    >
-                      <Box>
-                        <Typography variant="h5">账号设置</Typography>
+              <Stack spacing={3} sx={{ maxWidth: 950, mx: "auto", py: 1, containerType: "inline-size" }}>
+                    <Stack direction="row" alignItems="center" gap={2}>
+                      <Box aria-hidden sx={{ borderRadius: "50%", bgcolor: "action.selected", color: "primary.main",
+                        width: 56, height: 56, flexShrink: 0, display: "grid", placeItems: "center", fontSize: 24, fontWeight: 700 }}>
+                        {Array.from(currentAccount)[0]?.toUpperCase() || "?"}
                       </Box>
-                      <Chip
-                        color="primary"
-                        variant="outlined"
-                        label={`当前账号：${currentAccount || "未选择"}`}
-                        sx={{
-                          maxWidth: "100%",
-                          alignSelf: "flex-start",
-                          flexShrink: 0,
-                        }}
-                      />
+                      <Box sx={{ minWidth: 0, flex: 1 }}>
+                        <Typography variant="h5" fontWeight={700}>账号设置</Typography>
+                        <Typography color="text.secondary" variant="body2">切换账号会同时切换课程、下载目录和模型配置。</Typography>
+                      </Box>
+                      {accountMode === "select" && <Button variant="outlined" onClick={() => setAccountMode("create")}>新建账号</Button>}
                     </Stack>
-
                     {accountMode === "select" ? (
-                      <Box
-                        sx={{
-                          display: "grid",
-                          gap: 2,
-                          gridTemplateColumns: {
-                            xs: "minmax(0, 1fr) auto",
-                            sm: "minmax(0, 1fr) auto auto",
-                          },
-                          alignItems: "start",
-                        }}
-                      >
-                        <TextField size="small" fullWidth
-                          select
-                          label="选择账号"
-                          sx={{ gridColumn: { xs: "1 / -1", sm: "auto" } }}
-                          name="account_select"
-                          value={currentAccount}
-                          onChange={(event) =>
-                            void handleSwitchAccount(event.target.value)
-                          }
-                          helperText="切换后会自动加载该账号的完整配置。"
-                        >
-                          {accounts.map((account) => (
-                            <MenuItem key={account} value={account}>
-                              {account}
-                            </MenuItem>
-                          ))}
+                      <Stack gap={1} direction="row" alignItems="center" flexWrap="wrap">
+                        <TextField select size="small" label="选择账号" name="account_select"
+                          sx={{ flex: "1 1 230px" }} value={currentAccount} onChange={event => void handleSwitchAccount(event.target.value)}>
+                          {accounts.map(account => <MenuItem key={account} value={account}>{account}</MenuItem>)}
                         </TextField>
-                        <Button
-                          variant="outlined"
-                          sx={{ minHeight: 40 }}
-                          onClick={() => setAccountMode("create")}
-                        >
-                          新建账号
-                        </Button>
-                        <Button
-                          color="error"
-                          variant="outlined"
-                          onClick={handleDeleteAccount}
-                          sx={{ minHeight: 40 }}
-                          disabled={currentAccount === "Default"}
-                          startIcon={<DeleteOutlineRoundedIcon />}
-                        >
+                        <Button color="inherit" disabled={currentAccount === "Default"} onClick={handleDeleteAccount}
+                          startIcon={<DeleteOutlineRoundedIcon />} sx={{ color: "text.secondary", "&:hover": { color: "error.main" } }}>
                           删除当前账号
                         </Button>
-                      </Box>
+                      </Stack>
                     ) : (
                       <Box
                         sx={{
@@ -925,27 +879,24 @@ export default function SettingsPage() {
                       </Box>
                     )}
 
-                    <Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ xs: "flex-start", sm: "center" }} justifyContent="space-between">
-                      <Box>
-                        <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
-                          Canvas 连接
-                        </Typography>
-                        <Typography variant="body2" color="text.secondary">
-                          配置访问 Canvas 所需的 Token 与账号环境。
-                        </Typography>
-                      </Box>
-                      <Button onClick={() => setShowTokenGuide(true)} startIcon={<KeyRoundedIcon />} sx={{ flexShrink: 0 }}>
-                        获取 Canvas Token
-                      </Button>
-                    </Stack>
-                    <Box
-                      sx={{
-                        display: "grid",
-                        gap: 2,
-                        gridTemplateColumns: { xs: "minmax(0, 1fr)", md: "minmax(0, 1fr) 160px" },
-                      }}
-                    >
-                      <Box role="group" aria-label="Canvas Token 与校验" sx={{ display: "grid", gridTemplateColumns: { xs: "minmax(0, 1fr)", sm: "minmax(0, 1fr) auto" }, gap: 1.5, alignItems: "start" }}>
+                    <Divider />
+                    <Stack spacing={1.5}>
+                      <Stack direction="row" alignItems="center" justifyContent="space-between">
+                        <Typography variant="h6">Canvas</Typography>
+                        <Button aria-label="获取 Canvas Token" onClick={() => setShowTokenGuide(true)}>获取 Token</Button>
+                      </Stack>
+                      <Box role="group" aria-label="Canvas Token 与校验" sx={{
+                        display: "grid", gap: 1.5, alignItems: "start", gridTemplateColumns: "112px minmax(0, 1fr) auto",
+                        "@container (max-width: 460px)": { gridTemplateColumns: "1fr", justifyItems: "stretch" },
+                      }}>
+                        <TextField size="small" select label="账号类型" name="account_type" value={formData?.account_type ?? "Default"}
+                          onChange={(event) => {
+                            updateField("account_type", event.target.value as AppConfig["account_type"]);
+                            setTokenTestResult(null);
+                          }}>
+                          <MenuItem value="Default">本部</MenuItem>
+                          <MenuItem value="JI">密院</MenuItem>
+                        </TextField>
                         <Box ref={tokenFieldRef}>
                           <TextField size="small" fullWidth
                             label="Canvas Token"
@@ -963,7 +914,7 @@ export default function SettingsPage() {
                               tokenError ||
                               (formData?.token && formData.token.length !== 64
                                 ? "Token 长度不是 64 位，请检查是否复制完整。仍可继续测试或保存。"
-                                : "用于访问你的 Canvas 数据，默认隐藏显示。")
+                                : undefined)
                             }
                             autoComplete="off"
                             spellCheck={false}
@@ -993,118 +944,46 @@ export default function SettingsPage() {
                             }}
                           />
                         </Box>
-                        <Button variant="outlined" onClick={handleTestToken} disabled={testingToken} aria-label="测试 Canvas Token"
-                          startIcon={testingToken ? <CircularProgress size={16} color="inherit" /> : <AutoAwesomeRoundedIcon />} sx={{ minHeight: 40, whiteSpace: "nowrap" }}>
-                          {testingToken ? "校验中…" : "测试 Canvas Token"}
+                        <Button variant="outlined" onClick={handleTestToken} disabled={testingToken} aria-label="测试 Canvas Token" sx={{ minHeight: 40 }}>
+                          {testingToken ? "校验中…" : "测试连接"}
                         </Button>
                       </Box>
-
-                      <TextField size="small" fullWidth
-                        select
-                        label="账号类型"
-                        name="account_type"
-                        value={formData?.account_type ?? "Default"}
-                        onChange={(event) =>
-                          updateField(
-                            "account_type",
-                            event.target.value as AppConfig["account_type"]
-                          )
-                        }
-                        helperText="本部或密院环境。"
-                      >
-                        <MenuItem value="Default">本部</MenuItem>
-                        <MenuItem value="JI">密院</MenuItem>
-                      </TextField>
-                    </Box>
-
-                    {tokenTestResult && <Alert severity={tokenTestResult.severity}>{tokenTestResult.text}</Alert>}
-
+                      {tokenTestResult && <Alert severity={tokenTestResult.severity}>{tokenTestResult.text}</Alert>}
+                    </Stack>
                     <Divider />
-
-                    <Stack spacing={2}>
-                      <Stack direction={{ xs: "column", md: "row" }} spacing={2} alignItems={{ xs: "stretch", md: "center" }} justifyContent="space-between">
-                        <Box>
-                          <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
-                            额外扫码登录
-                          </Typography>
-                          <Typography variant="body2" color="text.secondary">
-                            扫码登录用于交大云盘上传、课堂音频转录，以及课堂视频的备用登录。
-                          </Typography>
-                        </Box>
-
-                        <Stack role="group" aria-label="额外登录状态与检查" direction="row" spacing={1.25} useFlexGap flexWrap="wrap" alignItems="center" sx={{ flexShrink: 0 }}>
-                          <Chip
-                            icon={<LinkRoundedIcon />}
-                            color={extraLoginReady ? "success" : "default"}
-                            label={
-                              checkingExtraLogin
-                                ? "登录态检查中"
-                                : extraLoginReady === null
-                                  ? "登录态待检测"
-                                  : extraLoginReady
-                                  ? "额外登录已连接"
-                                  : "额外登录未连接"
-                            }
-                            sx={{ maxWidth: "100%" }}
-                          />
-                          <Button
-                            variant="outlined"
-                            startIcon={<RefreshRoundedIcon />}
-                            onClick={() => void checkExtraLoginStatus()}
-                            disabled={checkingExtraLogin}
-                          >
-                            检查登录状态
-                          </Button>
-                        </Stack>
+                    <Stack id="setting-login" spacing={1}>
+                      {activeSection === "account" && checkingExtraLogin && <PageActivity label="正在检查登录状态" />}
+                      <Stack role="group" aria-label="额外登录状态与检查" direction="row" gap={1.5} flexWrap="wrap" alignItems="center">
+                        <Typography variant="h6">jAccount</Typography>
+                        <Typography variant="body2" color="text.secondary" sx={{ display: "flex", gap: 1, alignItems: "center" }}>
+                          <Box component="span" sx={{ width: 7, height: 7, borderRadius: "50%", bgcolor: extraLoginReady && !checkingExtraLogin ? "success.main" : "text.disabled" }} />
+                          {checkingExtraLogin ? "检查中…" : extraLoginReady === null ? "待检测" : extraLoginReady ? "额外登录已连接" : "额外登录未连接"}
+                        </Typography>
+                        <Button sx={{ ml: "auto" }} startIcon={<RefreshRoundedIcon />} onClick={() => void checkExtraLoginStatus()} disabled={checkingExtraLogin}>
+                          检查登录状态
+                        </Button>
                       </Stack>
-
-                      {extraLoginReady === false ? (
+                      <Typography variant="body2" color="text.secondary">用于交大日历、云盘、课堂转录和视频备用登录。</Typography>
+                      {extraLoginReady === false && (
                         <InlineQRCodePanel
                           onScanSuccess={() => {
                             messageApi.success("扫码登录成功，已保存额外登录态。", 0.8);
                             checkExtraLoginStatus(true);
                           }}
                         />
-                      ) : extraLoginReady === null || checkingExtraLogin ? (
-                        <Card
-                          sx={{
-                            borderRadius: "12px",
-                            border: "1px solid",
-                            borderColor: alpha(theme.palette.primary.main, 0.12),
-                            boxShadow: "none",
-                          }}
-                        >
-                          <CardContent sx={{ p: { xs: 2.25, md: 2.5 } }}>
-                            <Stack
-                              spacing={1.5}
-                              direction={{ xs: "column", sm: "row" }}
-                              alignItems={{ xs: "flex-start", sm: "center" }}
-                            >
-                              <CircularProgress size={22} />
-                              <Typography variant="body2" color="text.secondary">
-                                正在检查额外登录状态，确认未登录后会显示二维码。
-                              </Typography>
-                            </Stack>
-                          </CardContent>
-                        </Card>
-                      ) : null}
+                      )}
                     </Stack>
-                  </Stack>
-                </CardContent>
-              </Card>
+              </Stack>
             </SettingsPanel>
             <SettingsPanel id="storage" active={activeSection}>
-              <Card sx={cardSx}><CardContent><Stack spacing={2}>
-                <Typography variant="h5">下载文件</Typography>
-                <Typography variant="body2" color="text.secondary">下载和导出的默认目录按账号设置，修改后点击“保存全部设置”。已有文件保留原位。</Typography>
-                    <Box
-                      sx={{
-                        display: "grid",
-                        gap: 2,
-                        gridTemplateColumns: { xs: "minmax(0, 1fr)", sm: "minmax(0, 1fr) auto" },
-                        alignItems: "start",
-                      }}
-                    >
+              <Stack spacing={3} sx={{ maxWidth: 950, mx: "auto", py: 1, containerType: "inline-size" }}>
+                <Stack spacing={1.5}>
+                  <Stack direction="row" justifyContent="space-between" alignItems="center">
+                    <Typography variant="h6">下载文件</Typography>
+                    <Button onClick={() => setManageDownloads(true)}>管理文件</Button>
+                  </Stack>
+                  <Box sx={{ display: "grid", gap: 1.5, alignItems: "start", gridTemplateColumns: "minmax(0, 1fr) auto",
+                    "@container (max-width: 420px)": { gridTemplateColumns: "1fr" } }}>
                       <Box ref={savePathFieldRef}>
                         <TextField size="small" fullWidth
                           label="下载保存目录"
@@ -1117,7 +996,7 @@ export default function SettingsPage() {
                           error={Boolean(savePathError)}
                           helperText={
                             savePathError ||
-                            "此目录作为根目录，课程资料自动按学期、课程和资料类型分文件夹。"
+                            "按学期和课程归档。保存设置后生效，已有文件保留原位。"
                           }
                           autoComplete="off"
                         />
@@ -1130,12 +1009,18 @@ export default function SettingsPage() {
                       >
                         选择目录
                       </Button>
-                    </Box>
-
+                  </Box>
+                </Stack>
                 <Divider />
-                <DownloadedFilesSettings active={activeSection === "storage"} refreshKey={initialSnapshot} />
-              </Stack></CardContent></Card>
-              <Box sx={{ mt: 2 }}><AppDataSettings active={activeSection === "storage"} /></Box>
+                <Box id="setting-storage-data"><AppDataSettings active={activeSection === "storage"} /></Box>
+              </Stack>
+              <Dialog open={manageDownloads} onClose={() => setManageDownloads(false)} maxWidth="lg" fullWidth>
+                <DialogTitle>管理下载文件</DialogTitle>
+                <DialogContent>
+                  <DownloadedFilesSettings active={manageDownloads} refreshKey={initialSnapshot} />
+                </DialogContent>
+                <DialogActions><Button onClick={() => setManageDownloads(false)}>关闭</Button></DialogActions>
+              </Dialog>
             </SettingsPanel>
             <SettingsPanel id="appearance" active={activeSection}>
               <Card sx={cardSx}>
@@ -1147,31 +1032,9 @@ export default function SettingsPage() {
                         调整主题、主色调和预览方式，让工作区更贴近你的使用习惯。
                       </Typography>
                     </Box>
-                    <Box
-                      sx={{
-                        display: "grid",
-                        gap: 2,
-                        gridTemplateColumns: {
-                          xs: "minmax(0, 1fr)",
-                          sm: "repeat(2, minmax(0, 1fr))",
-                        },
-                        alignItems: "start",
-                      }}
-                    >
-                      <TextField size="small" fullWidth
-                        select
-                        label="界面主题"
-                        name="theme"
-                        value={formData?.theme ?? "light"}
-                        onChange={(event) =>
-                          updateField("theme", event.target.value as AppConfig["theme"])
-                        }
-                        helperText="应用到整个工作区的亮暗风格。"
-                      >
-                        <MenuItem value="light">明亮主题</MenuItem>
-                        <MenuItem value="dark">深色主题</MenuItem>
-                      </TextField>
-
+                    <ThemeChoice value={formData?.theme ?? "light"} color={formData?.color_primary || DEFAULT_PRIMARY}
+                      select={mode => updateField("theme", mode)} />
+                    <Stack gap={2.5} sx={{ maxWidth: 575 }}>
                       <PrimaryColorField
                         value={formData?.color_primary ?? DEFAULT_PRIMARY}
                         onChange={handlePrimaryColorChange}
@@ -1184,21 +1047,16 @@ export default function SettingsPage() {
                         onChange={(event) =>
                           updateField("file_preview_mode", event.target.value as AppConfig["file_preview_mode"])
                         }
-                        helperText="保存后生效。Canvas 模式会在页面内使用 Canvas 在线服务预览 PDF、Word 和 PowerPoint，也可手动在独立窗口打开；其他类型及本地生成的文件使用内联预览。"
+                        helperText="Canvas 可在线预览 PDF、Word 和 PowerPoint。其他文件与本地生成的文件使用内联预览。"
                       >
-                        <MenuItem value="inline">全部内联预览</MenuItem>
+                        <MenuItem value="inline">使用内置预览</MenuItem>
                         <MenuItem value="canvas">支持的类型使用 Canvas</MenuItem>
                       </TextField>
-                    </Box>
-                    <Box>
-                      <FormControlLabel
-                        control={<Switch size="small" checked={formData?.video_workspace_v2 ?? false} onChange={(event) => updateField("video_workspace_v2", event.target.checked)} />}
-                        label="使用新版视频工作台"
-                      />
-                      <Typography variant="body2" color="text.secondary">
-                        按课堂时间轴浏览录像，在同一工作区观看和复习。保存后生效；关闭可恢复原版视频页面。
-                      </Typography>
-                    </Box>
+                    </Stack>
+                    <SettingToggle name="video_workspace_v2" label="优先显示课堂时间轴" checked={formData?.video_workspace_v2 ?? false}
+                      onChange={checked => updateField("video_workspace_v2", checked)}>
+                      进入课程时展开时间轴，播放后显示播放器。关闭后优先展示最近可播放的课堂。
+                    </SettingToggle>
                   </Stack>
                 </CardContent>
               </Card>
@@ -1216,23 +1074,19 @@ export default function SettingsPage() {
 
                     <ExternalAgentSettings key={currentAccount} config={formData} onToggle={toggleExternalAgent} />
 
-                    <TextField select size="small" label="Agents 发送快捷键" sx={{ alignSelf: "flex-start" }}
+                    <TextField select id="setting-send" size="small" label="Agents 发送快捷键" sx={{ alignSelf: "flex-start" }}
                       value={formData?.agent_send_with_modifier ? "modifier" : "enter"}
                       onChange={(event) => updateField("agent_send_with_modifier", event.target.value === "modifier")}>
                       <MenuItem value="enter">Enter 发送，{agentSendModifier} + Enter 换行</MenuItem>
                       <MenuItem value="modifier">{agentSendModifier} + Enter 发送，Enter 换行</MenuItem>
                     </TextField>
-                    <Box>
-                      <FormControlLabel label="自动生成会话标题" control={<Switch size="small"
-                        checked={formData?.agent_auto_title ?? true}
-                        onChange={(event) => updateField("agent_auto_title", event.target.checked)} />} />
-                      <Typography variant="body2" color="text.secondary">
-                        由当前 Agent 在首轮回复时拟定标题。
-                      </Typography>
-                    </Box>
+                    <SettingToggle name="agent_auto_title" label="自动生成会话标题" checked={formData?.agent_auto_title ?? true}
+                      onChange={checked => updateField("agent_auto_title", checked)}>
+                      由当前 Agent 在首轮回复时拟定标题。
+                    </SettingToggle>
 
                     <Box>
-                      <Typography variant="subtitle1" sx={{ fontWeight: 700, mb: 1 }}>
+                      <Typography id="setting-keys" variant="subtitle1" sx={{ fontWeight: 700, mb: 1 }}>
                         API Key 管理
                       </Typography>
                       <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
@@ -1685,7 +1539,7 @@ export default function SettingsPage() {
                     </Box>
 
                     <Box>
-                      <TextField size="small" label="课堂总结提示词" multiline minRows={3} maxRows={8} fullWidth
+                      <TextField size="small" id="setting-summary" label="课堂总结提示词" multiline minRows={3} maxRows={8} fullWidth
                         value={formData?.video_summary_prompt ?? DEFAULT_VIDEO_SUMMARY_PROMPT}
                         onChange={(event) => updateField("video_summary_prompt", event.target.value)}
                         helperText="点击视频中心的「AI 总结」时装填到草稿。留空可关闭提示词装填。" />
@@ -1734,54 +1588,15 @@ export default function SettingsPage() {
                       />
                     </Box>
 
-                    <Divider />
+                    <SettingToggle name="debug_mode" label="启用 Debug 模式" checked={formData?.debug_mode ?? false}
+                      onChange={checked => updateField("debug_mode", checked)}>
+                      在顶栏的帮助菜单中显示 Debug 控制台。日常排查问题可以直接使用“日志与反馈”。
+                    </SettingToggle>
+                    <SettingToggle name="mcp_enabled" label="启用 MCP Server" checked={formData?.mcp_enabled ?? false}
+                      onChange={checked => updateField("mcp_enabled", checked)}>
+                      允许 AI 客户端通过本地 MCP 服务访问 Canvas 数据。监听地址为 localhost:{formData?.mcp_port ?? 3100}。
+                    </SettingToggle>
                     <Box>
-                      <Typography variant="subtitle1" sx={{ fontWeight: 700, mb: 1 }}>
-                        Debug 模式
-                      </Typography>
-                      <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-                        开启后，左侧导航栏将显示 Debug 控制台入口。日常日志记录和问题反馈无需开启此模式，可直接使用“日志与反馈”。
-                      </Typography>
-                      <FormControlLabel
-                        control={
-                          <Switch size="small"
-                            checked={formData?.debug_mode ?? false}
-                            onChange={(event) =>
-                              updateField("debug_mode", event.target.checked)
-                            }
-                          />
-                        }
-                        label="启用 Debug 模式"
-                      />
-                    </Box>
-                    <Divider />
-                    <Box>
-                      <Typography variant="subtitle1" sx={{ fontWeight: 700, mb: 1 }}>
-                        MCP Server
-                      </Typography>
-                      <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-                        {`MCP（Model Context Protocol）服务器可将 Canvas 数据能力开放给 AI 客户端。开启后默认运行在 localhost:${formData?.mcp_port ?? 3100}。`}
-                      </Typography>
-                      <Box
-                        sx={{
-                          display: "grid",
-                          gap: 2,
-                          gridTemplateColumns: { xs: "minmax(0, 1fr)", sm: "minmax(0, 1fr) 240px" },
-                          alignItems: "start",
-                        }}
-                      >
-                        <FormControlLabel
-                          sx={{ minHeight: 40, m: 0 }}
-                          control={
-                            <Switch size="small"
-                              checked={formData?.mcp_enabled ?? false}
-                              onChange={(event) =>
-                                updateField("mcp_enabled", event.target.checked)
-                              }
-                            />
-                          }
-                          label="启用 MCP Server"
-                        />
                         <TextField size="small" fullWidth
                           label="MCP 端口"
                           sx={{ maxWidth: { sm: 240 } }}
@@ -1798,7 +1613,6 @@ export default function SettingsPage() {
                           helperText="默认 3100"
                           inputProps={{ min: 1024, max: 65535 }}
                         />
-                      </Box>
                     </Box>
 
                     <Box
@@ -1852,35 +1666,22 @@ export default function SettingsPage() {
                       </Typography>
                     </Box>
                     <Box>
-                      <FormControlLabel label="日程管理中显示课表和考试" control={<Switch size="small" checked={formData?.experimental_campus_schedule ?? false} onChange={(event) => updateField("experimental_campus_schedule", event.target.checked)} />} />
-                      <Typography variant="body2" color="text.secondary">使用当前账号的额外 jAccount 登录态，从交大日历及教务系统读取个人课程与考试安排。请在账号设置中连接额外登录态。默认关闭。</Typography>
-                    </Box>
-                    <Box>
-                      <FormControlLabel label="生成课堂主题" control={<Switch size="small" checked={formData?.experimental_video_topics ?? false} onChange={(event) => updateField("experimental_video_topics", event.target.checked)} />} />
-                      <Typography variant="body2" color="text.secondary">精校字幕或从视频中心发起课堂总结时生成主题，并更新已有主题。</Typography>
-                    </Box>
-                    <Box>
-                      <FormControlLabel
-                        control={
-                          <Switch size="small"
-                            checked={formData?.experimental_task_center_only ?? false}
-                            onChange={(event) => updateField("experimental_task_center_only", event.target.checked)}
-                          />
-                        }
-                        label="使用任务中心替代页面任务列表"
-                      />
-                      <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5, pr: { sm: 6 } }}>
-                        开启后，使用左下角任务中心；关闭后，使用各页任务列表。切换不会中断任务。
-                      </Typography>
-                    </Box>
-                    <Box>
-                      <FormControlLabel
-                        control={<Switch size="small" inputRef={pptCleanupFieldRef} checked={formData?.experimental_ppt_cleanup ?? false} onChange={(event) => updateField("experimental_ppt_cleanup", event.target.checked)} />}
-                        label="导出 PPT 时去除无用页面"
-                      />
-                      <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5, pr: { sm: 6 } }}>
-                        导出 PDF 时，根据 OCR 排除特征明确的桌面、签到和登录页面，并精简连续重复或内容基本被覆盖的动画切片；禁止跨页面回访合并。文字不足或判断不明确时保留；仅凭 OCR 无法可靠区分图形变化。默认关闭，关闭后可重新导出全部切片。
-                      </Typography>
+                    <SettingToggle name="experimental_campus_schedule" label="日程管理中显示课表和考试" checked={formData?.experimental_campus_schedule ?? false}
+                      onChange={checked => updateField("experimental_campus_schedule", checked)}>
+                      通过额外的 jAccount 登录读取交大日历和教务系统的安排。请先在“账号与连接”中扫码登录。
+                    </SettingToggle>
+                    <SettingToggle name="experimental_video_topics" label="生成课堂主题" checked={formData?.experimental_video_topics ?? false}
+                      onChange={checked => updateField("experimental_video_topics", checked)}>
+                      精校字幕或从视频中心发起课堂总结时，自动生成或更新主题。
+                    </SettingToggle>
+                    <SettingToggle name="experimental_task_center_only" label="使用任务中心替代页面任务列表" checked={formData?.experimental_task_center_only ?? false}
+                      onChange={checked => updateField("experimental_task_center_only", checked)}>
+                      将任务集中到顶栏的任务中心。切换时正在执行的任务会继续运行。
+                    </SettingToggle>
+                    <SettingToggle name="experimental_ppt_cleanup" label="导出 PPT 时去除无用页面" checked={formData?.experimental_ppt_cleanup ?? false}
+                      onChange={checked => updateField("experimental_ppt_cleanup", checked)} inputRef={pptCleanupFieldRef}>
+                      导出 PDF 时通过 OCR 排除桌面、签到和登录页，精简重复的动画切片。图形变化可能无法识别，关闭后可重新导出完整版本。
+                    </SettingToggle>
                     </Box>
                   </Stack>
                 </CardContent>
@@ -1893,7 +1694,7 @@ export default function SettingsPage() {
                     <Box>
                       <Typography variant="h5">实用工具</Typography>
                       <Typography variant="body2" color="text.secondary">
-                        打开配置目录、查看日志，或预览配置向导和当前版本的更新提示。
+                        调试更新日志时可拖动进度或试播本地 MP4、WebM 录屏。视频仅在本机预览，不会上传或触发更新。
                       </Typography>
                     </Box>
 
@@ -1914,7 +1715,7 @@ export default function SettingsPage() {
                       <Button
                         variant="outlined"
                         onClick={() => setShowLogModal(true)}
-                        startIcon={<PreviewRoundedIcon />}
+                        startIcon={<VisibilityOutlinedIcon />}
                       >
                         日志与反馈
                       </Button>
@@ -1933,7 +1734,7 @@ export default function SettingsPage() {
                   <Stack spacing={2}>
                     <Stack direction={{ xs: "column", sm: "row" }} spacing={2} alignItems={{ xs: "stretch", sm: "center" }} justifyContent="space-between">
                     <Box>
-                      <Typography variant="h5">配置预览</Typography>
+                      <Typography id="setting-config" variant="h5">配置预览</Typography>
                       <Typography variant="body2" color="text.secondary">
                         查看最终写入的原始配置，适合排查异常或确认字段结构。
                       </Typography>
@@ -1943,7 +1744,7 @@ export default function SettingsPage() {
                       variant="outlined"
                       disabled={rawConfigLoading}
                       onClick={() => (rawConfig ? setRawConfig("") : void getRawConfig())}
-                      startIcon={rawConfigLoading ? <CircularProgress size={16} color="inherit" /> : <PreviewRoundedIcon />}
+                      startIcon={rawConfigLoading ? <CircularProgress size={16} color="inherit" /> : <VisibilityOutlinedIcon />}
                       sx={{ flexShrink: 0 }}
                     >
                       {rawConfigLoading ? "加载中…" : rawConfig ? "隐藏原始配置" : rawConfigError ? "重试加载" : "加载原始配置"}

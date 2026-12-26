@@ -1,3 +1,3 @@
 import { createContext } from "react";
 
-export const MobileHeaderActionContext = createContext<HTMLDivElement | null>(null);
+export const HeaderActionContext = createContext<HTMLDivElement | null>(null);

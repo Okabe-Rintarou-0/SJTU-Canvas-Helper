@@ -1,4 +1,4 @@
-import { Accordion, AccordionDetails, AccordionSummary, Alert, Box, Button, Card, CardContent, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, Stack, TextField, Typography } from "@mui/material";
+import { Accordion, AccordionDetails, AccordionSummary, Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, Stack, TextField, Typography } from "@mui/material";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import FolderOpenRoundedIcon from "@mui/icons-material/FolderOpenRounded";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -8,7 +8,7 @@ import { displayLocalPath } from "../lib/downloads";
 import { canvasAgentSession, clearFileSummaryHistory } from "../lib/canvas_agent_session";
 import { deleteSummaryCache, readSummaryCache, videoSummaryHistory, type VideoSummaryCache } from "../lib/video_summary_cache";
 import { useAISession } from "../lib/ai_session_store";
-import { surfaceCardSx } from "../lib/styles";
+import PageActivity from "./page_activity";
 import CanvasAgentDock from "./canvas_agent_dock";
 import { useCanvasAgentDock } from "../lib/use_canvas_agent_dock";
 import { useCourses } from "../lib/hooks";
@@ -28,6 +28,7 @@ export default function AppDataSettings({ active }: { active: boolean }) {
   const [histories, setHistories] = useState<VideoSummaryCache[]>([]);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [measuring, setMeasuring] = useState(false);
   const [working, setWorking] = useState(false);
   const [action, setAction] = useState<Action>();
   const dock = useCanvasAgentDock(active);
@@ -52,7 +53,8 @@ export default function AppDataSettings({ active }: { active: boolean }) {
   useEffect(() => {
     if (!active) return;
     let disposed = false;
-    void refresh().catch((e) => { if (!disposed) setError(String(e)); });
+    setMeasuring(true);
+    void refresh().catch((e) => { if (!disposed) setError(String(e)); }).finally(() => { if (!disposed) setMeasuring(false); });
     return () => { disposed = true; };
   }, [active, refresh, aiBusy]);
 
@@ -105,32 +107,43 @@ export default function AppDataSettings({ active }: { active: boolean }) {
   };
 
   return <CanvasAgentDock {...dock} courses={courses} active={false}><Stack spacing={2}>
-    <Card sx={surfaceCardSx}><CardContent><Stack spacing={2}>
-      <Box><Typography variant="h5">应用数据</Typography>
-        <Typography variant="body2" color="text.secondary">自动保存 AI 总结、精校字幕等内容与应用记录。清理缓存会保留这些内容。</Typography></Box>
+      <Stack direction="row" alignItems="center" flexWrap="wrap" gap={1}>
+        <Typography variant="h6">应用数据</Typography>
+        {overview && <>
+          <Typography variant="body2" color="text.secondary">全部账号 · {dataSize(overview.totalBytes)}</Typography>
+          <Button sx={{ ml: "auto" }} disabled={working} aria-label="打开应用数据目录"
+            onClick={() => void run(async () => { await appDataRequest(account, { op: "open" }); })}>打开目录</Button>
+          <Button disabled={blocked} onClick={() => void choose(true)}>导出数据备份</Button>
+        </>}
+      </Stack>
       {error && <Alert severity="error" action={<Button color="inherit" onClick={() => void run(async () => {})}>重试</Button>}>{error}</Alert>}
       {notice && <Alert severity="success">{notice}</Alert>}
-      {!overview && !error && <CircularProgress size={24} aria-label="读取应用数据" />}
+      {active && measuring && <PageActivity label="正在统计应用数据" />}
       {overview && <>
-        <Box sx={{ display: "grid", gap: 1, gridTemplateColumns: { xs: "minmax(0, 1fr)", sm: "minmax(0, 1fr) auto auto" }, alignItems: "start" }}>
+        <Box sx={{ display: "grid", gap: 1.5, gridTemplateColumns: "minmax(0, 1fr) auto", alignItems: "start",
+          "@container (max-width: 420px)": { gridTemplateColumns: "1fr" } }}>
           <TextField size="small" fullWidth label="应用数据保存目录" value={directory ?? currentDirectory}
             onChange={(event) => setDirectory(event.target.value)} disabled={blocked} autoComplete="off"
-            helperText="全部账号共用。选择现有空文件夹，点击“应用并迁移”后立即生效，无需另行保存全部设置。" />
-          <Button variant="outlined" disabled={blocked} startIcon={<FolderOpenRoundedIcon />} sx={{ minHeight: 40 }} onClick={() => void choose(false)}>选择应用数据目录</Button>
-          <Button variant="contained" disabled={blocked || !targetDirectory || !directoryChanged} sx={{ minHeight: 40 }} onClick={() => setAction({ directory: targetDirectory })}>应用并迁移</Button>
+            helperText={directoryChanged ? "请选择空文件夹。确认迁移后立即生效，原目录保留副本。" : undefined} />
+          <Button variant="outlined" disabled={blocked} aria-label="选择应用数据目录" startIcon={<FolderOpenRoundedIcon />} sx={{ minHeight: 40 }} onClick={() => void choose(false)}>选择目录</Button>
         </Box>
-        {directoryChanged && <Typography variant="body2" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>当前使用：{currentDirectory}</Typography>}
-        <Typography variant="body2">全部账号磁盘占用：{dataSize(overview.totalBytes)}；当前账号：{account}</Typography>
-        <Stack direction="row" gap={1} useFlexGap flexWrap="wrap">
-          <Button variant="outlined" disabled={working} onClick={() => void run(async () => { await appDataRequest(account, { op: "open" }); })}>打开应用数据目录</Button>
-          <Button variant="outlined" disabled={blocked} onClick={() => void choose(true)}>导出数据备份</Button>
+        <Stack direction="row" alignItems="center" gap={1}>
+          <Typography variant="body2" color="text.secondary" sx={{ flex: 1, overflowWrap: "anywhere" }}>
+            {directoryChanged ? `当前使用：${currentDirectory}` : "迁移与备份包含所有账号的应用数据，不含下载文件。"}
+          </Typography>
+          <Button variant={directoryChanged ? "contained" : "text"} disabled={blocked || !targetDirectory || !directoryChanged} onClick={() => setAction({ directory: targetDirectory })}>应用并迁移</Button>
+        </Stack>
+        <Stack direction="row" alignItems="center" gap={1} sx={{ borderTop: 1, borderColor: "divider", pt: 2 }}>
+          <Box sx={{ flex: 1 }}>
+            <Typography variant="subtitle1">缓存 · {dataSize(overview.categories.find((c) => c.category === "cache")?.bytes ?? 0)}</Typography>
+            <Typography variant="body2" color="text.secondary">仅清理当前账号，保留 AI 总结、精校字幕和应用记录。</Typography>
+          </Box>
           <Button disabled={blocked} onClick={() => setAction({ category: "cache" })}>清理缓存</Button>
         </Stack>
-        <Typography variant="caption" color="text.secondary">缓存占用 {dataSize(overview.categories.find((c) => c.category === "cache")?.bytes ?? 0)}。清理仅影响当前账号；目录迁移和备份包含全部账号，目标需为空文件夹。</Typography>
         {aiBusy && <Alert severity="info">AI 正在处理，请等待完成后再迁移、备份或删除数据。</Alert>}
       </>}
       <Accordion disableGutters elevation={0} sx={{ borderTop: 1, borderColor: "divider" }}>
-      <AccordionSummary expandIcon={<ExpandMoreRoundedIcon />}><Typography>管理已保存的 AI 内容</Typography></AccordionSummary>
+      <AccordionSummary sx={{ px: 0 }} expandIcon={<ExpandMoreRoundedIcon />}><Typography>管理已保存的 AI 内容</Typography></AccordionSummary>
       <AccordionDetails><Stack spacing={2}>
       <Typography variant="subtitle1">视频总结历史</Typography>
       <Typography variant="body2" color="text.secondary">总结包含原始资料和完整追问上下文。精校字幕等成果可在对应视频中查看。</Typography>
@@ -145,7 +158,6 @@ export default function AppDataSettings({ active }: { active: boolean }) {
       <Box><Button color="error" disabled={blocked || !overview} onClick={() => setAction({ category: "history" })}>删除总结和课堂资料</Button>
         <Typography variant="caption" display="block" color="text.secondary">删除当前账号的文件总结、课堂总结、转录、精校字幕和课堂主题，无法撤销。</Typography></Box>
       </Stack></AccordionDetails></Accordion>
-    </Stack></CardContent></Card>
     <Dialog open={!!action} onClose={() => setAction(undefined)} maxWidth="sm" fullWidth>
       <DialogTitle>{action && "directory" in action ? "迁移应用数据" : "确认删除数据"}</DialogTitle>
       <DialogContent><Typography sx={{ overflowWrap: "anywhere" }}>

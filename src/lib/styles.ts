@@ -1,14 +1,13 @@
 export const surfaceCardSx = {
-  borderRadius: "16px",
-  border: "1px solid",
-  borderColor: "divider",
+  minWidth: 0,
+  border: 0,
+  borderRadius: 0,
   boxShadow: "none",
-  transition:
-    "border-color 0.2s ease, box-shadow 0.2s ease, transform 0.2s cubic-bezier(0.22, 1, 0.36, 1)",
+  "& > .MuiCardContent-root, & > .MuiCardContent-root:last-child": { p: 0 },
 };
 
 export const innerBoxSx = {
-  borderRadius: "12px",
+  borderRadius: "8px",
   border: "1px solid",
   borderColor: "divider",
   bgcolor: "transparent",

@@ -34,7 +34,7 @@ export default function PrimaryColorField({ value, onChange }: {
         setDraft(event.target.value);
         onChange(event.target.value);
       }}
-      placeholder="#00b96b"
+      placeholder={DEFAULT_PRIMARY}
       helperText="支持输入 Hex 颜色值；拖动选色时预览色值，选择完成后应用到工作区。"
       InputProps={{
         startAdornment: (

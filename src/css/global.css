@@ -1,8 +1,6 @@
 :root {
-    --font-display: "Iowan Old Style", "Palatino Linotype", "Georgia", "STZhongsong", "SimSun", "Songti SC", serif;
-    --font-body: "Aptos", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-    --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
-    --rise-delay: 0ms;
+    --font-body: "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+    --bar-height: 56px;
 }
 
 svg {
@@ -16,13 +14,35 @@ body {
 }
 
 html {
-    background: #f5f9f7;
+    background: #ffffff;
     color-scheme: light;
-    scroll-behavior: smooth;
+    scroll-padding-top: calc(var(--bar-height) + 8px);
+    scrollbar-gutter: stable;
+}
+
+/* MUI locks the root when it owns the scrollbar. Locking body instead
+   changes the containing scrollport of sticky headers and toolbars. */
+@supports (scrollbar-gutter: stable) {
+    html {
+        overflow-y: scroll;
+    }
+
+    body {
+        /* The gutter already reserves the space ModalManager compensates for. */
+        padding-right: 0 !important;
+    }
+}
+
+/* In the workspace, only the panes below the caption scroll. The system
+   corner must stay inside the close button even with classic scrollbars. */
+html:has([data-app-shell]) {
+    overflow: hidden;
+    scrollbar-gutter: auto;
+    scroll-padding-top: 0;
 }
 
 html[data-theme="dark"] {
-    background: #0f1613;
+    background: #17191d;
     color-scheme: dark;
 }
 
@@ -54,71 +74,25 @@ html[data-theme="dark"] {
     background-clip: content-box;
 }
 
-/* Subtle paper grain so flat surfaces read as "stock" rather than vector */
+/* Scroll regions also receive focus on a mouse click and after a dialog closes. */
+[data-focus-region]:focus:not([data-keyboard-region]) {
+    outline: none;
+    border-radius: 0;
+}
+
+[data-focus-region][data-keyboard-region]:focus {
+    outline: 2px solid var(--focus-color, #12776d);
+    outline-offset: -2px;
+}
 
 /* Visible focus ring for keyboard users */
 :focus-visible {
-    outline: 2px solid rgba(0, 185, 107, 0.55);
+    outline: 2px solid var(--focus-color, #12776d);
     outline-offset: 2px;
     border-radius: 6px;
 }
 
-/* Press feedback on interactive elements */
-.MuiButtonBase-root:active:not(:disabled) {
-    transform: translateY(1px) scale(0.98);
-    transition-duration: 60ms;
-}
-
-/* One choreographed entrance per route change */
-.page-enter {
-    animation: page-enter 0.22s var(--ease-out);
-}
-
-@keyframes page-enter {
-    from {
-        opacity: 0;
-        transform: translateY(4px);
-    }
-    to {
-        opacity: 1;
-        transform: translateY(0);
-    }
-}
-
-/* Staggered rise used by heroes and lists. Set --rise-delay per item. */
-.rise {
-    animation: rise 0.5s var(--ease-out) both;
-    animation-delay: var(--rise-delay, 0ms);
-}
-
-@keyframes rise {
-    from {
-        opacity: 0;
-        transform: translateY(12px);
-    }
-    to {
-        opacity: 1;
-        transform: translateY(0);
-    }
-}
-
-/* Gentle lift for hoverable cards */
-.card-lift {
-    transition: transform 0.22s var(--ease-out), box-shadow 0.22s var(--ease-out), border-color 0.22s ease;
-}
-
-.card-lift:hover {
-    transform: translateY(-2px);
-    box-shadow: 0 8px 24px rgba(31, 42, 36, 0.08);
-}
-
 @media (prefers-reduced-motion: reduce) {
-    .page-enter,
-    .rise,
-    .card-lift {
-        animation: none !important;
-        transition: none !important;
-    }
     *,
     *::before,
     *::after {
