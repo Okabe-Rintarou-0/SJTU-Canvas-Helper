@@ -3,7 +3,7 @@ import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
 import { Box, Button, Divider, IconButton, Popover, Stack, Tooltip, Typography } from "@mui/material";
 import { useTasks } from "../lib/task_hooks";
 import { isTaskActive, taskManager, type Task } from "../lib/task_manager";
-import type { File } from "../lib/model";
+import { generatedPreviewFile } from "../lib/preview_format";
 import TaskItem from "./task_item";
 
 const PreviewModal = lazy(() => import("./preview_modal"));
@@ -15,7 +15,7 @@ export default function TaskPopover({ anchorEl, onClose }: { anchorEl: HTMLEleme
   }, [anchorEl, tasks]);
   const [previewId, setPreviewId] = useState<string>();
   const preview = tasks.find((task) => task.id === previewId)?.result;
-  const previewFiles = useMemo(() => preview ? [{ display_name: preview.name, url: preview.url } as File] : [], [preview]);
+  const previewFiles = useMemo(() => preview ? [generatedPreviewFile(preview.name, preview.url)] : [], [preview]);
   const active = tasks.filter(isTaskActive).length;
   const failed = tasks.filter((task) => task.status === "failed").length;
   const completed = tasks.filter((task) => task.status === "succeeded" && !task.result);

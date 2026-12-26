@@ -1,0 +1,14 @@
+{
+  "identifier": "local-preview",
+  "description": "Local document windows can save a file, open links and control their own window.",
+  "local": true,
+  "webviews": ["local-preview-*"],
+  "permissions": [
+    "core:window:allow-close",
+    "core:window:allow-set-fullscreen",
+    "core:window:allow-is-fullscreen",
+    "core:webview:allow-set-webview-zoom",
+    "dialog:allow-save",
+    "shell:allow-open"
+  ]
+}

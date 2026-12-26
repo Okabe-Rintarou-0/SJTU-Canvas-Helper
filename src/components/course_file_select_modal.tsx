@@ -26,15 +26,16 @@ import {
   useFolderFolders,
   usePreview,
 } from "../lib/hooks";
-import { Entry, File, Folder, isFile } from "../lib/model";
+import { Course, Entry, File, Folder, isFile } from "../lib/model";
 
 export default function CourseFileSelectModal({
-  courseId,
+  courseId, course,
   open,
   onOk,
   onCancel,
 }: {
   courseId: number;
+  course?: Course;
   open: boolean;
   onOk: (files: File[]) => void;
   onCancel: () => void;
@@ -51,7 +52,7 @@ export default function CourseFileSelectModal({
   const folders = useFolderFolders(currentFolder?.id);
   const files = useFolderFiles(currentFolder?.id);
   const { previewer, onHoverEntry, onLeaveEntry, setPreviewEntry } =
-    usePreview();
+    usePreview({ course });
 
   useEffect(() => {
     if (!allFolders.data) {
@@ -220,7 +221,7 @@ export default function CourseFileSelectModal({
                   }}
                   onClick={() => handleSelect(entry)}
                   onDoubleClick={() => handleEnter(entry)}
-                  onMouseEnter={() => onHoverEntry(entry)}
+                  onMouseEnter={() => onHoverEntry(entry, files.data)}
                   onMouseLeave={() => onLeaveEntry()}
                 >
                   <CardContent sx={{ p: 1.75 }}>
@@ -275,7 +276,7 @@ export default function CourseFileSelectModal({
                           sx={{ alignSelf: "flex-start" }}
                           onClick={(event) => {
                             event.stopPropagation();
-                            setPreviewEntry(entry as File);
+                            setPreviewEntry(entry, files.data);
                           }}
                         >
                           预览

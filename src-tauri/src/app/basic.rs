@@ -1919,7 +1919,7 @@ try {{
         }).await?
     }
 
-    pub(super) async fn convert_preview_bytes(name: &str, bytes: Vec<u8>) -> Result<Vec<u8>> {
+    pub(crate) async fn convert_preview_bytes(name: &str, bytes: Vec<u8>) -> Result<Vec<u8>> {
         let extension = Path::new(name).extension().and_then(|value| value.to_str())
             .unwrap_or_default().to_ascii_lowercase();
         if !matches!(extension.as_str(), "doc" | "ppt") {
@@ -1939,6 +1939,13 @@ try {{
     pub async fn read_canvas_preview_file(&self, file_id: i64, sample_only: bool) -> Result<Vec<u8>> {
         let token = self.config.read().await.token.clone();
         self.client.read_canvas_preview_file(file_id, &token, sample_only).await
+    }
+
+    pub(crate) async fn download_preview_original(&self, file: &File, path: &Path) -> Result<()> {
+        let output = self.download_output().await?;
+        let token = self.config.read().await.token.clone();
+        self.client.download_file_to_path(file, &token, path, |_| {}).await?;
+        output.register(path).await
     }
 
     pub async fn convert_pptx_to_pdf(&self, file: &mut File) -> Result<Vec<u8>> {

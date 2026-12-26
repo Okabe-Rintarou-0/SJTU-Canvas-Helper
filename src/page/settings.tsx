@@ -511,7 +511,7 @@ export default function SettingsPage() {
         ...config,
         theme: config.theme ?? "light",
         compact_mode: config.compact_mode ?? false,
-        file_preview_mode: config.file_preview_mode ?? "canvas",
+        file_preview_mode: config.file_preview_mode ?? "inline",
         video_workspace_v2: config.video_workspace_v2 ?? false,
         agent_auto_title: config.agent_auto_title ?? true,
         experimental_task_center_only: config.experimental_task_center_only ?? false,
@@ -1043,7 +1043,7 @@ export default function SettingsPage() {
                         select
                         label="文件预览方式"
                         name="file_preview_mode"
-                        value={formData?.file_preview_mode ?? "canvas"}
+                        value={formData?.file_preview_mode ?? "inline"}
                         onChange={(event) =>
                           updateField("file_preview_mode", event.target.value as AppConfig["file_preview_mode"])
                         }

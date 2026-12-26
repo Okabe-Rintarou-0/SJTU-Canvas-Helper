@@ -1,3 +1,3 @@
 import { createContext } from "react";
 
-export const PreviewErrorContext = createContext<(() => void) | undefined>(undefined);
+export const PreviewErrorContext = createContext<((message?: string) => void) | undefined>(undefined);

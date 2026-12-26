@@ -27,6 +27,7 @@ mod external_agent;
 mod agent_reference;
 mod mcp;
 mod model;
+mod preview;
 mod utils;
 
 #[macro_use]
@@ -508,7 +509,7 @@ fn embedded_file_preview<R: Runtime>(owner: &Webview<R>, preview_id: uuid::Uuid)
         .filter(|preview| preview.window().label() == owner.window().label())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn resize_embedded_file_preview<R: Runtime>(
     webview: Webview<R>,
     preview_id: uuid::Uuid,
@@ -526,7 +527,7 @@ fn resize_embedded_file_preview<R: Runtime>(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn close_embedded_file_preview<R: Runtime>(webview: Webview<R>, preview_id: uuid::Uuid) -> Result<()> {
     if let Some(preview) = embedded_file_preview(&webview, preview_id) {
         preview
@@ -1691,6 +1692,13 @@ async fn main() -> Result<()> {
             resize_embedded_file_preview,
             close_embedded_file_preview,
             open_file_preview_window,
+            preview::open_local_preview_window,
+            preview::local_preview_source,
+            preview::local_preview_bytes,
+            preview::save_preview_bytes,
+            preview::download_preview_original,
+            preview::convert_preview_office,
+            preview::convert_preview_tiff,
             list_course_images,
             list_course_members,
             list_course_users,

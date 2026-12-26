@@ -1,48 +1,40 @@
-import ArticleRoundedIcon from "@mui/icons-material/ArticleRounded";
-import { DocRendererProps } from "@cyntler/react-doc-viewer";
-import { renderAsync } from "docx-preview"
-import { useContext, useEffect, useMemo, useRef, useState } from "react";
-import { decodeBase64DataAsBinary } from "../lib/utils";
-import Alert from "@mui/material/Alert";
+import { Box } from "@mui/material";
+import { renderAsync } from "docx-preview";
+import { useContext, useEffect, useId, useRef, useState } from "react";
+import type { PreviewRendererProps } from "../lib/preview_format";
 import { PreviewErrorContext } from "./preview_error";
-import RendererShell from "./renderer_shell";
+import { PreviewLoading } from "./renderers";
+import TextDocument from "./text_document";
 
-export default function DocxRenderer({
-    mainState: { currentDocument },
-}: DocRendererProps) {
-    const containerRef = useRef<HTMLDivElement>(null);
+export default function DocxRenderer({ document: { fileData } }: PreviewRendererProps) {
+  const container = useRef<HTMLDivElement>(null);
+  const reportFailure = useContext(PreviewErrorContext);
+  const [width, setWidth] = useState(0);
+  const className = "docx" + useId().replace(/\W/g, "");
 
-    const onError = useContext(PreviewErrorContext);
-    const [failed, setFailed] = useState(false);
-    const fileData = currentDocument?.fileData;
-    const data = useMemo(() => typeof fileData === "string" ? decodeBase64DataAsBinary(fileData) : fileData, [fileData]);
+  useEffect(() => {
+    const root = container.current;
+    if (!root || !fileData) return;
+    const content = document.createElement("div");
+    let active = true;
+    void renderAsync(fileData, content, undefined, {
+      className, renderAltChunks: false, useBase64URL: true,
+    }).then(() => {
+      if (!active) return;
+      root.replaceChildren(content);
+      const sections = Array.from(content.querySelectorAll("section"));
+      if (!sections.length) throw new Error("Empty document");
+      setWidth(Math.max(1, ...sections.map(section => section.offsetWidth)));
+    }).catch(() => {
+      if (active) reportFailure?.("无法读取 Word 文档，请检查文件是否损坏或受密码保护。");
+    });
+    return () => { active = false; content.remove(); };
+  }, [fileData, reportFailure, className]);
 
-    useEffect(() => {
-        if (!containerRef.current || !data) return;
-        const content = document.createElement("div");
-        containerRef.current.replaceChildren(content);
-        setFailed(false);
-        let active = true;
-        void renderAsync(data, content).catch(() => {
-            if (!active) return;
-            setFailed(true);
-            onError?.();
-        });
-        return () => { active = false; content.remove(); };
-    }, [data, onError]);
-
-    if (!currentDocument || !currentDocument.fileData) return null;
-
-    return (
-        <RendererShell
-            title={currentDocument.fileName ?? "Document"}
-            subtitle="DOCX preview"
-            fileType={currentDocument.fileType}
-            icon={<ArticleRoundedIcon />}
-            headerMode="none"
-        >
-            {failed && <Alert severity="error">Word 文档无法预览。</Alert>}
-            <div ref={containerRef} style={{ width: "100%" }} />
-        </RendererShell>
-    );
+  return <TextDocument pageWidth={width}>
+    {!width && <PreviewLoading label="正在排版 Word 文档…" />}
+    <Box ref={container} sx={{ ["& ." + className + "-wrapper"]: {
+      p: "0 !important", background: "transparent !important", width: "max-content", minWidth: "100%",
+    } }} />
+  </TextDocument>;
 }

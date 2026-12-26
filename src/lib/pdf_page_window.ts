@@ -12,7 +12,7 @@ export function getPdfPageLayout(ratios: readonly number[], width: number) {
   return { offsets, height };
 }
 
-function pageAt(offsets: readonly number[], position: number) {
+export function pageAt(offsets: readonly number[], position: number) {
   let low = 0;
   let high = offsets.length;
   while (low < high) {

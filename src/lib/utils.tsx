@@ -9,12 +9,11 @@ import type { SvgIconComponent } from "@mui/icons-material";
 import { relaunch } from '@tauri-apps/plugin-process';
 import { check } from "@tauri-apps/plugin-updater";
 import dayjs, { Dayjs } from "dayjs";
-import { toUint8Array } from "js-base64";
+import { knownPreviewType } from "./preview_format";
 import {
   File as FileGlyph, FileCode, FileImage, FileText, FileVideoCamera, FileVolume,
   type LucideIcon,
 } from "lucide-react";
-import { getConfig } from "./config";
 import {
   Assignment,
   AssignmentDate,
@@ -61,80 +60,6 @@ export function sleep(time: number) {
   return new Promise((resolve) => setTimeout(resolve, time));
 }
 
-export function base64ToBuffer(base64: string) {
-  const binaryString = atob(base64);
-  const length = binaryString.length;
-  const bytes = new Uint8Array(length);
-
-  for (let i = 0; i < length; i++) {
-    bytes[i] = binaryString.charCodeAt(i);
-  }
-
-  return bytes;
-}
-
-const aliasMap: Record<string, string> = {
-  cjs: "js",
-  gitignore: "txt",
-  mp4: "video/mp4",
-  mov: "video/quicktime",
-  qt: "video/quicktime",
-  m4v: "video/mp4",
-};
-
-export function resolveFileType(filename: string, serveAsPlaintext = "") {
-  const dockerfile = /^dockerfile(?:\..+)?$/i.test(filename);
-  const extension = dockerfile ? "dockerfile" : filename.split(".").pop()?.toLowerCase() ?? "";
-  if (extension && aliasMap[extension]) {
-    return aliasMap[extension];
-  } else if (
-    serveAsPlaintext.split(",").find((supportedExt) => supportedExt.trim() === extension)
-  ) {
-    // serve as txt
-    return "txt";
-  }
-  return extension;
-}
-
-export async function getFileType(filename: string) {
-  return resolveFileType(filename, (await getConfig()).serve_as_plaintext);
-}
-
-export function getBase64Data(raw?: string) {
-  if (!raw) {
-    return "";
-  }
-  if (raw.startsWith("data:") && raw.indexOf(",") !== -1) {
-    return raw.split(",")[1];
-  }
-  return raw;
-}
-
-export function decodeBase64DataAsBinary(raw: string) {
-  const base64 = getBase64Data(raw);
-  let data;
-  try {
-    data = atob(base64);
-  } catch {
-    data = raw;
-  }
-  return data;
-}
-
-export function decodeBase64Data(raw: string) {
-  const base64 = getBase64Data(raw);
-  let data;
-  try {
-    const bytes = toUint8Array(base64);
-    const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le"
-      : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : "utf-8";
-    data = new TextDecoder(encoding).decode(bytes);
-  } catch {
-    data = raw;
-  }
-  return data;
-}
-
 export function dataURLtoFile(dataurl: string, filename: string) {
   const arr = dataurl.split(",");
   const mime = arr[0].match(/:(.*?);/)?.[1];
@@ -158,7 +83,10 @@ export function lastDayOfMonth(date: Dayjs) {
 export function attachmentToFile(attachment: Attachment) {
   const prefix = attachment.user ? attachment.user + "_" : "";
   return {
+    key: attachment.uuid,
     id: attachment.id,
+    "content-type": attachment["content-type"],
+    preview_url: attachment.preview_url,
     uuid: attachment.uuid,
     url: attachment.url,
     display_name: prefix + attachment.display_name,
@@ -167,7 +95,7 @@ export function attachmentToFile(attachment: Attachment) {
     filename: attachment.filename,
     size: attachment.size,
     mime_class: attachment.mime_class,
-  } as FileModel;
+  } satisfies FileModel;
 }
 
 export function getBaseDate(dates: AssignmentDate[]) {
@@ -350,20 +278,13 @@ export async function checkForUpdates(
 export { srtToVtt } from "./subtitle_format";
 
 export function detectExternalType(item: ModuleItem) {
-  const supportedExt = [".pdf", ".doc", ".docx", ".ppt", ".pptx", ".txt", ".zip", ".7z", ".tar"];
   if (!item.external_url) return ["", undefined];
   const path = item.external_url.split(/[?#]/, 1)[0];
-  let idx = path.lastIndexOf('/');
-  const fileName = path.slice(idx + 1);
-  idx = fileName.lastIndexOf('.');
-  if (idx == -1) {
-    return [fileName, "Link"];
-  }
-  const ext = fileName.slice(idx).toLowerCase();
-  if (supportedExt.indexOf(ext) !== -1) {
-    return [fileName, "File"];
-  }
-  return [fileName, "Link"];
+  const segment = path.slice(path.lastIndexOf("/") + 1);
+  let fileName = segment;
+  try { fileName = decodeURIComponent(segment); } catch { /* Leave malformed escapes intact. */ }
+  const webPage = /\.(?:html?|xhtml|aspx?|php|jsp|shtml)$/i.test(fileName);
+  return [fileName, !webPage && fileName.includes(".") && knownPreviewType(fileName) ? "File" : "Link"];
 }
 
 export function moduleItem2File(item: ModuleItem): FileModel {

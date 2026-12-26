@@ -1,3 +1,10 @@
+import { useContext } from "react";
+import { PaneSurface } from "../lib/split_context";
+import { WorkspaceActivity } from "../lib/workspace_activity";
+import PageActivity from "../components/page_activity";
+import { usePageState } from "../lib/page_memory";
+import { courseTitle } from "../lib/course_terms";
+import { generatedPreviewFile } from "../lib/preview_format";
 import { downloadCourseContext } from "../lib/downloads";
 import { DownloadCourseContext } from "../lib/download_context";
 import PageTaskLists from "../components/page_task_lists";
@@ -18,7 +25,8 @@ import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
 import CloudDoneRoundedIcon from "@mui/icons-material/CloudDoneRounded";
 import CloudRoundedIcon from "@mui/icons-material/CloudRounded";
 import CloudSyncRoundedIcon from "@mui/icons-material/CloudSyncRounded";
-import DescriptionRoundedIcon from "@mui/icons-material/DescriptionRounded";
+import { ArrowUp, ArrowDown, ArrowUpDown, LayoutGrid, List, FolderSearch, SlidersHorizontal } from "lucide-react";
+import { FileArtwork, FolderArtwork } from "../components/file_artwork";
 import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
 import EditRoundedIcon from "@mui/icons-material/EditRounded";
 import ErrorRoundedIcon from "@mui/icons-material/ErrorRounded";
@@ -41,33 +49,27 @@ import {
   Link as MuiLink,
   Skeleton,
   Stack,
-  Table,
-  TableBody,
-  TableCell,
-  TableContainer,
-  TableHead,
-  TableRow,
-  TableSortLabel,
+  Popover,
   TextField,
   Tooltip,
   ToggleButton,
   ToggleButtonGroup,
   Typography,
 } from "@mui/material";
-import { alpha, useTheme } from "@mui/material/styles";
 import { useSearchParams } from "react-router-dom";
 import {
   lazy,
   Suspense,
-  useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 
 import BasicLayout from "../components/layout";
 import CanvasAgentDock, { CanvasAgentReferenceButton } from "../components/canvas_agent_dock";
 import { useCanvasAgentDock } from "../lib/use_canvas_agent_dock";
+import CourseDirectory from "../components/course_directory";
 import CourseSelect from "../components/course_select";
 import FileDownloadTable from "../components/file_download_table";
 import FileOrderSelectModal from "../components/file_order_select_modal";
@@ -115,15 +117,13 @@ const syncStatusButtonSx = {
   "& .MuiSvgIcon-root": { fontSize: 16 },
 } as const;
 
-type FileSortKey = "size" | "modified";
+type FileSortKey = "name" | "size" | "modified";
 type FileSort = { key: FileSortKey; direction: "asc" | "desc" };
 
-const fileSortColumns = [
-  { key: "size", label: "文件大小", width: 100 },
-  { key: "modified", label: "修改日期", width: 186 },
+const fileSorts = [
+  { key: "name", label: "名称" }, { key: "size", label: "文件大小" }, { key: "modified", label: "修改日期" },
 ] as const;
-
-const fileMetadataCellSx = { color: "text.secondary", whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" };
+const collator = new Intl.Collator("zh-CN", { numeric: true });
 
 const entryLinkSx = {
   fontWeight: 600,
@@ -149,6 +149,9 @@ function entrySize(entry: Entry) {
 function compareEntries(left: Entry, right: Entry, sort: FileSort) {
   // Keep folders together above files and unavailable values at the end of each group.
   if (isFile(left) !== isFile(right)) return isFile(left) ? 1 : -1;
+  if (sort.key === "name") {
+    return collator.compare(entryName(left), entryName(right)) * (sort.direction === "asc" ? 1 : -1);
+  }
   const value = sort.key === "size"
     ? entrySize
     : (entry: Entry) => Date.parse(modificationDate(entry) ?? "");
@@ -199,13 +202,6 @@ function SyncStatusTooltip({ file, label, formats, primaryFormat, legacy }: {
 }
 
 const EXPLAINABLE_FILE_EXTS = [".pdf", ".docx"];
-const fileActionSx = {
-  minWidth: { xs: 28, xl: 0 }, px: { xs: 0.25, xl: 1 }, whiteSpace: "nowrap",
-  "& .MuiButton-startIcon": { mx: { xs: 0, xl: 0.5 } },
-  "& .MuiButton-endIcon": { display: { xs: "none", xl: "inherit" }, ml: 0.25 },
-};
-const fileActionLabelSx = { display: { xs: "none", xl: "inline" } };
-
 const PreviewModal = lazy(() => import("../components/preview_modal"));
 
 function FileReferenceRoute({ courses }: { courses: readonly Course[] }) {
@@ -218,7 +214,7 @@ function FileReferenceRoute({ courses }: { courses: readonly Course[] }) {
   const result = useReferencedFile(fileId, courseId, moduleItem);
   const files = useMemo(() => result?.data ? [result.data] : [], [result?.data]);
   const course = courses.find(({ id }) => id === courseId);
-  const syncedSource = useMemo(() => course ? { course, format: "original" as const } : undefined, [course]);
+  const syncedSource = useMemo(() => ({ course }), [course]);
   if (!fileId) return null;
   const close = () => {
     const next = new URLSearchParams(params);
@@ -252,16 +248,21 @@ export default function FilesPage() {
   const referenceFileId = positiveReferenceId(referenceParams.get("fileId"));
   const referenceCourseId = positiveReferenceId(referenceParams.get("courseId"));
   const agentDock = useCanvasAgentDock();
-  const theme = useTheme();
-  const [section, setSection] = useState<typeof COURSE_FILES | typeof MY_FILES>(COURSE_FILES);
+  const [grid, setGrid] = useState(() => {
+    try { return localStorage.getItem("canvas-file-view") !== "list"; } catch { return true; }
+  });
+  const [filterAnchor, setFilterAnchor] = useState<HTMLElement | null>(null);
+  const [section, setSection] = usePageState<typeof COURSE_FILES | typeof MY_FILES>("files:section", COURSE_FILES);
   const { selectedCourseId, setSelectedCourseId } = useSelectedCourse();
+  const browser = "files:" + (section === MY_FILES ? "mine" : selectedCourseId);
+  const [savedFolder, saveFolder] = usePageState<number | undefined>(browser + ":folder", undefined);
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
-  const [sort, setSort] = useState<FileSort | null>(null);
+  const [sort, setSort] = usePageState<FileSort | null>(browser + ":sort", null);
   const [files, setFiles] = useState<File[]>([]);
   const [folders, setFolders] = useState<Folder[]>([]);
   const [allFolders, setAllFolders] = useState<Folder[]>([]);
-  const [downloadableOnly, setDownloadableOnly] = useState<boolean>(true);
-  const [showExternal, setShowExternal] = useState<boolean>(false);
+  const [downloadableOnly, setDownloadableOnly] = usePageState(browser + ":downloadable", true);
+  const [showExternal, setShowExternal] = usePageState(browser + ":external", false);
   const downloadTasks = useLegacyTasks<FileDownloadTask>("files", ["file", "conversion", "upload", "upload-pdf"]);
   const [loadingFolders, setLoadingFolders] = useState(false);
   const [loadingEntries, setLoadingEntries] = useState(false);
@@ -271,13 +272,13 @@ export default function FilesPage() {
   const [uploadDialog, setUploadDialog] = useState<File | null>(null);
   const [targetState, setTargetState] = useState<{ scope: string; value: SyncTargets }>();
   const [selectedFolderIds, setSelectedFolderIds] = useState<number[]>([]);
-  const [searchTree, setSearchTree] = useState(false);
+  const [searchTree, setSearchTree] = usePageState(browser + ":tree", false);
   const [tree, setTree] = useState<{ scope: string; files: ScopedFile[] }>();
   const [loadingTree, setLoadingTree] = useState(false);
   const [treeError, setTreeError] = useState("");
   const [localStatuses, setLocalStatuses] = useState(new Map<string, LocalFileStatus>());
   const [openingCloudFiles, setOpeningCloudFiles] = useState(() => new Set<string>());
-  const [keyword, setKeyword] = useState<string>("");
+  const [keyword, setKeyword] = usePageState(browser + ":query", "");
   const [openFileOrderSelectModal, setOpenFileOrderSelectModal] =
     useState<boolean>(false);
   const [messageApi] = useAppMessage();
@@ -290,23 +291,15 @@ export default function FilesPage() {
     ...(file.external_type === "File" && { moduleItem: true }),
   });
   const downloadCourse = selectedDownloadCourse ? downloadCourseContext(selectedDownloadCourse) : undefined;
-  const getSyncedSource = useCallback((file: File) => {
-    const formats = localStatuses.get(file.id + ":" + file.uuid)?.localFormats;
-    const original = formats?.find(({ format, status, previewCached }) => format === "original" && status === "synced" && previewCached);
-    const pdf = formats?.find(({ format, status, previewCached }) => format === "pdf" && status === "synced" && previewCached);
-    const cached = /\.(doc|ppt)$/i.test(file.display_name) ? pdf ?? original : original ?? pdf;
-    return cached && { course: selectedDownloadCourse, format: cached.format };
-  }, [localStatuses, selectedDownloadCourse]);
-  const { previewer, onHoverEntry, onLeaveEntry, setPreviewEntry, setEntries } =
-    usePreview(undefined, undefined, true, getSyncedSource);
+  const { previewer, previewEntry, onHoverEntry, onLeaveEntry, setPreviewEntry } = usePreview({ course: selectedDownloadCourse });
   useEffect(() => {
-    if (!referenceFileId) return;
+    if (!referenceFileId && !referenceCourseId) return;
     setPreviewEntry(undefined);
     if (referenceCourseId) {
       setSection(COURSE_FILES);
       setSelectedCourseId(referenceCourseId);
     }
-  }, [referenceFileId, referenceCourseId, referenceLocationKey, setPreviewEntry, setSelectedCourseId]);
+  }, [referenceFileId, referenceCourseId, referenceLocationKey, setPreviewEntry, setSelectedCourseId, setSection]);
   const tasks = useTasks();
   const fileTasks = tasks.filter((task) => task.source === "files");
   const standaloneTasks = fileTasks.filter((task) => task.kind === "sync" || task.kind === "pdf-merge" || task.kind === "pdf-save");
@@ -356,6 +349,8 @@ export default function FilesPage() {
   }, [currentFolderId]);
 
   const courseForFolders = selectedDownloadCourse?.id;
+  const restoreFolder = useRef(savedFolder);
+  restoreFolder.current = savedFolder;
   useEffect(() => {
     setSelectedFiles([]);
     setSelectedFolderIds([]);
@@ -385,7 +380,9 @@ export default function FilesPage() {
       if (root) {
         setAllFolders(nextFolders);
         setLoadingEntries(true);
-        setCurrentFolderId(root.id);
+        const restored = nextFolders.find(folder => folder.id === restoreFolder.current);
+        if (!restored && restoreFolder.current !== undefined) saveFolder(undefined);
+        setCurrentFolderId(restored?.id ?? root.id);
       }
     }).catch((error) => {
       if (active) consoleLog(LOG_LEVEL_ERROR, error);
@@ -393,15 +390,17 @@ export default function FilesPage() {
       if (active) setLoadingFolders(false);
     });
     return () => { active = false; };
-  }, [section, courseForFolders]);
+  }, [section, courseForFolders, saveFolder]);
 
   const handleFolderOpen = (folderId: number) => {
+    setKeyword("");
     if (folderId === currentFolderId) return;
     setSelectedFiles([]);
     setSelectedFolderIds([]);
     setFiles([]);
     setFolders([]);
     setLoadingEntries(true);
+    saveFolder(allFolders.find(folder => folder.id === folderId)?.parent_folder_id == null ? undefined : folderId);
     setCurrentFolderId(folderId);
   };
 
@@ -476,8 +475,8 @@ export default function FilesPage() {
     return entries;
   }, [folders, files, externalFiles.data, keyword, downloadableOnly, sort, searchTree, treeFiles]);
 
+  const visibleFolders = filteredEntries.filter((item): item is Folder => !isFile(item));
   const visibleFiles = useMemo(() => filteredEntries.filter(isFile), [filteredEntries]);
-  useEffect(() => { setEntries(visibleFiles); }, [visibleFiles, setEntries]);
 
   const completed = fileTasks.filter((task) => task.finishedAt).map((task) => task.id + ":" + task.finishedAt).join("|");
   useEffect(() => {
@@ -699,8 +698,37 @@ export default function FilesPage() {
     });
   }
 
+  const coursePicker = section === COURSE_FILES && <CourseSelect asTitle
+    onChange={setSelectedCourseId} disabled={operating} courses={courses.data}
+    value={selectedCourseId > 0 ? selectedCourseId : undefined} />;
+
+  const pane = useContext(PaneSurface);
+  const pageActive = useContext(WorkspaceActivity);
+  useEffect(() => {
+    if (!pageActive || previewEntry || referenceFileId || syncDialog || loadingFolders || !validScope) return;
+    const goUp = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.repeat || event.shiftKey || event.metaKey || event.ctrlKey ||
+          !(event.key === "Backspace" && !event.altKey || event.key === "ArrowUp" && event.altKey)) return;
+      const target = event.target;
+      if (!(target instanceof HTMLElement) || target.isContentEditable || target.closest(
+        'input,textarea,select,[role="textbox"],[role="combobox"],[role="dialog"],[role="menu"],[data-preview-root],aside'
+      ) || document.querySelector('[aria-modal="true"]')) return;
+      if (pane && !pane.contains(target) && !(target === document.body && pane.matches(":hover"))) return;
+      const parent = folderPath[folderPath.length - 2];
+      if (!parent && !selectedDownloadCourse && !keyword) return;
+      event.preventDefault();
+      if (keyword) setKeyword("");
+      else if (parent) handleFolderOpen(parent.id);
+      else setSelectedCourseId(-1);
+    };
+    document.addEventListener("keydown", goUp);
+    return () => document.removeEventListener("keydown", goUp);
+  });
+
   return (
-    <BasicLayout><CanvasAgentDock {...agentDock} courses={courses.data}
+    <BasicLayout scrollKey={browser + ":" + (savedFolder ?? "root")}>
+      {operating && <PageActivity label={loadingFolders ? "正在读取目录" : "正在读取文件"}/>}
+      <CanvasAgentDock {...agentDock} courses={courses.data}
       priorityCourseId={section === COURSE_FILES && selectedCourseId > 0 ? selectedCourseId : undefined}>
       <DownloadCourseContext.Provider value={downloadCourse}>
         {referenceFileId ? <FileReferenceRoute courses={courses.data} /> : previewer}
@@ -736,32 +764,23 @@ export default function FilesPage() {
 
       <Stack spacing={2} sx={{ width: "100%" }}>
         <WorkspaceHero
+          onBackToCourses={selectedDownloadCourse ? () => setSelectedCourseId(-1) : undefined}
           chipLabel="文件管理"
-          chipIcon={<FolderOpenRoundedIcon />}
-          title="文件浏览与同步"
-          description="按目录浏览和预览 Canvas 文件，下载、上传或同步到本地目录与交大云盘。"
-          aside={section === COURSE_FILES && (
-            <Box sx={{ width: { xs: "100%", lg: 440 } }}>
-              <CourseSelect
-                onChange={setSelectedCourseId}
-                disabled={operating}
-                courses={courses.data}
-                value={selectedCourseId > 0 ? selectedCourseId : undefined}
-              />
-            </Box>
-          )}
+
+          title={selectedDownloadCourse ? courseTitle(selectedDownloadCourse.name) : (section === MY_FILES ? "个人空间" : "文件浏览与同步")}
+          titleControl={selectedDownloadCourse && coursePicker}
+          aside={!selectedDownloadCourse && coursePicker}
           footer={
-            <Stack role="group" aria-label="文件目录与同步" direction="row" alignItems="center" flexWrap="wrap" gap={1}>
+            <Stack role="group" aria-label="文件目录与同步" sx={{ borderBottom: 1, borderColor: "divider", pb: { xs: 1, sm: 0 } }} direction="row" alignItems="center" flexWrap="wrap" gap={1}>
               <ToggleButtonGroup
                 exclusive value={section} aria-label="文件来源" size="small" disabled={operating}
                 onChange={(_, value: typeof section | null) => { if (value) setSection(value); }}
                 sx={{
-                  p: 0.375, gap: 0.25, flexShrink: 0,
-                  border: "1px solid", borderColor: "divider", borderRadius: "12px", bgcolor: "action.hover",
+                  gap: 2.5, flexShrink: 0,
                   "& .MuiToggleButtonGroup-grouped.MuiToggleButton-root": {
-                    m: 0, border: 0, borderRadius: "8px", whiteSpace: "nowrap",
-                    px: 1.5, py: 0.375, minHeight: 30, textTransform: "none", color: "text.secondary",
-                    "&.Mui-selected": { color: "primary.main", bgcolor: "background.paper", fontWeight: 600, boxShadow: 1 },
+                    m: 0, border: 0, borderBottom: "2px solid transparent", borderRadius: 0, whiteSpace: "nowrap",
+                    px: 0, py: 1.25, fontSize: 14, textTransform: "none", color: "text.secondary",
+                    "&.Mui-selected": { color: "primary.main", borderBottomColor: "currentColor", fontWeight: 600, bgcolor: "transparent" },
                   },
                 }}
               >
@@ -772,11 +791,12 @@ export default function FilesPage() {
                 <Tooltip describeChild title={targets?.localDir ?? ""}>
                   <span>
                     <Button color="inherit" size="small" startIcon={<FolderOpenRoundedIcon />} disabled={!targets}
-                      onClick={() => openDirectory("")}>打开本地目录</Button>
+                      sx={{ minHeight: 32 }} onClick={() => openDirectory("")}>打开本地目录</Button>
                   </span>
                 </Tooltip>
-                <Tooltip describeChild title={targets ? "交大云盘 / " + targets.cloudDir : "交大云盘个人空间"}>
-                  <Button color="inherit" size="small" startIcon={<CloudRoundedIcon />}
+                <Tooltip describeChild title={targets ? (targets.cloudDir === "Canvas/我的Canvas文件" ? "我的文件在交大云盘中的同步目录" :
+                  "交大云盘 / " + targets.cloudDir.replace(/^[/\\]+/, "")) : "交大云盘个人空间"}>
+                  <Button color="inherit" size="small" sx={{ minHeight: 32 }} startIcon={<CloudRoundedIcon />}
                     onClick={() => {
                       const opening = targets ? openCloudFolder(targets.cloudDir, true) : openExternal(JBOX_URL);
                       void opening.catch(reportError);
@@ -789,309 +809,249 @@ export default function FilesPage() {
           }
         />
 
-        <Card sx={surfaceCardSx}>
-          <CardContent sx={{ p: { xs: 2, md: 2.5 } }}>
-            <Stack spacing={2}>
-              <Stack direction={{ xs: "column", md: "row" }} gap={1.5} alignItems={{ md: "center" }}>
-                <TextField
-                  fullWidth size="small"
-                  placeholder="输入文件关键词…"
-                  inputProps={{ "aria-label": "搜索文件" }}
-                  value={keyword}
-                  onChange={(event) => setKeyword(event.target.value)}
-                  InputProps={{
-                    startAdornment: (
-                      <InputAdornment position="start"><SearchRoundedIcon color="action" /></InputAdornment>
-                    ),
-                  }}
-                />
-                <Stack direction="row" gap={1.25} flexWrap="wrap" sx={{ flexShrink: 0 }}>
-                  <FormControlLabel sx={{ m: 0 }} label="搜索全部子目录"
-                    control={<Checkbox size="small" checked={searchTree} disabled={!validScope}
-                      onChange={(_, value) => { setSearchTree(value); if (!value) setLoadingTree(false); }} />} />
-                  <FormControlLabel
-                    sx={{ m: 0 }}
-                    control={<Checkbox size="small" checked={downloadableOnly} disabled={operating}
-                      onChange={(event) => setDownloadableOnly(event.target.checked)} />}
-                    label="只显示可下载"
-                  />
-                  <FormControlLabel
-                    sx={{ m: 0 }}
-                    control={<Checkbox size="small" checked={showExternal} disabled={operating}
-                      onChange={(event) => setShowExternal(event.target.checked)} />}
-                    label="显示外部文件"
-                  />
-                </Stack>
-              </Stack>
-
-              <Stack direction="row" alignItems="center" justifyContent="space-between" gap={1} flexWrap="wrap">
-                <Breadcrumbs aria-label="目录路径" sx={{ minWidth: 0, overflowWrap: "anywhere" }}>
-                  {folderPath.length ? folderPath.map((folder, index) => {
-                    const name = index === 0 && folder.name === section ? (section === COURSE_FILES ? "课程文件" : "我的文件") : folder.name;
-                    return index === folderPath.length - 1 ? (
-                      <Typography key={folder.id} variant="body2" color="text.primary" fontWeight={600} aria-current="page">{name}</Typography>
-                    ) : (
-                      <MuiLink key={folder.id} component="button" type="button" variant="body2" underline="hover" onClick={() => handleFolderOpen(folder.id)}>{name}</MuiLink>
-                    );
-                  }) : <Typography variant="body2" color="text.secondary">未选择目录</Typography>}
-                </Breadcrumbs>
-              </Stack>
-              {searchTree && loadingTree && <Typography variant="body2" color="text.secondary">正在搜索全部子目录…</Typography>}
-              {treeError && (searchTree || selectedFolderIds.length > 0) && <Alert severity="error">{treeError}</Alert>}
-
-              <TableContainer sx={{ borderRadius: "8px", border: "1px solid", borderColor: "divider" }}>
-                <Table size="small" sx={{
-                  minWidth: agentDock.open ? 460 : 560,
-                  tableLayout: "fixed",
-                  "& .MuiTableCell-root": { px: { xs: 0.75, md: 1.25 } },
-                  "& .MuiTableCell-paddingCheckbox": { width: 38, px: 0 },
-                }}>
-                  <TableHead>
-                    <TableRow sx={{ bgcolor: alpha(theme.palette.primary.main, 0.05) }}>
-                      <TableCell padding="checkbox">
-                        <Checkbox
-                          size="small"
-                          inputProps={{ "aria-label": "选择所有可见文件" }}
-                          checked={visibleFiles.length > 0 && selectedVisibleCount === visibleFiles.length}
-                          indeterminate={selectedVisibleCount > 0 && selectedVisibleCount < visibleFiles.length}
-                          disabled={operating || visibleFiles.length === 0}
-                          onChange={(_, checked) => setSelectedFiles((previous) => {
-                            if (!checked) return previous.filter((file) => !visibleKeys.has(file.key));
-                            const previousKeys = new Set(previous.map((file) => file.key));
-                            return [...previous, ...visibleFiles.filter((file) => !previousKeys.has(file.key))];
-                          })}
-                        />
-                      </TableCell>
-                      <TableCell>文件</TableCell>
-                      {fileSortColumns.map(({ key, label, width }) => (
-                        <TableCell key={key} align="right" sortDirection={sort?.key === key ? sort.direction : false} sx={{ width, whiteSpace: "nowrap" }}>
-                          <TableSortLabel
-                            active={sort?.key === key}
-                            direction={sort?.key === key ? sort.direction : "asc"}
-                            onClick={() => setSort((current) => ({
-                              key, direction: current?.key === key && current.direction === "asc" ? "desc" : "asc",
-                            }))}
-                          >
-                            {label}
-                          </TableSortLabel>
-                        </TableCell>
-                      ))}
-                      <TableCell align="right" sx={{ width: { xs: 112, xl: 216 } }}>操作</TableCell>
-                    </TableRow>
-                  </TableHead>
-                  <TableBody>
-                    {filteredEntries.map((entry) => {
-                      const date = formatCompactDate(modificationDate(entry)) || "—";
-                      if (isFile(entry)) {
-                        const file = entry;
-                        const checked = selectedKeys.has(file.key);
-                        const status = localStatus(file);
-                        const localIndicator = status?.path && status.status !== "not_synced" ? localIndicators[status.status] : undefined;
-                        const cloudLabel = status?.cloudOutdated ? "云盘有更新" : "云盘已同步";
-                        const CloudIndicator = status?.cloudOutdated ? CloudSyncRoundedIcon : CloudDoneRoundedIcon;
-                        const size = entrySize(file);
-                        const canReference = file.id > 0 && (!file.external_type || isExplainableFile(file));
-                        const dragging = canReference && agentDock.referenceDrag?.reference.id === fileReference(file).id;
-                        const opensExternalSource = Boolean(file.external_type && !file.canvas_url);
-                        const href = fileLink(file);
-                        const filePrefix = file.external_title ? "[外部文件] " : "";
-                        return (
-                          <TableRow key={entry.key} hover selected={checked}>
-                            <TableCell padding="checkbox">
-                              <Checkbox
-                                checked={checked}
-                                size="small"
-                                inputProps={{ "aria-label": `选择 ${file.display_name}` }}
-                                onChange={(_, nextChecked) => setSelectedFiles((previous) => nextChecked
-                                  ? [...previous, file]
-                                  : previous.filter((item) => item.key !== file.key))}
-                              />
-                            </TableCell>
-                            <TableCell>
-                              <Stack direction="row" spacing={1.25} alignItems="center">
-                                <Box
-                                  sx={{ display: { xs: "none", sm: "grid" }, placeItems: "center", width: 28, height: 28, flexShrink: 0 }}
-                                >
-                                  {getFileIcon(file)}
-                                </Box>
-                                <Box sx={{ minWidth: 0, display: "flex", alignItems: "center", flexWrap: "wrap", columnGap: 0.75, rowGap: 0.25 }}>
-                                  <MuiLink
-                                    component="button"
-                                    type="button"
-                                    underline="hover"
-                                    color="inherit"
-                                    title={["单击预览",
-                                      href && (opensExternalSource ? "Ctrl+单击打开外部来源" : "Ctrl+单击在 Canvas 打开")].filter(Boolean).join(" · ")}
-                                    onClick={(event) => {
-                                      if ((event.ctrlKey || event.metaKey) && href) {
-                                        event.preventDefault();
-                                        void openExternal(href).catch(reportError);
-                                        return;
-                                      }
-                                      if (!event.detail || !agentDock.isReferenceDragClick(event.currentTarget)) setPreviewEntry(file);
-                                    }}
-                                    onPointerDown={canReference ? (event) => {
-                                      if (!event.ctrlKey && !event.metaKey) agentDock.beginReferenceDrag(event, fileReference(file));
-                                    } : undefined}
-                                    onMouseEnter={() => onHoverEntry(file)}
-                                    onMouseLeave={onLeaveEntry}
-                                    sx={canReference ? {
-                                      ...entryLinkSx, userSelect: "none", cursor: dragging ? "grabbing" : "grab", opacity: dragging ? 0.5 : 1,
-                                    } : entryLinkSx}
-                                  >
-                                    {filePrefix}
-                                    {file.display_name}
-                                  </MuiLink>
-                                  {localIndicator && (
-                                    <Tooltip describeChild title={<SyncStatusTooltip file={file} label={"本地" + localIndicator.health}
-                                      formats={status?.localFormats?.map((variant) => ({ format: variant.format, health: localIndicators[variant.status].health }))}
-                                      primaryFormat={status?.primaryLocalFormat} legacy={status?.legacy} />}>
-                                      <IconButton size="small" aria-label={"本地" + localIndicator.health} sx={syncStatusButtonSx}
-                                        onClick={(event) => openLocal(file, event.ctrlKey || event.metaKey)}>
-                                        <localIndicator.Icon color={localIndicator.color} />
-                                      </IconButton>
-                                    </Tooltip>
-                                  )}
-                                  {status?.cloudSynced && (
-                                    <Tooltip describeChild title={<SyncStatusTooltip file={file} label={cloudLabel}
-                                      formats={status.cloudFormats?.map(({ format, outdated }) => ({ format, health: outdated ? "有更新" : "已同步" }))}
-                                      primaryFormat={status.primaryCloudFormat} />}>
-                                      <Box component="span" sx={{ display: "inline-flex" }}>
-                                        <IconButton size="small" aria-label={cloudLabel} sx={syncStatusButtonSx}
-                                          loading={openingCloudFiles.has(file.key)} onClick={(event) => {
-                                            if (event.ctrlKey || event.metaKey) void openCloudFolder(cloudParentDir(file)).catch(reportError);
-                                            else void openCloudFile(file);
-                                          }}>
-                                          <CloudIndicator color={status.cloudOutdated ? "warning" : "success"} />
-                                        </IconButton>
-                                      </Box>
-                                    </Tooltip>
-                                  )}
-                                  {searchTree && relativeFolder(file) && (
-                                    <Typography component="span" variant="caption" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>
-                                      {relativeFolder(file)}
-                                    </Typography>
-                                  )}
-                                </Box>
-                              </Stack>
-                            </TableCell>
-                            <TableCell align="right" sx={fileMetadataCellSx}>
-                              {size === undefined ? "—" : formatSize(size)}
-                            </TableCell>
-                            <TableCell align="right" sx={fileMetadataCellSx}>{date}</TableCell>
-                            <TableCell align="right">
-                              <Stack
-                                direction="row"
-                                spacing={{ xs: 0.25, xl: 0.75 }}
-                                justifyContent="flex-end"
-                                useFlexGap
-                              >
-                                {file.url && <>
-                                  <Button size="small" aria-label="下载" title="下载" sx={fileActionSx}
-                                    startIcon={<DownloadRoundedIcon />} onClick={() => void promptDownloadFile(file).catch(reportError)}>
-                                    <Box component="span" sx={fileActionLabelSx}>下载</Box>
-                                  </Button>
-                                  <Button size="small" aria-label="上传云盘" title="上传云盘" sx={fileActionSx} disabled={!targets}
-                                    startIcon={<UploadFileRoundedIcon />} onClick={() => setUploadDialog(file)}>
-                                    <Box component="span" sx={fileActionLabelSx}>上传云盘</Box>
-                                  </Button>
-                                </>}
-                                {canReference && <CanvasAgentReferenceButton onClick={() => agentDock.show(fileReference(file))} />}
-                              </Stack>
-                            </TableCell>
-                          </TableRow>
-                        );
-                      }
-
-                      const folder = entry;
-                      const selected = selectedFolderIds.includes(folder.id);
-                      return (
-                        <TableRow key={entry.key} hover selected={selected}>
-                          <TableCell padding="checkbox">
-                            <Checkbox size="small" checked={selected} inputProps={{ "aria-label": "选择目录 " + folder.name }}
-                              onChange={(_, check) => setSelectedFolderIds((previous) => check ? [...previous, folder.id] : previous.filter((id) => id !== folder.id))} />
-                          </TableCell>
-                          <TableCell>
-                            <Stack direction="row" spacing={1.25} alignItems="center">
-                              <FolderOpenRoundedIcon color="primary" sx={{ display: { xs: "none", sm: "block" }, flexShrink: 0 }} />
-                              <MuiLink
-                                component="button"
-                                type="button"
-                                underline="hover"
-                                color="inherit"
-                                onMouseEnter={() => onHoverEntry(entry)}
-                                onMouseLeave={onLeaveEntry}
-                                title="单击进入目录"
-                                onClick={() => handleFolderOpen(folder.id)}
-                                sx={{ ...entryLinkSx, minWidth: 0 }}
-                              >
-                                {folder.name}
-                              </MuiLink>
-                            </Stack>
-                          </TableCell>
-                          <TableCell align="right" sx={fileMetadataCellSx}>—</TableCell>
-                          <TableCell align="right" sx={fileMetadataCellSx}>{date}</TableCell>
-                          <TableCell align="right">
-                            <Button size="small" disabled={!targets} onClick={() => setSyncDialog({ folder: relativeFolders.get(folder.id) ?? currentRelative })}>同步此目录</Button>
-                          </TableCell>
-                        </TableRow>
+        {!validScope && courses.isLoading ? (
+          <Stack gap={1.5} role="status" aria-label="正在加载课程">
+            {[1, 2, 3, 4].map(row => <Skeleton key={row} height={52} />)}
+          </Stack>
+        ) : !validScope && !operating && courses.data.length > 0 ? (
+          <CourseDirectory courses={courses.data} onSelect={setSelectedCourseId} />
+        ) : (
+            <Stack gap={2} sx={{ containerType: "inline-size" }}>
+              {folderPath.length > 1 && (
+                <Stack direction="row" alignItems="center" gap={1} sx={{ minWidth: 0 }}>
+                  <Tooltip title="上一级（Backspace / Alt + ↑）">
+                    <IconButton size="small" aria-label="上一级" onClick={() => handleFolderOpen(folderPath[folderPath.length - 2].id)}>
+                      <ArrowUp size={17} />
+                    </IconButton>
+                  </Tooltip>
+                  <Breadcrumbs aria-label="目录路径" sx={{ minWidth: 0, overflowWrap: "anywhere",
+                    "& .MuiBreadcrumbs-li, & .MuiBreadcrumbs-separator": { display: "flex", alignItems: "center" },
+                    "& .MuiTypography-root": { lineHeight: 1.5, display: "block", textAlign: "left" } }}>
+                    {folderPath.map((folder, index) => {
+                      const name = index === 0 && folder.name === section ? (section === COURSE_FILES ? "课程文件" : "我的文件") : folder.name;
+                      return index === folderPath.length - 1 ? (
+                        <Typography key={folder.id} variant="body2" color="text.primary" fontWeight={600} aria-current="page">{name}</Typography>
+                      ) : (
+                        <MuiLink key={folder.id} component="button" type="button" variant="body2" underline="hover" onClick={() => handleFolderOpen(folder.id)}>{name}</MuiLink>
                       );
                     })}
-
-                    {operating && filteredEntries.length === 0 ? (
-                      Array.from({ length: 6 }).map((_, i) => (
-                        <TableRow key={`skeleton-${i}`}>
-                          <TableCell padding="checkbox">
-                            <Skeleton variant="circular" width={18} height={18} />
-                          </TableCell>
-                          <TableCell>
-                            <Skeleton variant="text" width="55%" sx={{ fontSize: 20 }} />
-                          </TableCell>
-                          <TableCell><Skeleton /></TableCell>
-                          <TableCell><Skeleton /></TableCell>
-                          <TableCell align="right">
-                            <Stack direction="row" spacing={{ xs: 0.5, md: 1.5 }} justifyContent="flex-end">
-                              <Skeleton variant="rounded" width={56} height={30} />
-                              <Skeleton variant="rounded" width={80} height={30} />
-                            </Stack>
-                          </TableCell>
-                        </TableRow>
-                      ))
-                    ) : null}
-
-                    {!operating && filteredEntries.length === 0 ? (
-                      <TableRow>
-                        <TableCell colSpan={5}>
-                          <Stack alignItems="center" spacing={1.5} sx={{ py: 8, textAlign: "center" }}>
-                            <Box
-                              sx={{
-                                width: 56,
-                                height: 56,
-                                borderRadius: "18px",
-                                display: "grid",
-                                placeItems: "center",
-                                color: "text.secondary",
-                                bgcolor: alpha(theme.palette.primary.main, 0.06),
-                                "& svg": { fontSize: 28 },
-                              }}
-                            >
-                              <DescriptionRoundedIcon />
+                  </Breadcrumbs>
+                </Stack>
+              )}
+              <Stack direction="row" alignItems="center" flexWrap="wrap" gap={0.5}>
+                <Checkbox
+                  size="small"
+                  inputProps={{ "aria-label": "选择所有可见文件" }}
+                  checked={visibleFiles.length > 0 && selectedVisibleCount === visibleFiles.length}
+                  indeterminate={selectedVisibleCount > 0 && selectedVisibleCount < visibleFiles.length}
+                  disabled={operating || visibleFiles.length === 0}
+                  onChange={(_, checked) => setSelectedFiles((previous) => {
+                    if (!checked) return previous.filter((file) => !visibleKeys.has(file.key));
+                    const previousKeys = new Set(previous.map((file) => file.key));
+                    return [...previous, ...visibleFiles.filter((file) => !previousKeys.has(file.key))];
+                  })}
+                />
+                <Typography variant="body2" color="text.secondary" sx={{ mr: "auto", pr: 1 }}>
+                  {visibleFolders.length ? `${visibleFolders.length} 个文件夹 · ` : ""}{visibleFiles.length} 个文件
+                </Typography>
+                {fileSorts.map(({ key, label }) => {
+                  const active = sort?.key === key;
+                  const Arrow = !active ? ArrowUpDown : sort.direction === "asc" ? ArrowUp : ArrowDown;
+                  return <Button key={key} size="small" color={active ? "primary" : "inherit"}
+                    aria-pressed={active} endIcon={<Arrow size={13} />} sx={{ minWidth: 0, color: active ? "primary.main" : "text.secondary" }}
+                    onClick={() => setSort(current => active && current?.direction === "desc" ? null
+                      : { key, direction: active ? "desc" : "asc" })}>{label}</Button>;
+                })}
+                <Box sx={{ width: 10 }} />
+                <TextField size="small" sx={{ flex: "0 1 270px", minWidth: 140 }}
+                  placeholder={searchTree ? "搜索全部子目录…" : "搜索此目录…"} inputProps={{ "aria-label": "搜索文件" }}
+                  value={keyword} onChange={event => setKeyword(event.target.value)}
+                  InputProps={{ startAdornment: <InputAdornment position="start"><SearchRoundedIcon fontSize="small" /></InputAdornment> }} />
+                <Button size="small" color={searchTree || showExternal || !downloadableOnly ? "primary" : "inherit"}
+                  startIcon={<SlidersHorizontal size={15} />} aria-expanded={!!filterAnchor} onClick={event => setFilterAnchor(event.currentTarget)}>筛选</Button>
+                <Popover open={!!filterAnchor} anchorEl={filterAnchor} onClose={() => setFilterAnchor(null)}
+                  anchorOrigin={{ horizontal: "right", vertical: "bottom" }} transformOrigin={{ horizontal: "right", vertical: "top" }}>
+                  <Stack sx={{ p: 1, "& .MuiFormControlLabel-label": { fontSize: 14 } }}>
+                    <FormControlLabel sx={{ m: 0 }} label="搜索全部子目录"
+                      control={<Checkbox size="small" checked={searchTree} disabled={!validScope}
+                        onChange={(_, value) => { setSearchTree(value); if (!value) setLoadingTree(false); }} />} />
+                    <FormControlLabel
+                      sx={{ m: 0 }}
+                      control={<Checkbox size="small" checked={downloadableOnly} disabled={operating}
+                        onChange={(event) => setDownloadableOnly(event.target.checked)} />}
+                      label="只显示可下载"
+                    />
+                    <FormControlLabel
+                      sx={{ m: 0 }}
+                      control={<Checkbox size="small" checked={showExternal} disabled={operating}
+                        onChange={(event) => setShowExternal(event.target.checked)} />}
+                      label="显示外部文件"
+                    />
+                  </Stack>
+                </Popover>
+                <ToggleButtonGroup size="small" aria-label="文件视图" exclusive value={grid ? "grid" : "list"}
+                  onChange={(_, value) => {
+                    if (!value) return;
+                    setGrid(value === "grid");
+                    try { localStorage.setItem("canvas-file-view", value); } catch { /* Session only. */ }
+                  }} sx={{ "& button": { border: 0, p: 1 } }}>
+                  <ToggleButton value="grid" aria-label="图标视图" title="图标视图"><LayoutGrid size={16} /></ToggleButton>
+                  <ToggleButton value="list" aria-label="列表视图" title="列表视图"><List size={18} /></ToggleButton>
+                </ToggleButtonGroup>
+              </Stack>
+              {searchTree && loadingTree && <PageActivity label="正在搜索子目录" />}
+              {treeError && (searchTree || selectedFolderIds.length > 0) && <Alert severity="error">{treeError}</Alert>}
+              <Box component="ul" aria-label="目录内容" sx={{
+                display: "grid", listStyle: "none", p: 0, m: 0, alignItems: "stretch",
+                gridTemplateColumns: grid ? "repeat(auto-fill,minmax(min(100%,168px),1fr))" : "minmax(0,1fr)",
+                gap: grid ? 1.25 : 0,
+                "& > li": { position: "relative", display: "flex", minWidth: 0, gap: 0.5,
+                  flexDirection: grid ? "column" : "row", alignItems: "center", flexWrap: "wrap",
+                  borderRadius: grid ? "9px" : "5px", px: grid ? 1.25 : 0.5, py: grid ? 1.5 : 0.75 },
+                "& li:hover, & li:focus-within": { bgcolor: "action.hover" },
+                "& li[data-selected=true]": { bgcolor: "action.selected" },
+                "& .entry-main": { minWidth: 0, flex: grid ? undefined : "1 1 140px", maxWidth: "100%" },
+                "& .entry-main > button": { display: "flex", flexDirection: grid ? "column" : "row", alignItems: "center",
+                  textAlign: grid ? "center" : "left", gap: 1.25, fontSize: 14, fontWeight: 550, color: "text.primary", maxWidth: "100%", overflowWrap: "anywhere" },
+                "& .entry-check": grid ? { position: "absolute", top: 0, left: 0, zIndex: 1 } : {},
+                "& .entry-tools": { display: "flex", alignItems: "center", gap: 0.25, minHeight: 32, color: "text.secondary",
+                  ...(grid ? { mt: "auto" } : { ml: "auto" }) },
+                "& .entry-meta": { color: "text.secondary", fontVariantNumeric: "tabular-nums", textAlign: "center",
+                  fontSize: 12, overflowWrap: "anywhere", maxWidth: "100%" },
+                "@media (hover:hover) and (pointer:fine)": {
+                  "& li:not(:hover):not(:focus-within):not([data-selected=true]) .entry-tools": { opacity: 0 },
+                  "& li:not(:hover):not(:focus-within):not([data-selected=true]) .entry-check": { opacity: selectedFiles.length || selectedFolderIds.length ? 1 : 0 },
+                },
+                "@container (max-width: 620px)": { "& .entry-meta": grid ? {} : { order: 3, width: "100%", pl: 5, textAlign: "left" } },
+              }}>
+                {visibleFolders.map(folder => {
+                  const selected = selectedFolderIds.includes(folder.id);
+                  return <Box component="li" key={"folder:" + folder.id} data-selected={selected}>
+                    <Box className="entry-check">
+                      <Checkbox size="small" checked={selected} inputProps={{ "aria-label": "选择目录 " + folder.name }}
+                        onChange={(_, check) => setSelectedFolderIds(previous => check ? [...previous, folder.id] : previous.filter(id => id !== folder.id))} />
+                    </Box>
+                    <Box className="entry-main">
+                      <MuiLink component="button" type="button" underline="hover" sx={entryLinkSx}
+                        onMouseEnter={() => onHoverEntry(folder)} onMouseLeave={onLeaveEntry}
+                        title="单击进入目录" onClick={() => handleFolderOpen(folder.id)}>
+                        {grid ? <FolderArtwork /> : <FolderOpenRoundedIcon color="primary" />}
+                        {folder.name}
+                      </MuiLink>
+                    </Box>
+                    <Box className="entry-meta">{formatCompactDate(modificationDate(folder))}</Box>
+                    <Box className="entry-tools">
+                      <Button size="small" disabled={!targets} onClick={() => setSyncDialog({ folder: relativeFolders.get(folder.id) ?? currentRelative })}>同步此目录</Button>
+                    </Box>
+                  </Box>;
+                })}
+                {visibleFiles.map(entry => {
+                  const file = entry;
+                  const checked = selectedKeys.has(file.key);
+                  const status = localStatus(file);
+                  const localIndicator = status?.path && status.status !== "not_synced" ? localIndicators[status.status] : undefined;
+                  const cloudLabel = status?.cloudOutdated ? "云盘有更新" : "云盘已同步";
+                  const CloudIndicator = status?.cloudOutdated ? CloudSyncRoundedIcon : CloudDoneRoundedIcon;
+                  const size = entrySize(file);
+                  const canReference = file.id > 0 && (!file.external_type || isExplainableFile(file));
+                  const dragging = canReference && agentDock.referenceDrag?.reference.id === fileReference(file).id;
+                  const opensExternalSource = Boolean(file.external_type && !file.canvas_url);
+                  const href = fileLink(file);
+                  const filePrefix = file.external_title ? "[外部文件] " : "";
+                  const date = formatCompactDate(modificationDate(file));
+                  return <Box component="li" key={file.key} data-selected={checked}>
+                    <Box className="entry-check">
+                      <Checkbox
+                        checked={checked}
+                        size="small"
+                        inputProps={{ "aria-label": `选择 ${file.display_name}` }}
+                        onChange={(_, nextChecked) => setSelectedFiles((previous) => nextChecked
+                          ? [...previous, file]
+                          : previous.filter((item) => item.key !== file.key))}
+                      />
+                    </Box>
+                    <Box className="entry-main">
+                        <MuiLink
+                          component="button"
+                          type="button"
+                          underline="hover"
+                          color="inherit"
+                          title={["单击预览", canReference && navigator.userAgent.includes("Windows") && "拖出窗口保存文件",
+                            href && (opensExternalSource ? "Ctrl+单击打开外部来源" : "Ctrl+单击在 Canvas 打开")].filter(Boolean).join(" · ")}
+                          onClick={(event) => {
+                            if ((event.ctrlKey || event.metaKey) && href) {
+                              event.preventDefault();
+                              void openExternal(href).catch(reportError);
+                              return;
+                            }
+                            if (!event.detail || !agentDock.isReferenceDragClick(event.currentTarget)) setPreviewEntry(file, visibleFiles);
+                          }}
+                          onPointerDown={canReference ? (event) => {
+                            if (!event.ctrlKey && !event.metaKey) agentDock.beginReferenceDrag(event, fileReference(file));
+                          } : undefined}
+                          onMouseEnter={() => onHoverEntry(file, visibleFiles)}
+                          onMouseLeave={onLeaveEntry}
+                          sx={canReference ? {
+                            ...entryLinkSx, userSelect: "none", cursor: dragging ? "grabbing" : "grab", opacity: dragging ? 0.5 : 1,
+                          } : entryLinkSx}
+                        >
+                          {grid ? <FileArtwork file={file} /> : getFileIcon(file)}
+                          <Box component="span" sx={{ minWidth: 0, overflowWrap: "anywhere" }}>{filePrefix}
+                          {file.display_name}</Box>
+                        </MuiLink>
+                    </Box>
+                    <Box className="entry-meta">
+                      {searchTree && relativeFolder(file) && <Box>{relativeFolder(file)}</Box>}
+                      {[size !== undefined && formatSize(size), date].filter(Boolean).join(" · ")}
+                    </Box>
+                    {(localIndicator || status?.cloudSynced) && <Stack direction="row" sx={grid ? { position: "absolute", top: 6, right: 4, flexDirection: "column" } : {}}>
+                        {localIndicator && (
+                          <Tooltip describeChild title={<SyncStatusTooltip file={file} label={"本地" + localIndicator.health}
+                            formats={status?.localFormats?.map((variant) => ({ format: variant.format, health: localIndicators[variant.status].health }))}
+                            primaryFormat={status?.primaryLocalFormat} legacy={status?.legacy} />}>
+                            <IconButton size="small" aria-label={"本地" + localIndicator.health} sx={syncStatusButtonSx}
+                              onClick={(event) => openLocal(file, event.ctrlKey || event.metaKey)}>
+                              <localIndicator.Icon color={localIndicator.color} />
+                            </IconButton>
+                          </Tooltip>
+                        )}
+                        {status?.cloudSynced && (
+                          <Tooltip describeChild title={<SyncStatusTooltip file={file} label={cloudLabel}
+                            formats={status.cloudFormats?.map(({ format, outdated }) => ({ format, health: outdated ? "有更新" : "已同步" }))}
+                            primaryFormat={status.primaryCloudFormat} />}>
+                            <Box component="span" sx={{ display: "inline-flex" }}>
+                              <IconButton size="small" aria-label={cloudLabel} sx={syncStatusButtonSx}
+                                loading={openingCloudFiles.has(file.key)} onClick={(event) => {
+                                  if (event.ctrlKey || event.metaKey) void openCloudFolder(cloudParentDir(file)).catch(reportError);
+                                  else void openCloudFile(file);
+                                }}>
+                                <CloudIndicator color={status.cloudOutdated ? "warning" : "success"} />
+                              </IconButton>
                             </Box>
-                            <Typography variant="body2" color="text.secondary">
-                              当前条件下没有找到可显示的文件或文件夹。
-                            </Typography>
-                            <Typography variant="caption" color="text.disabled">
-                              可尝试切换目录、关闭「只显示可下载文件」或更换搜索关键词。
-                            </Typography>
-                          </Stack>
-                        </TableCell>
-                      </TableRow>
-                    ) : null}
-                  </TableBody>
-                </Table>
-              </TableContainer>
-
-
+                          </Tooltip>
+                        )}
+                    </Stack>}
+                    <Box className="entry-tools">
+                      {file.url && <>
+                        <IconButton size="small" aria-label="下载" title="下载" onClick={() => void promptDownloadFile(file).catch(reportError)}>
+                          <DownloadRoundedIcon fontSize="small" />
+                        </IconButton>
+                        <IconButton size="small" aria-label="上传云盘" title="上传云盘" disabled={!targets} onClick={() => setUploadDialog(file)}>
+                          <UploadFileRoundedIcon fontSize="small" />
+                        </IconButton>
+                      </>}
+                      {canReference && <CanvasAgentReferenceButton onClick={() => agentDock.show(fileReference(file))} />}
+                    </Box>
+                  </Box>;
+                })}
+              </Box>
+              {!filteredEntries.length && (operating ? <Skeleton height={120} /> :
+                <Stack alignItems="center" gap={1.5} sx={{ py: 6, color: "text.secondary" }}>
+                  <FolderSearch size={32} strokeWidth={1.5} />
+                  <Typography variant="body2">{!validScope ? "暂无可用课程" : keyword ? "没有找到匹配的文件" : "这里没有可显示的文件"}</Typography>
+                  {validScope && (keyword || downloadableOnly) && <Button size="small"
+                    onClick={() => { setKeyword(""); setDownloadableOnly(false); }}>清除搜索并显示全部文件</Button>}
+                </Stack>)}
               {(selectedFiles.length > 0 || selectedFolderIds.length > 0) && (
                 <Stack
                   direction="row" alignItems="center" gap={1} flexWrap="wrap"
@@ -1116,8 +1076,7 @@ export default function FilesPage() {
                 </Stack>
               )}
             </Stack>
-          </CardContent>
-        </Card>
+        )}
 
         {(downloadTasks.length > 0 || standaloneTasks.length > 0) && <PageTaskLists>
           <Card sx={surfaceCardSx}>
@@ -1134,7 +1093,7 @@ export default function FilesPage() {
                 {downloadTasks.length > 0 && <FileDownloadTable tasks={downloadTasks} />}
                 {standaloneTasks.map((task) => (
                   <TaskItem key={task.id} task={task} onPreview={() => {
-                    if (task.result) setPreviewEntry({ url: task.result.url, display_name: task.result.name } as File);
+                    if (task.result) setPreviewEntry(generatedPreviewFile(task.result.name, task.result.url));
                   }} />
                 ))}
               </Stack>

@@ -1,8 +1,8 @@
-import { getSlideAt, getSlideCount, getSlideSize, loadPresentation } from "@office-kit/pptx";
+import { getSlideAt, getSlideCount, getSlideSize, getSlideText, loadPresentation } from "@office-kit/pptx";
 import { renderSlideToSvg } from "@office-kit/pptx-preview";
 import { downloadPresentation } from "./pptx_preview_download";
 
-export type SlideRequest = { uri: string; size?: number } | { data: ArrayBuffer } | { index: number };
+export type SlideRequest = { uri: string; size?: number } | { data: ArrayBuffer } | { index: number; text?: boolean };
 export type SlidePhase = "download" | "unpack" | "parse" | "render";
 export type PresentationTiming = {
   bytes: number;
@@ -15,6 +15,7 @@ export type SlideTiming = { parseMs: number; renderMs: number };
 export type SlideResponse = { type: "progress"; phase: SlidePhase }
   | { type: "ready"; total: number; ratio: number; timing: PresentationTiming }
   | { type: "slide"; index: number; svg: string; timing: SlideTiming }
+  | { type: "text"; index: number; text?: string }
   | { type: "error"; index?: number };
 
 let presentation: Awaited<ReturnType<typeof loadPresentation>> | undefined;
@@ -46,6 +47,12 @@ async function render(request: SlideRequest): Promise<SlideResponse> {
   }
   if (!presentation) return { type: "error" };
   const { index } = request;
+  if (request.text) {
+    try {
+      const slide = getSlideAt(presentation, index);
+      return { type: "text", index, text: slide ? getSlideText(slide) : undefined };
+    } catch { return { type: "text", index }; }
+  }
   progress("parse");
   const started = performance.now();
   const slide = getSlideAt(presentation, index);

@@ -1,4 +1,4 @@
-import type { DocRendererProps } from "@cyntler/react-doc-viewer";
+import type { PreviewRendererProps } from "../lib/preview_format";
 import { Box, CircularProgress, Stack, Typography } from "@mui/material";
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
@@ -8,7 +8,9 @@ import { LOG_LEVEL_INFO, LOG_LEVEL_WARN } from "../lib/model";
 import type { PresentationTiming, SlidePhase, SlideRequest, SlideResponse, SlideTiming } from "../lib/pptx_preview_worker";
 import { FilePreviewContext } from "./preview_pdf_question";
 import { PreviewErrorContext } from "./preview_error";
-import { getPreviewBlob } from "./preview_file_loader";
+import PagedControls from "./paged_controls";
+import { usePreviewZoom } from "./use_preview_zoom";
+import RendererShell from "./renderer_shell";
 
 const padding = 12;
 const retainedSlideCount = 16;
@@ -20,14 +22,24 @@ const phaseLabels: Record<SlidePhase | "initializing", string> = {
   render: "正在渲染幻灯片…",
 };
 
-export default function PptxRenderer({ mainState: { currentDocument } }: DocRendererProps) {
-  return currentDocument && <SlidePreview key={currentDocument.uri} uri={currentDocument.uri} />;
+export default function PptxRenderer({ document }: PreviewRendererProps) {
+  return <SlidePreview key={document.uri} document={document} />;
 }
 
-function SlidePreview({ uri }: { uri: string }) {
+function SlidePreview({ document: { uri, fileData } }: PreviewRendererProps) {
   const reportFailure = useContext(PreviewErrorContext);
-  const { pageRequest, preparation } = useContext(FilePreviewContext) ?? {};
+  const { pageRequest, preparation, position } = useContext(FilePreviewContext) ?? {};
   const remoteSize = preparation?.remoteSize;
+  const zoom = usePreviewZoom();
+  const textRequests = useRef(new Map<number, ((text?: string) => void)[]>());
+  const readPage = useCallback((page: number) => new Promise<string>((resolve, reject) => {
+    const index = page - 1;
+    if (!worker.current) return reject(new Error("课件已关闭。"));
+    const queue = textRequests.current.get(index) ?? [];
+    queue.push(text => text === undefined ? reject(new Error("无法读取本页文字。")) : resolve(text));
+    textRequests.current.set(index, queue);
+    if (queue.length === 1) worker.current.postMessage({ index, text: true } satisfies SlideRequest);
+  }), []);
   const worker = useRef<Worker>();
   const pending = useRef<number>();
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -45,7 +57,8 @@ function SlidePreview({ uri }: { uri: string }) {
   const [viewport, setViewport] = useState({ top: 0, height: 0, width: 0 });
 
   const ratios = useMemo(() => Array<number>(metadata?.total ?? 0).fill(metadata?.ratio ?? 9 / 16), [metadata]);
-  const layout = useMemo(() => getPdfPageLayout(ratios, viewport.width), [ratios, viewport.width]);
+  const width = Math.max(1, Math.floor(viewport.width * zoom.scale));
+  const layout = useMemo(() => getPdfPageLayout(ratios, width), [ratios, width]);
   const previousLayout = useRef(layout);
   const requestedIndex = pageRequest && pageRequest.key !== appliedRequest.current ? pageRequest.page - 1 : undefined;
   const requestedTop = requestedIndex === undefined ? undefined : layout.offsets[requestedIndex];
@@ -53,8 +66,12 @@ function SlidePreview({ uri }: { uri: string }) {
   const range = getPdfPageWindow(layout.offsets, top, viewport.height);
   const rangeRef = useRef(range);
   rangeRef.current = range;
-  const slideHeight = Math.max(1, Math.floor(viewport.width * (metadata?.ratio ?? 9 / 16)));
+  const slideHeight = Math.max(1, Math.floor(width * (metadata?.ratio ?? 9 / 16)));
   const currentIndex = Math.min(Math.max(0, ratios.length - 1), Math.floor(Math.max(0, top) / (slideHeight + PDF_PAGE_GAP)));
+
+  useLayoutEffect(() => {
+    if (position && metadata) position.current.page = currentIndex + 1;
+  }, [position, metadata, currentIndex]);
 
   const measure = useCallback(() => {
     const element = scrollRef.current;
@@ -116,6 +133,7 @@ function SlidePreview({ uri }: { uri: string }) {
     }
     let cancelled = false;
     const cache = new Map<number, string | null>();
+    const requests = textRequests.current;
     worker.current = preview;
     pending.current = undefined;
     preview.onmessage = ({ data }: MessageEvent<SlideResponse>) => {
@@ -129,6 +147,11 @@ function SlidePreview({ uri }: { uri: string }) {
         if (firstPreview.current) firstPreview.current.presentation = data.timing;
         setMetadata(data);
         setPhase("parse");
+        return;
+      }
+      if (data.type === "text") {
+        requests.get(data.index)?.forEach(resolve => resolve(data.text));
+        requests.delete(data.index);
         return;
       }
       const index = data.index;
@@ -152,17 +175,17 @@ function SlidePreview({ uri }: { uri: string }) {
       setSlides(new Map(cache));
     };
     preview.onerror = () => { if (!cancelled) failPreview(); };
-    const localBlob = getPreviewBlob(uri);
-    if (localBlob) {
-      void localBlob.arrayBuffer().then((data) => {
-        if (!cancelled) preview.postMessage({ data } satisfies SlideRequest, [data]);
-      }).catch(() => { if (!cancelled) failPreview(); });
+    if (fileData) {
+      const data = fileData.slice(0);
+      preview.postMessage({ data } satisfies SlideRequest, [data]);
     } else {
       preview.postMessage({ uri, ...(remoteSize !== undefined && { size: remoteSize }) } satisfies SlideRequest);
     }
     return () => {
       cancelled = true;
       preview.terminate();
+      requests.forEach(queue => queue.forEach(resolve => resolve()));
+      requests.clear();
       worker.current = undefined;
       pending.current = undefined;
       for (const url of cache.values()) if (url) URL.revokeObjectURL(url);
@@ -172,7 +195,7 @@ function SlidePreview({ uri }: { uri: string }) {
         });
       }
     };
-  }, [uri, reportFailure, remoteSize]);
+  }, [uri, fileData, reportFailure, remoteSize]);
 
   useEffect(() => {
     if (!metadata || !worker.current || pending.current !== undefined || !viewport.width) return;
@@ -202,12 +225,16 @@ function SlidePreview({ uri }: { uri: string }) {
     });
   };
 
-  return <Stack sx={{ width: "100%", height: "100%", minHeight: 0, overflow: "hidden" }}>
-    {metadata && <Typography variant="caption" color="text.secondary" textAlign="center"
-      sx={{ flexShrink: 0, py: 0.5, borderBottom: 1, borderColor: "divider" }}>
-      {currentIndex + 1} / {metadata.total}
-    </Typography>}
-    <Box ref={scrollRef} data-pptx-scroll sx={{ flex: 1, minHeight: 0, overflowY: "auto", overflowX: "hidden", overflowAnchor: "none", p: `${padding}px`, bgcolor: "background.default" }}>
+  const jump = (page: number) => {
+    const offset = layout.offsets[page - 1];
+    if (scrollRef.current && offset !== undefined) {
+      scrollRef.current.scrollTop = padding + offset;
+      measure();
+    }
+  };
+  return <RendererShell toolbar={metadata && <PagedControls page={currentIndex + 1} count={metadata.total}
+    onJump={jump} zoom={zoom} read={readPage} />} contentSx={{ overflow: "hidden" }}>
+    <Box ref={scrollRef} data-pptx-scroll sx={{ height: "100%", overflow: "auto", overflowAnchor: "none", p: `${padding}px`, bgcolor: "background.default" }}>
       {!metadata ? <Box sx={{ height: "100%", display: "grid", placeItems: "center" }}>
         <Stack spacing={1} alignItems="center" role="status">
           <CircularProgress size={28} aria-label="正在读取幻灯片" />
@@ -215,13 +242,13 @@ function SlidePreview({ uri }: { uri: string }) {
             {phase === "initializing" && preparation?.fromDisk ? "正在读取本地课件…" : phaseLabels[phase]}
           </Typography>
         </Stack>
-      </Box> : <Box data-pptx-pages style={{ height: layout.height }} sx={{ position: "relative" }}>
+      </Box> : <Box data-pptx-pages style={{ height: layout.height, minHeight: layout.height + Math.max(0, viewport.height - slideHeight - padding), width }} sx={{ position: "relative", mx: "auto" }}>
         {layout.offsets.slice(range.start, range.end).map((offset, position) => {
           const index = range.start + position;
           const url = slides.get(index);
           return <Box key={index} data-slide={index + 1} style={{ top: offset, height: slideHeight }}
             sx={{ position: "absolute", width: "100%", display: "grid", placeItems: "center", bgcolor: "background.paper", overflow: "hidden" }}>
-            {url ? <Box component="img" src={url} alt={`第 ${index + 1} 页幻灯片`} onError={reportFailure} onLoad={reportFirstPreview}
+            {url ? <Box component="img" src={url} alt={`第 ${index + 1} 页幻灯片`} onError={() => reportFailure?.()} onLoad={reportFirstPreview}
               sx={{ display: "block", width: "100%", height: "100%", objectFit: "contain" }} />
               : url === null ? <Typography variant="body2" color="text.secondary">第 {index + 1} 页无法预览</Typography>
                 : <Stack spacing={1} alignItems="center">
@@ -234,5 +261,5 @@ function SlidePreview({ uri }: { uri: string }) {
         })}
       </Box>}
     </Box>
-  </Stack>;
+  </RendererShell>;
 }

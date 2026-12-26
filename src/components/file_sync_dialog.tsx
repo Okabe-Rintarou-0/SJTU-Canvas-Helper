@@ -1,9 +1,10 @@
+import { SyncDestination, SyncHeading } from "./sync_destination";
+import { courseTitle } from "../lib/course_terms";
 import ArrowBackRoundedIcon from "@mui/icons-material/ArrowBackRounded";
 import ArrowForwardRoundedIcon from "@mui/icons-material/ArrowForwardRounded";
 import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
 import CloudRoundedIcon from "@mui/icons-material/CloudRounded";
 import CloudSyncRoundedIcon from "@mui/icons-material/CloudSyncRounded";
-import CloudUploadRoundedIcon from "@mui/icons-material/CloudUploadRounded";
 import ComputerRoundedIcon from "@mui/icons-material/ComputerRounded";
 import DescriptionRoundedIcon from "@mui/icons-material/DescriptionRounded";
 import ErrorRoundedIcon from "@mui/icons-material/ErrorRounded";
@@ -13,14 +14,13 @@ import PictureAsPdfRoundedIcon from "@mui/icons-material/PictureAsPdfRounded";
 import ScheduleRoundedIcon from "@mui/icons-material/ScheduleRounded";
 import SchoolRoundedIcon from "@mui/icons-material/SchoolRounded";
 import {
-  Accordion, AccordionDetails, AccordionSummary, Alert, Box, Button, ButtonBase, Checkbox, Chip,
-  CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel,
-  LinearProgress, MenuItem, Stack, Step, StepButton, StepLabel, Stepper, TextField, Tooltip, Typography,
+  Accordion, AccordionDetails, AccordionSummary, Alert, Box, Button, Checkbox, Chip,
+  CircularProgress, Dialog, DialogActions, DialogContent, FormControlLabel,
+  LinearProgress, MenuItem, Stack, TextField, Tooltip, Typography,
 } from "@mui/material";
-import { alpha } from "@mui/material/styles";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Fragment, useId, useMemo, useRef, useState } from "react";
+import { Fragment, useMemo, useRef, useState } from "react";
 import {
   diffGroups, formatTermName, initialSyncChoices, isActionableDiff, safeFileSegment, syncItemKey,
   type CloudConflictStrategy, type GlobalSyncPlan, type GlobalSyncSelection, type SyncPlan,
@@ -42,10 +42,7 @@ const cloudStrategies: Record<CloudUpdateStrategy, string> = {
   rename: "重命名保留副本",
 };
 
-const targetOptions = [
-  { value: "local", Icon: ComputerRoundedIcon, title: "同步到本地目录", description: "下载并按课程归档到本机硬盘，离线随时查阅" },
-  { value: "cloud", Icon: CloudUploadRoundedIcon, title: "同步到交大云盘", description: "上传至 pan.sjtu.edu.cn，支持多端访问与历史版本" },
-] as const;
+
 
 const taskPriority = { failed: 0, running: 1, queued: 2, succeeded: 3 };
 const taskStatusIcons = {
@@ -180,15 +177,13 @@ export default function FileSyncDialog({
   const [error, setError] = useState("");
   const [runTaskIds, setRunTaskIds] = useState<string[]>([]);
   const tasks = useTasks();
-  const radioId = useId();
-  const radioRefs = useRef<Partial<Record<SyncTarget, HTMLButtonElement | null>>>({});
   const scanVersion = useRef(0);
 
   const singleScope = scope === "selected" || scope === "current" || scope === "folder" || scope === "initial";
   const selectionLabel = selection ? `已选 ${selection.files.length} 个文件 / ${selection.folders.length} 个文件夹` : "";
   const scopeLabel: Record<SyncScope, string> = {
     selected: selectionLabel,
-    current: course ? "当前课程 · " + course.name : "全部我的文件",
+    current: course ? "当前课程 · " + courseTitle(course.name) : "全部我的文件",
     folder: "仅当前目录 · " + currentFolder,
     initial: "指定目录 · " + (initialFolder ?? ""),
     term: "本学期课程",
@@ -205,7 +200,7 @@ export default function FileSyncDialog({
     scope === "all" ? courses : courses.filter((entry) => custom.has(entry.id));
   const includePersonalFiles = scope === "custom" && includeMyFiles;
   const scopeSummary = singleScope
-    ? scope === "current" && course ? course.name : scopeLabel[scope]
+    ? scope === "current" && course ? courseTitle(course.name) : scopeLabel[scope]
     : (scope === "custom" ? "自定义" : scopeLabel[scope]) + " · " + selectedCourses.length + " 门" +
       (includePersonalFiles ? " · 包含我的文件" : "");
   const canScan = singleScope ? Boolean(targets) : selectedCourses.length > 0 || includePersonalFiles;
@@ -337,55 +332,12 @@ export default function FileSyncDialog({
   return (
     <>
     <Dialog open onClose={cancel} fullWidth maxWidth="md" aria-labelledby="file-sync-title">
-      <DialogTitle id="file-sync-title">{selection ? "同步所选" : "同步 Canvas 文件"}</DialogTitle>
+      <SyncHeading id="file-sync-title" title={selection ? "同步所选" : "同步 Canvas 文件"} step={step} onBack={backToConfig} />
       <DialogContent dividers>
         <Stack spacing={2}>
-          <Stepper activeStep={step} sx={{ mb: 0.5 }}>
-            <Step>
-              {step === 1
-                ? <StepButton onClick={backToConfig}>配置同步选项</StepButton>
-                : <StepLabel>配置同步选项</StepLabel>}
-            </Step>
-            <Step><StepLabel>检查差异并确认</StepLabel></Step>
-            <Step><StepLabel>执行同步</StepLabel></Step>
-          </Stepper>
           {step === 0 ? (
             <>
-              <Stack role="radiogroup" aria-label="同步目标" direction={{ xs: "column", sm: "row" }} gap={1.5}>
-                {targetOptions.map(({ value, Icon, title, description }) => {
-                  const selected = target === value;
-                  const descriptionId = radioId + "-" + value;
-                  return (
-                    <ButtonBase key={value} component="button" role="radio" aria-label={title}
-                      aria-describedby={descriptionId} aria-checked={selected} tabIndex={selected ? 0 : -1}
-                      ref={(element) => { radioRefs.current[value] = element; }}
-                      onClick={() => setTarget(value)}
-                      onKeyDown={(event) => {
-                        if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
-                        event.preventDefault();
-                        const next = value === "local" ? "cloud" : "local";
-                        setTarget(next);
-                        radioRefs.current[next]?.focus();
-                      }}
-                      sx={(theme) => ({
-                        flex: 1, minWidth: 0, p: 1.75, gap: 1.25, alignItems: "flex-start", justifyContent: "flex-start",
-                        textAlign: "left", border: 1, borderRadius: 2, borderColor: selected ? "primary.main" : "divider",
-                        bgcolor: selected ? alpha(theme.palette.primary.main, 0.08) : "background.paper",
-                        "&:hover": { borderColor: "primary.main" },
-                        "&.Mui-focusVisible": { outline: "2px solid", outlineColor: "primary.main", outlineOffset: 2 },
-                      })}>
-                      <Icon color={selected ? "primary" : "action"} />
-                      <Box component="span" sx={{ flex: 1, minWidth: 0 }}>
-                        <Typography component="span" variant="body2" fontWeight={700} display="block">{title}</Typography>
-                        <Typography component="span" id={descriptionId} variant="caption" color="text.secondary" display="block">
-                          {description}
-                        </Typography>
-                      </Box>
-                      {selected && <CheckCircleRoundedIcon color="primary" fontSize="small" />}
-                    </ButtonBase>
-                  );
-                })}
-              </Stack>
+              <SyncDestination target={target} onChange={setTarget} />
               {selection ? <Typography variant="body2">{selectionLabel}</Typography> : (
               <TextField select fullWidth size="small" label="同步范围" value={scope}
                 onChange={(event) => setScope(event.target.value as SyncScope)}>
@@ -401,7 +353,7 @@ export default function FileSyncDialog({
                   <Stack role="group" aria-label="选择课程" sx={{ maxHeight: 220, overflow: "auto", px: 1 }}>
                     {courses.map((entry) => (
                       <FormControlLabel key={entry.id}
-                        label={<>{entry.name} <Typography component="span" variant="caption" color="text.secondary">{entry.term.name}</Typography></>}
+                        label={<>{courseTitle(entry.name)} <Typography component="span" variant="caption" color="text.secondary">{entry.term.name}</Typography></>}
                         control={<Checkbox size="small" checked={custom.has(entry.id)} onChange={(_, checked) => setCustom((previous) => {
                           const next = new Set(previous);
                           if (checked) next.add(entry.id); else next.delete(entry.id);

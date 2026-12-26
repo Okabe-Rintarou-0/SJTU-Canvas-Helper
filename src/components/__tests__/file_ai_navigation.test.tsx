@@ -77,7 +77,7 @@ it("cites a file in the unsent draft when the sidebar has a collapsed saved conv
   enterAgentDraft(await sidebar.findByRole("textbox", { name: "消息" }, { timeout: 5000 }), "上次的草稿");
   fireEvent.click(sidebar.getByRole("button", { name: "收起 Agents 侧栏" }));
 
-  const add = within(screen.getByText("作业.pdf").closest("tr")!).getByRole("button", { name: "引用到 Agents" });
+  const add = within(screen.getByText("作业.pdf").closest("li")!).getByRole("button", { name: "引用到 Agents" });
   expect(screen.queryByRole("complementary", { name: "Agents 侧栏" })).not.toBeInTheDocument();
   fireEvent.click(add);
   const reopened = within(await screen.findByRole("complementary", { name: "Agents 侧栏" }));
@@ -158,6 +158,7 @@ it("attaches PDF text to the current chat and keeps a link to its original page 
   expect(screen.getByRole("complementary", { name: "Agents 侧栏" })).toHaveTextContent("未知引用");
   expect(sidebar.queryByRole("link", { name: "未知引用" })).not.toBeInTheDocument();
   fireEvent.click(fileCitation);
+  fireEvent.click(await sidebar.findByRole("button", { name: "返回会话" }));
   fireEvent.click(await sidebar.findByRole("button", { name: "第 3 页" }));
   expect(sidebar.getByRole("link", { name: "在原页面打开" })).toHaveAttribute("href", "/files?fileId=12&courseId=7&pdfPage=3");
   expect(sidebar.getAllByRole("tab")).toHaveLength(1);
@@ -241,7 +242,7 @@ it("keeps the user's PDF merge order across unrelated file page updates", () => 
   try {
     const view = render(<FilesPage />);
     for (const name of ["作业.pdf", "第二份.pdf"]) {
-      fireEvent.click(within(screen.getByText(name).closest("tr")!).getByRole("checkbox"));
+      fireEvent.click(within(screen.getByText(name).closest("li")!).getByRole("checkbox"));
     }
     fireEvent.click(screen.getByRole("button", { name: "合并 Word/PDF/PPTX" }));
     fireEvent.click(screen.getByRole("button", { name: "调换顺序" }));
@@ -269,7 +270,7 @@ it("reopens a regular chat with a file reference, streamed reply and draft", asy
   });
   const view = render(<FilesPage />);
   expect(screen.queryByRole("button", { name: "AI 总结" })).not.toBeInTheDocument();
-  fireEvent.click(within(screen.getByText("作业.pdf").closest("tr")!).getByRole("button", { name: "引用到 Agents" }));
+  fireEvent.click(within(screen.getByText("作业.pdf").closest("li")!).getByRole("button", { name: "引用到 Agents" }));
   const sidebar = within(await screen.findByRole("complementary", { name: "Agents 侧栏" }));
   expect(await sidebar.findByRole("button", { name: "作业.pdf" })).toBeVisible();
   enterAgentDraft(sidebar.getByRole("textbox", { name: "消息" }), "总结这份文件");
@@ -438,15 +439,10 @@ it("sorts folder files, separates preview from Canvas, and syncs a selection wit
     render(<FilesPage />);
     const preview = await screen.findByRole("button", { name: pdf.display_name });
     fireEvent.click(preview);
-    expect(mocks.noop).toHaveBeenCalledWith(expect.objectContaining({ id: pdf.id }));
-    const pdfRow = within(preview.closest("tr")!);
+    expect(mocks.noop).toHaveBeenCalledWith(expect.objectContaining({ id: pdf.id }), expect.arrayContaining([expect.objectContaining({ id: pdf.id })]));
+    const pdfRow = within(preview.closest("li")!);
     expect(pdfRow.queryByRole("link", { name: "在 Canvas 打开" })).not.toBeInTheDocument();
-    expect(preview.closest("tr")?.querySelector('svg[data-testid="PictureAsPdfOutlinedIcon"]')).toBeInTheDocument();
-    expect(screen.getByRole("columnheader", { name: "文件大小" })).toHaveStyle({ width: "100px", whiteSpace: "nowrap" });
-    expect(screen.getByRole("columnheader", { name: "修改日期" })).toHaveStyle({ width: "186px", whiteSpace: "nowrap" });
-    for (const cell of pdfRow.getAllByRole("cell").slice(2, 4)) {
-      expect(cell).toHaveStyle({ whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" });
-    }
+    expect(preview.closest("li")?.querySelector('svg[data-testid="PictureAsPdfOutlinedIcon"]')).toBeInTheDocument();
     expect(preview).toHaveAttribute("title", "单击预览 · Ctrl+单击在 Canvas 打开");
 
     mocks.noop.mockClear();
@@ -454,7 +450,7 @@ it("sorts folder files, separates preview from Canvas, and syncs a selection wit
     expect(mocks.openExternal).toHaveBeenCalledWith("https://example.com/courses/37/files?preview=7");
     expect(mocks.noop).not.toHaveBeenCalled();
 
-    const names = () => screen.getAllByRole("row").slice(1).map((row) => within(row).getByRole("button", { name: /\.(docx|pdf)$/ }).textContent);
+    const names = () => within(screen.getByRole("list", { name: "目录内容" })).getAllByRole("listitem").map((row) => within(row).getByRole("button", { name: /\.(docx|pdf)$/ }).textContent);
     fireEvent.click(screen.getByRole("button", { name: "文件大小" }));
     expect(names()).toEqual([doc.display_name, pdf.display_name]);
     fireEvent.click(screen.getByRole("button", { name: "修改日期" }));
@@ -553,12 +549,12 @@ it("uses bound directories for transfers and opens files from the status icons a
   });
   try {
     render(<FilesPage />);
-    const row = within((await screen.findByRole("button", { name: file.display_name })).closest("tr")!);
+    const row = within((await screen.findByRole("button", { name: file.display_name })).closest("li")!);
     const local = await row.findByRole("button", { name: "本地已同步" });
     const cloud = row.getByRole("button", { name: "云盘已同步" });
     expect(local.querySelector("svg")).toHaveClass("MuiSvgIcon-colorSuccess");
     expect(cloud.querySelector("svg")).toHaveClass("MuiSvgIcon-colorSuccess");
-    const slidesRow = within((await screen.findByRole("button", { name: slides.display_name })).closest("tr")!);
+    const slidesRow = within((await screen.findByRole("button", { name: slides.display_name })).closest("li")!);
     const slidesLocalIcon = slidesRow.getByRole("button", { name: "本地已同步" });
     const slidesCloudIcon = slidesRow.getByRole("button", { name: "云盘有更新" });
     expect(slidesCloudIcon.querySelector("svg")).toHaveClass("MuiSvgIcon-colorWarning");
@@ -577,7 +573,7 @@ it("uses bound directories for transfers and opens files from the status icons a
     mocks.invoke.mockClear();
     mocks.noop.mockClear();
     fireEvent.click(name, { altKey: true });
-    expect(mocks.noop).toHaveBeenCalledWith(file);
+    expect(mocks.noop).toHaveBeenCalledWith(file, expect.arrayContaining([file]));
     expect(mocks.invoke).not.toHaveBeenCalledWith("open_local_path", expect.anything());
     expect(row.queryByRole("button", { name: "更多文件操作" })).not.toBeInTheDocument();
 
@@ -660,7 +656,7 @@ it("offers the original Office type and converts when the chosen path ends in PD
   try {
     render(<FilesPage />);
     const name = await screen.findByRole("button", { name: file.display_name });
-    const row = within(name.closest("tr")!);
+    const row = within(name.closest("li")!);
     fireEvent.click(row.getByRole("button", { name: "下载" }));
     await waitFor(() => expect(mocks.enqueueTask).toHaveBeenCalledTimes(1));
     expect(mocks.save).toHaveBeenLastCalledWith({
@@ -709,9 +705,6 @@ it("finds case-insensitive matches in other folders and resolves selected folder
     render(<FilesPage />);
     const folderLink = await screen.findByRole("button", { name: "讲义" });
     expect(folderLink).toHaveAttribute("title", "单击进入目录");
-    for (const cell of within(folderLink.closest("tr")!).getAllByRole("cell").slice(2, 4)) {
-      expect(cell).toHaveStyle({ whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" });
-    }
     fireEvent.click(screen.getByRole("checkbox", { name: "选择目录 讲义" }));
     const sync = screen.getByRole("button", { name: "同步所选" });
     await waitFor(() => expect(sync).toBeEnabled());
@@ -729,7 +722,9 @@ it("finds case-insensitive matches in other folders and resolves selected folder
     fireEvent.click(dialog.getByRole("button", { name: "完成" }));
     fireEvent.change(screen.getByRole("textbox", { name: "搜索文件" }), { target: { value: "lab" } });
     expect(screen.queryByRole("button", { name: file.display_name })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "筛选" }));
     fireEvent.click(screen.getByRole("checkbox", { name: "搜索全部子目录" }));
+    fireEvent.keyDown(screen.getByRole("checkbox", { name: "搜索全部子目录" }), { key: "Escape" });
     expect(await screen.findByRole("button", { name: file.display_name })).toBeVisible();
     expect(screen.getByText("讲义/实验")).toBeVisible();
   } finally {
@@ -748,7 +743,6 @@ it("shows file sources, directory shortcuts, and the unified sync button in one 
   });
   render(<FilesPage />);
   expect(screen.getByRole("heading", { name: "文件浏览与同步" })).toBeVisible();
-  expect(screen.getByText("按目录浏览和预览 Canvas 文件，下载、上传或同步到本地目录与交大云盘。")).toBeVisible();
   const coursePicker = screen.getByRole("combobox", { name: "课程" });
   const footer = screen.getByRole("group", { name: "文件目录与同步" });
   expect(coursePicker.compareDocumentPosition(footer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();

@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { EventCallback } from "@tauri-apps/api/event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { DocRenderer, DocRendererProps, IDocument } from "@cyntler/react-doc-viewer";
+import type { PreviewDocument } from "../../lib/preview_format";
 import PreviewModal, { FilePreviewContent } from "../preview_modal";
 import type { AppConfig, File } from "../../lib/model";
 import { configSlice, configStore } from "../../lib/store";
@@ -18,47 +18,29 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
 vi.mock("@tauri-apps/api/webviewWindow", () => ({ getCurrentWebviewWindow: () => ({ listen: mocks.listen }) }));
 vi.mock("../../lib/utils", () => ({
-  getFileType: async (name: string) => name.toLowerCase().split(".").pop(),
   renderFileNameIcon: () => null,
 }));
-vi.mock("../archive_renderer", () => ({
-  default: ({ mainState }: DocRendererProps) => (
-    <div data-testid="archive-renderer" data-has-buffer={String(mainState.currentDocument?.fileData instanceof ArrayBuffer)}>
-      {mainState.currentDocument?.uri}
-    </div>
-  ),
-}));
-vi.mock("@cyntler/react-doc-viewer", async () => {
+vi.mock("../renderers", async () => {
   const { useContext, useEffect } = await import("react");
-  const { PreviewErrorContext } = await import("../preview_error");
-  const { archivePreviewType } = await import("../preview_file_loader");
   const { FilePreviewContext } = await import("../preview_pdf_question");
-  return { VideoRenderer: { fileTypes: ["video/mp4"] }, default: function DocumentViewer({
-    documents, config, pluginRenderers,
-  }: {
-    documents: IDocument[];
-    config: { header: { disableHeader: boolean } };
-    pluginRenderers: DocRenderer[];
+  return { PreviewLoading: () => null, default: function Viewer({ document, onFailure }: {
+    document: PreviewDocument; onFailure: () => void;
   }) {
-    const onFailure = useContext(PreviewErrorContext);
     const ask = useContext(FilePreviewContext)?.ask;
-    useEffect(() => { mocks.loads(documents); }, [documents]);
-    const document = documents[0];
-    const fileType = document?.fileType;
-    const Archive = fileType && archivePreviewType(fileType)
-      ? pluginRenderers.find((renderer) => renderer.fileTypes.includes(fileType))
-      : undefined;
-    if (Archive) return <Archive mainState={{ currentDocument: document, documents, currentFileNo: 0, language: "en" }} />;
-    return <div data-testid="document-viewer" data-header-hidden={config.header.disableHeader}>
-      {documents.map((doc) => doc.uri).join(",")}
-      <button onClick={onFailure}>模拟渲染失败</button>
-      {ask && <button onClick={() => void ask({ text: "选中的段落", startPage: 3, endPage: 4 }, documents[0])}>模拟选中提问</button>}
+    useEffect(() => { mocks.loads([document]); }, [document]);
+    if (document.fileType === "zip") return <div data-testid="archive-renderer"
+      data-has-buffer={String(document.fileData instanceof ArrayBuffer)}>{document.uri}</div>;
+    return <div data-testid="document-viewer">
+      {document.uri}
+      <button onClick={() => onFailure()}>模拟渲染失败</button>
+      {ask && <button onClick={() => void ask({ text: "选中的段落", startPage: 3, endPage: 4 }, document)}>模拟选中提问</button>}
     </div>;
   } };
 });
 beforeEach(() => {
   mocks.invoke.mockResolvedValue(undefined);
   mocks.listen.mockResolvedValue(vi.fn());
+  vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("Network unavailable")));
 });
 afterEach(() => { cleanup(); setPreviewMode(); vi.resetAllMocks(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
@@ -77,15 +59,19 @@ it("passes the PDF excerpt and its source to Agents before closing a modal", asy
   });
 });
 
-it("removes the empty document header for a single inline PDF and keeps navigation for multiple PDFs", async () => {
+it("navigates between multiple files without loading unselected documents", async () => {
   const files = [
     { url: "blob:one", display_name: "第一份.pdf" } as File,
     { url: "blob:two", display_name: "第二份.pdf" } as File,
   ];
   const view = render(<PreviewModal open files={files.slice(0, 1)} />);
-  expect(await screen.findByTestId("document-viewer")).toHaveAttribute("data-header-hidden", "true");
+  await screen.findByText("blob:one");
+  expect(screen.queryByRole("button", { name: "下一个文件" })).not.toBeInTheDocument();
   view.rerender(<PreviewModal open files={files} />);
-  expect(await screen.findByText("blob:one,blob:two")).toHaveAttribute("data-header-hidden", "false");
+  expect(mocks.loads).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole("button", { name: "下一个文件" }));
+  expect(await screen.findByText("blob:two")).toBeInTheDocument();
+  expect(screen.queryByText("blob:one")).not.toBeInTheDocument();
 });
 
 it("opens a separate window only when requested from the embedded preview", async () => {
@@ -111,6 +97,7 @@ it("keeps a document loaded when a parent supplies a fresh close callback", asyn
 });
 
 it("keeps a Canvas preview in the dialog and closes its child webview on unmount", async () => {
+  setPreviewMode("canvas");
   let finish!: () => void;
   const pending = new Promise<void>((resolve) => { finish = resolve; });
   mocks.invoke.mockImplementation((command) => command === "open_embedded_file_preview" ? pending : Promise.resolve());
@@ -146,6 +133,7 @@ it("expands and restores the same Canvas preview within the app window", async (
 });
 
 it("cleans up a Canvas preview when its webview opens after the dialog unmounts", async () => {
+  setPreviewMode("canvas");
   let finish!: () => void;
   const pending = new Promise<void>((resolve) => { finish = resolve; });
   mocks.invoke.mockImplementation((command) => command === "open_embedded_file_preview" ? pending : Promise.resolve());
@@ -167,7 +155,7 @@ it("keeps sidebar file previews local even when Canvas is preferred or rendering
   expect(screen.queryByRole("button", { name: "Canvas 预览" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "模拟渲染失败" }));
   expect(await screen.findByText("文件预览失败")).toBeInTheDocument();
-  expect(mocks.invoke).not.toHaveBeenCalled();
+  expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("read_canvas_preview_file", { fileId: 57 });
 });
 
 it("opens a cited file in the ordinary modal with its preview mode controls", async () => {
@@ -188,7 +176,7 @@ it("opens a cited file in the ordinary modal with its preview mode controls", as
 });
 
 it("opens PDFs directly and offers the original file if both preview modes fail", async () => {
-  mocks.invoke.mockRejectedValueOnce(new Error("Canvas unavailable"));
+  mocks.invoke.mockRejectedValueOnce("Cannot read bytes").mockRejectedValueOnce(new Error("Canvas unavailable"));
   const files = [{ id: 52, url: "https://example.test/fallback.pdf", display_name: "课程.pdf" } as File];
   render(<PreviewModal open files={files} />);
   expect(await screen.findByText(files[0].url)).toBeInTheDocument();
@@ -197,16 +185,21 @@ it("opens PDFs directly and offers the original file if both preview modes fail"
   fireEvent.click(screen.getByRole("button", { name: "模拟渲染失败" }));
   expect(await screen.findByText("文件预览失败")).toBeInTheDocument();
   expect(mocks.invoke).toHaveBeenCalledWith("open_embedded_file_preview", expect.objectContaining({ fileId: 52 }));
-  expect(screen.getByRole("link", { name: "下载原文件" })).toHaveAttribute("href", files[0].url);
+  expect(screen.getByRole("button", { name: "下载原文件" })).toBeEnabled();
 });
 
 it("tries local Office conversion when Canvas reports a failure", async () => {
-  mocks.invoke.mockRejectedValueOnce(new Error("Canvas unavailable")).mockRejectedValueOnce(new Error("Converter unavailable"));
+  setPreviewMode("canvas");
+  const bytes = new ArrayBuffer(10);
+  mocks.invoke.mockImplementation(async command => {
+    if (command === "read_canvas_preview_file") return bytes;
+    if (command !== "close_embedded_file_preview") throw new Error("Unavailable");
+  });
   const file = { id: 53, url: "https://example.test/fallback.doc", display_name: "课程.doc" } as File;
   render(<PreviewModal open files={[file]} />);
   expect(await screen.findByText("文件预览失败")).toBeInTheDocument();
-  expect(mocks.invoke).toHaveBeenCalledWith("convert_pptx_to_pdf", { file });
-  expect(screen.getByRole("link", { name: "下载原文件" })).toHaveAttribute("href", file.url);
+  expect(mocks.invoke).toHaveBeenCalledWith("convert_preview_office", bytes, expect.anything());
+  expect(screen.getByRole("button", { name: "下载原文件" })).toBeEnabled();
 });
 
 it("starts PPTX in the local viewer without invoking Office conversion or Canvas", async () => {
@@ -219,11 +212,11 @@ it("starts PPTX in the local viewer without invoking Office conversion or Canvas
 
 it("starts converting legacy PPT locally before trying Canvas", async () => {
   const file = { id: 55, url: "https://example.test/slides.ppt", display_name: "课件.ppt" } as File;
-  mocks.invoke.mockRejectedValueOnce(new Error("Converter unavailable")).mockRejectedValueOnce(new Error("Canvas unavailable"));
+  mocks.invoke.mockResolvedValueOnce(new ArrayBuffer(10)).mockRejectedValueOnce(new Error("Converter unavailable"));
   render(<PreviewModal open files={[file]} />);
-  expect(mocks.invoke).toHaveBeenNthCalledWith(1, "convert_pptx_to_pdf", { file });
+  await waitFor(() => expect(mocks.invoke).toHaveBeenNthCalledWith(2, "convert_preview_office", expect.any(ArrayBuffer), expect.anything()));
   await waitFor(() =>
-    expect(mocks.invoke).toHaveBeenNthCalledWith(2, "open_embedded_file_preview", expect.objectContaining({ fileId: 55 })),
+    expect(mocks.invoke).toHaveBeenNthCalledWith(3, "open_embedded_file_preview", expect.objectContaining({ fileId: 55 })),
   );
 });
 
@@ -239,17 +232,17 @@ it.each([["README.md", "md"], ["Dockerfile", "dockerfile"]])(
     });
     mocks.invoke.mockResolvedValueOnce(content);
     const view = render(<PreviewModal open files={[file]} />);
-    expect(await screen.findByText("blob:canvas-text")).toBeInTheDocument();
+    expect(await screen.findByText(file.url)).toBeInTheDocument();
     expect(mocks.invoke).toHaveBeenCalledWith("read_canvas_preview_file", { fileId: 56 });
-    expect(mocks.loads).toHaveBeenCalledWith([{ uri: "blob:canvas-text", fileName: name, fileType }]);
+    expect(mocks.loads).toHaveBeenCalledWith([{ uri: file.url, fileName: name, fileType, fileData: content }]);
     view.unmount();
-    expect(revokeObjectURL).toHaveBeenCalledWith("blob:canvas-text");
+    expect(createObjectURL).not.toHaveBeenCalled();
   },
 );
 
 it.each([
   { name: "资料.zip", type: "application/octet-stream", fileType: "zip" },
-  { name: "Archive", type: "application/zip", fileType: "application/zip" },
+  { name: "Archive", type: "application/zip", fileType: "zip" },
 ])("passes raw archive bytes directly to ArchiveRenderer for Canvas $name", async ({ name, type, fileType }) => {
   const file = { id: 58, url: "https://example.test/files/58/download", display_name: name, "content-type": type } as File;
   const createObjectURL = vi.fn(() => "blob:canvas-archive");
@@ -283,7 +276,7 @@ it.each([
   render(<PreviewModal open files={[file]} />);
 
   expect(await screen.findByRole("alert")).toHaveTextContent(expected);
-  expect(screen.getByRole("link", { name: "下载原文件" })).toHaveAttribute("href", file.url);
+  expect(screen.getByRole("button", { name: "下载原文件" })).toBeEnabled();
   expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("read_canvas_preview_file", { fileId: 59 });
   expect(fetch).not.toHaveBeenCalled();
   expect(screen.queryByTestId("archive-renderer")).not.toBeInTheDocument();
@@ -304,16 +297,16 @@ it.each([
   mocks.invoke.mockResolvedValue(content);
   render(<PreviewModal open files={[file]} />);
 
-  const uri = expected === "txt" ? "blob:canvas-text" : file.url;
+  const uri = file.url;
   expect(await screen.findByText(uri)).toBeInTheDocument();
-  expect(mocks.loads).toHaveBeenCalledWith([{ uri, fileName: name, fileType: expected }]);
+  expect(mocks.loads).toHaveBeenCalledWith([{ uri, fileName: name, fileType: expected, ...(expected === "txt" && { fileData: content }) }]);
   if (sample) {
     expect(mocks.invoke).toHaveBeenNthCalledWith(1, "read_canvas_preview_file", { fileId: 57, sampleOnly: true });
   }
   expect(mocks.invoke).toHaveBeenCalledTimes(Number(sample) + Number(expected === "txt"));
 });
 
-it("uses a synchronized disk copy for built-in preview and releases its URL", async () => {
+it("uses a synchronized disk copy without creating another blob or fetching remotely", async () => {
   setPreviewMode("inline");
   const file = { id: 61, url: "https://example.test/file.pdf", display_name: "课程讲义.pdf" } as File;
   const bytes = Uint8Array.from(new TextEncoder().encode("%PDF-1.7")).buffer;
@@ -333,11 +326,11 @@ it("uses a synchronized disk copy for built-in preview and releases its URL", as
   expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("read_synced_file_preview",
     { file, course: undefined, format: "original", convert: false });
   expect(mocks.loads).toHaveBeenCalledWith([
-    { uri: "blob:local-copy", fileName: file.display_name, fileType: "pdf", fileData: bytes },
+    { uri: file.url, fileName: file.display_name, fileType: "pdf", fileData: bytes },
   ]);
   expect(fetch).not.toHaveBeenCalled();
   view.unmount();
-  expect(revokeObjectURL).toHaveBeenCalledWith("blob:local-copy");
+  expect(revokeObjectURL).not.toHaveBeenCalled();
 });
 
 it.each(["文件已修改", "文件过大"])("falls back to the original preview when the synchronized copy is unavailable (%s)", async (reason) => {

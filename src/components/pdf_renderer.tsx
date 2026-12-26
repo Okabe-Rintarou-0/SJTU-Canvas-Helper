@@ -1,14 +1,5 @@
-﻿import PictureAsPdfRoundedIcon from "@mui/icons-material/PictureAsPdfRounded";
-import type { DocRendererProps } from "@cyntler/react-doc-viewer";
-import ZoomInRoundedIcon from "@mui/icons-material/ZoomInRounded";
-import ZoomOutRoundedIcon from "@mui/icons-material/ZoomOutRounded";
-import {
-    Box,
-    Button,
-    CircularProgress,
-    Stack,
-    Typography,
-} from "@mui/material";
+﻿import type { PreviewRendererProps, PreviewDocument } from "../lib/preview_format";
+import { Box, CircularProgress, Stack, Typography } from "@mui/material";
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import { Document, Page, pdfjs } from "react-pdf";
@@ -19,14 +10,29 @@ import { PreviewErrorContext } from "./preview_error";
 import { FilePreviewContext } from "./preview_pdf_question";
 import PdfSelectionAction from "./pdf_selection_action";
 import RendererShell from "./renderer_shell";
-import { getPdfAnchoredTop, getPdfPageLayout, getPdfPageWindow } from "../lib/pdf_page_window";
+import PagedControls from "./paged_controls";
+import { usePreviewZoom } from "./use_preview_zoom";
+import { useTextHighlights } from "./use_text_highlights";
+import { getPdfAnchoredTop, getPdfPageLayout, getPdfPageWindow, pageAt } from "../lib/pdf_page_window";
 
 pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerSrc;
 
-export default function PdfRenderer(props: DocRendererProps) {
-    const currentDocument = props.mainState.currentDocument;
-    const fileData = currentDocument?.fileData;
-    const uri = currentDocument?.uri;
+// Resolve character maps and standard fonts offline, including CJK PDFs
+// which reference predefined encodings instead of embedding their own map.
+const pdfOptions = {
+    isEvalSupported: false,
+    cMapUrl: new URL("/assets/cmaps/", window.location.href).href,
+    cMapPacked: true,
+    standardFontDataUrl: new URL("/assets/standard_fonts/", window.location.href).href,
+};
+
+function limitCanvasSize(width: number, ratio: number) {
+    const limit = Math.sqrt(12_000_000 / (width * width * ratio));
+    return limit < (window.devicePixelRatio || 1) ? limit : undefined;
+}
+
+export default function PdfRenderer({ document: currentDocument }: PreviewRendererProps) {
+    const { fileData, uri } = currentDocument;
     const [source, setSource] = useState({ fileData, uri, revision: 0 });
 
     // Scope page geometry, pending links, and observers to one loaded document.
@@ -35,13 +41,12 @@ export default function PdfRenderer(props: DocRendererProps) {
         return null;
     }
     const pdfSource = fileData ?? uri;
-    if (!currentDocument || pdfSource === undefined) return null;
 
     return <PdfViewer key={source.revision} currentDocument={currentDocument} fileData={pdfSource} />;
 }
 
 function PdfViewer({ currentDocument, fileData }: {
-    currentDocument: NonNullable<DocRendererProps["mainState"]["currentDocument"]>;
+    currentDocument: PreviewDocument;
     fileData: string | ArrayBuffer;
 }) {
     // Pass loaded data directly so PDF.js does not fetch a blob URL through CSP.
@@ -62,9 +67,12 @@ function PdfViewer({ currentDocument, fileData }: {
     const pagesRef = useRef<HTMLDivElement>(null);
     const [pdf, setPdf] = useState<PDFDocumentProxy | null>(null);
     const [ratios, setRatios] = useState<number[]>([]);
-    const [scale, setScale] = useState(1);
+    const zoom = usePreviewZoom(0.5, 2.5);
+    const { scale } = zoom;
+    const [query, setQuery] = useState("");
+    const highlights = useTextHighlights(containerRef, query, ".react-pdf__Page__textContent");
     const [viewport, setViewport] = useState({ top: 0, height: 0, width: 900 });
-    const width = Math.floor(viewport.width * scale);
+    const width = Math.max(1, Math.floor(viewport.width * scale));
     const layout = useMemo(() => getPdfPageLayout(ratios, width), [ratios, width]);
     const layoutRef = useRef(layout);
     const viewportRef = useRef(viewport);
@@ -74,6 +82,18 @@ function PdfViewer({ currentDocument, fileData }: {
     const programmaticScrollRef = useRef<number | null>(null);
     const range = getPdfPageWindow(layout.offsets, viewport.top, viewport.height);
     const numPages = pdf?.numPages ?? 0;
+    const currentPage = pageAt(layout.offsets, viewport.top + 1) + 1;
+    const position = pdfPreview?.position;
+    const initialPage = useRef(position?.current.page);
+    useLayoutEffect(() => {
+        if (position && ratios.length) position.current.page = currentPage;
+    }, [currentPage, position, ratios.length]);
+    const readPage = useCallback(async (number: number) => {
+        if (!pdf) return "";
+        const page = await pdf.getPage(number);
+        const text = await page.getTextContent();
+        return text.items.map(item => "str" in item ? item.str + (item.hasEOL ? "\n" : "") : "").join("");
+    }, [pdf]);
 
     useEffect(() => {
         if (!pdf) return;
@@ -220,7 +240,7 @@ function PdfViewer({ currentDocument, fileData }: {
         // Keep only the latest valid target, scoped to this keyed document viewer.
         pendingPageRef.current = scrollToPage(pageIndex) ? null : pageIndex;
     }, [scrollToPage]);
-    const requestedPage = pdfPreview?.pageRequest?.page;
+    const requestedPage = pdfPreview?.pageRequest?.page ?? initialPage.current;
     const pageRequestKey = pdfPreview?.pageRequest?.key;
     useLayoutEffect(() => {
         if (requestedPage !== undefined && numPages > 0) jumpToPage({ pageIndex: requestedPage - 1 });
@@ -228,37 +248,13 @@ function PdfViewer({ currentDocument, fileData }: {
 
     return (
         <RendererShell
-            title={currentDocument.fileName ?? "PDF"}
-            subtitle="PDF document"
-            fileType={currentDocument.fileType}
-            icon={<PictureAsPdfRoundedIcon />}
-            headerMode="compact"
-            actions={
-                <Stack direction="row" spacing={1}>
-                    <Button
-                        size="small"
-                        variant="outlined"
-                        startIcon={<ZoomOutRoundedIcon />}
-                        onClick={() => setScale((prev) => Math.max(0.75, Number((prev - 0.1).toFixed(2))))}
-                    >
-                        缩小
-                    </Button>
-                    <Button
-                        size="small"
-                        variant="outlined"
-                        startIcon={<ZoomInRoundedIcon />}
-                        onClick={() => setScale((prev) => Math.min(2.5, Number((prev + 0.1).toFixed(2))))}
-                    >
-                        放大
-                    </Button>
-                </Stack>
-            }
+            toolbar={pdf && <PagedControls page={currentPage} count={numPages} onJump={page => jumpToPage({ pageIndex: page - 1 })}
+                read={readPage} zoom={zoom} onSearch={setQuery} />}
             contentSx={{ p: 0, overflow: "hidden" }}
         >
             <Stack
                 ref={containerRef}
                 data-pdf-scroll
-                spacing={2}
                 sx={{
                     width: "100%",
                     height: "100%",
@@ -266,24 +262,17 @@ function PdfViewer({ currentDocument, fileData }: {
                     overflow: "auto",
                     overflowAnchor: "none",
                     "& > .react-pdf__Document": { flexShrink: 0 },
+                    "& .react-pdf__Page": { boxShadow: 1 },
+                    ...highlights.style,
                     p: 2,
                     bgcolor: "background.default",
                 }}
             >
-                <Stack direction="row" justifyContent="space-between" alignItems="center">
-                    <Typography variant="body2" color="text.secondary">
-                        {numPages > 0 ? `共 ${numPages} 页` : "正在载入 PDF…"}
-                    </Typography>
-                    <Typography variant="body2" color="text.secondary">
-                        缩放 {Math.round(scale * 100)}%
-                    </Typography>
-                </Stack>
-
-                <Typography variant="caption" color="text.secondary" sx={{ flexShrink: 0 }}>
-                    为降低内存占用，仅加载附近页面；⌘F / Ctrl+F 和跨页文本选择仅覆盖已加载页面。
-                </Typography>
                 <Document
+                    externalLinkTarget="_blank"
+                    externalLinkRel="noopener noreferrer"
                     file={pdfFile}
+                    options={pdfOptions}
                     onItemClick={jumpToPage}
                     loading={
                         <Box sx={{ py: 8, display: "grid", placeItems: "center" }}>
@@ -307,7 +296,7 @@ function PdfViewer({ currentDocument, fileData }: {
                         <Box
                             ref={pagesRef}
                             data-pdf-pages
-                            style={{ height: layout.height, minWidth: width }}
+                            style={{ height: layout.height, minHeight: (layout.offsets[layout.offsets.length - 1] ?? 0) + viewport.height - 16, minWidth: width }}
                             sx={{ position: "relative", width: "100%" }}
                         >
                             {layout.offsets.slice(range.start, range.end).map((top, index) => (
@@ -319,6 +308,7 @@ function PdfViewer({ currentDocument, fileData }: {
                                     <Page
                                         pageNumber={range.start + index + 1}
                                         width={width}
+                                        devicePixelRatio={limitCanvasSize(width, ratios[range.start + index])}
                                         renderAnnotationLayer
                                         renderTextLayer
                                     />

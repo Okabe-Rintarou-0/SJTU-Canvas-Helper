@@ -1,37 +1,69 @@
-import type { DocRendererProps, IDocument } from "@cyntler/react-doc-viewer";
-import { invoke } from "@tauri-apps/api/core";
+import { generatedPreviewFile, type PreviewRendererProps } from "../lib/preview_format";
+import { blobBytes, fetchPreviewBytes } from "../lib/preview_bytes";
 import ArticleRoundedIcon from "@mui/icons-material/ArticleRounded";
 import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
-import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import FolderOpenRoundedIcon from "@mui/icons-material/FolderOpenRounded";
 import FolderRoundedIcon from "@mui/icons-material/FolderRounded";
-import { Box, Button, CircularProgress, Divider, List, ListItemButton, Stack, Typography } from "@mui/material";
+import { Box, CircularProgress, Divider, InputBase, List, ListItemButton, Stack, Typography } from "@mui/material";
 import { Archive } from "libarchive.js";
 import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { DownloadCourseContext } from "../lib/download_context";
 import { useAppMessage } from "../lib/message";
 import { LOG_LEVEL_ERROR } from "../lib/model";
-import { configStore } from "../lib/store";
-import { consoleLog, formatSize, renderFileNameIcon, resolveFileType } from "../lib/utils";
+import { consoleLog, formatSize, renderFileNameIcon } from "../lib/utils";
 import { ARCHIVE_ENTRY_LIMIT, readZipDirectory } from "../lib/zip_preview";
 import { PreviewErrorContext } from "./preview_error";
-import {
-  blobBytes,
-  createPreviewBlobUrl,
-  getPreviewBlob,
-  isPreviewText,
-  knownPreviewType,
-  PREVIEW_SAMPLE_BYTES,
-  revokePreviewBlobUrl,
-} from "./preview_file_loader";
+import { FilePreviewContext } from "./preview_pdf_question";
+import { FilePreviewContent } from "./preview_modal";
 import PreviewUnavailable from "./preview_unavailable";
-import { ArchiveSupportedRenderers } from "./renderers";
 
 type EntryReader = { size: number; extract: () => Promise<File> };
 type ArchiveNode = { name: string; path: string; children?: ArchiveNode[]; size?: number };
-type Selection = { path: string; doc: IDocument; bytes: ArrayBuffer };
-type ArchiveInstance = { readers: Map<string, EntryReader>; cache: Map<string, Promise<Selection>>; urls: Set<string> };
+type Selection = { path: string; file: ReturnType<typeof generatedPreviewFile>; bytes: ArrayBuffer };
+type ArchiveInstance = {
+  readers: Map<string, EntryReader>;
+  cache: Map<string, Selection>;
+  extracting: Map<string, Promise<Selection>>;
+  retained: number;
+  signal: AbortSignal;
+};
+
+async function readEntry(opened: ArchiveInstance, path: string, reader: EntryReader) {
+  const cached = opened.cache.get(path);
+  if (cached) {
+    opened.cache.delete(path);
+    opened.cache.set(path, cached);
+    return cached;
+  }
+  const pending = opened.extracting.get(path);
+  if (pending) return pending;
+  const tooLarge = "文件过大（超过 64 MB）";
+  if (reader.size > ARCHIVE_ENTRY_LIMIT) throw new Error(tooLarge);
+  const load = (async () => {
+    const entry = await reader.extract();
+    opened.signal.throwIfAborted();
+    if (entry.size > ARCHIVE_ENTRY_LIMIT) throw new Error(tooLarge);
+    const bytes = await blobBytes(entry);
+    opened.signal.throwIfAborted();
+    const name = path.split("/").pop() || entry.name;
+    const file = generatedPreviewFile(name, "", bytes.byteLength);
+    file.uuid = path;
+    file["content-type"] ||= entry.type;
+    const selected = { path, file, bytes };
+    // Keep recently viewed entries, never every decompressed file in the archive.
+    for (const [key, previous] of opened.cache) {
+      if (opened.retained + bytes.byteLength <= ARCHIVE_ENTRY_LIMIT && opened.cache.size < 32) break;
+      opened.retained -= previous.bytes.byteLength;
+      opened.cache.delete(key);
+    }
+    opened.cache.set(path, selected);
+    opened.retained += bytes.byteLength;
+    return selected;
+  })();
+  opened.extracting.set(path, load);
+  try { return await load; }
+  finally { opened.extracting.delete(path); }
+}
 
 const archiveWorkerUrl = new URL("libarchive.js/dist/worker-bundle.js", import.meta.url).toString();
 
@@ -123,12 +155,10 @@ const ArchiveRow = memo(function ArchiveRow({ node, depth, expanded, selected, f
   );
 });
 
-export default function ArchiveRenderer({ mainState }: DocRendererProps) {
-  const { currentDocument, requestHeaders } = mainState;
-  const uri = currentDocument?.uri;
-  const fileData = currentDocument?.fileData;
-  const archiveName = currentDocument?.fileName;
-  const course = useContext(DownloadCourseContext);
+export default function ArchiveRenderer({ document: currentDocument }: PreviewRendererProps) {
+  const { uri, fileData, fileName: archiveName, fileType } = currentDocument;
+  const { askNested } = useContext(FilePreviewContext) ?? {};
+  const reportFailure = useContext(PreviewErrorContext);
   const [messageApi, contextHolder] = useAppMessage();
   const [tree, setTree] = useState<ArchiveNode[]>([]);
   const [expanded, setExpanded] = useState(() => new Set<string>());
@@ -137,9 +167,8 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
   const [selection, setSelection] = useState<Selection>();
   const [pendingPath, setPendingPath] = useState<string>();
   const [showSpinner, setShowSpinner] = useState(false);
-  const [failedUri, setFailedUri] = useState<string>();
+  const [filter, setFilter] = useState("");
   const [loading, setLoading] = useState(true);
-  const [downloading, setDownloading] = useState(false);
   const [error, setError] = useState<string>();
   const instance = useRef<ArchiveInstance>();
   const activePath = useRef<string>();
@@ -148,7 +177,9 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
   useEffect(() => {
     if (!uri && !(fileData instanceof ArrayBuffer)) return;
     const controller = new AbortController();
-    const opened: ArchiveInstance = { readers: new Map(), cache: new Map(), urls: new Set() };
+    const opened: ArchiveInstance = {
+      readers: new Map(), cache: new Map(), extracting: new Map(), retained: 0, signal: controller.signal,
+    };
     instance.current = opened;
     let archive: Awaited<ReturnType<typeof Archive.open>> | undefined;
     setLoading(true);
@@ -157,26 +188,19 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
     setExpanded(new Set());
     setFocusedPath(undefined);
     setSelection(undefined);
-    setFailedUri(undefined);
+    setFilter("");
     setPendingPath(undefined);
     activePath.current = undefined;
     void (async () => {
       let reading = true;
       try {
-        let blob = fileData instanceof ArrayBuffer ? new Blob([fileData]) : getPreviewBlob(uri);
-        if (!blob) {
-          if (!uri) throw new Error("无法载入压缩包");
-          const response = await fetch(uri, { signal: controller.signal, headers: requestHeaders });
-          if (!response.ok) throw new Error("无法载入压缩包");
-          blob = await response.blob();
-        }
+        const bytes = fileData ?? await fetchPreviewBytes(uri, controller.signal);
         controller.signal.throwIfAborted();
         reading = false;
         let result: ReturnType<typeof buildTree> | undefined;
-        if (/\.zip$/i.test(archiveName ?? "") || currentDocument?.fileType === "zip" ||
-            currentDocument?.fileType === "application/zip" || currentDocument?.fileType === "application/x-zip-compressed") {
+        if (fileType === "zip") {
           try {
-            const entries = readZipDirectory(fileData instanceof ArrayBuffer ? fileData : await blobBytes(blob));
+            const entries = readZipDirectory(bytes);
             result = buildTree(entries.map((entry) => ({ path: entry.path, reader: entry.directory ? undefined : entry })));
           } catch {
             // Use libarchive for ZIP variants the direct index cannot read.
@@ -185,7 +209,7 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
         if (!result) {
           controller.signal.throwIfAborted();
           Archive.init({ workerUrl: archiveWorkerUrl });
-          const workerArchive = await Archive.open(new File([blob], archiveName ?? "archive"));
+          const workerArchive = await Archive.open(new File([bytes], archiveName));
           if (controller.signal.aborted) {
             await workerArchive.close();
             return;
@@ -206,9 +230,11 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
       } catch (failure) {
         if (!controller.signal.aborted) {
           consoleLog(LOG_LEVEL_ERROR, failure);
-          setError(reading
+          const reason = reading
             ? "无法读取压缩包，请下载到本地查看。"
-            : "无法解析压缩包，请确认文件可正常解压。");
+            : "无法解析压缩包，请确认文件可正常解压。";
+          if (reportFailure) reportFailure(reason);
+          else setError(reason);
         }
       } finally {
         if (!controller.signal.aborted) setLoading(false);
@@ -217,10 +243,11 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
     return () => {
       controller.abort();
       instance.current = undefined;
-      opened.urls.forEach(revokePreviewBlobUrl);
+      opened.cache.clear();
+      opened.readers.clear();
       if (archive) void archive.close().catch(() => undefined);
     };
-  }, [uri, fileData, archiveName, currentDocument?.fileType, requestHeaders]);
+  }, [uri, fileData, archiveName, fileType, reportFailure]);
 
   const select = useCallback(async (path: string) => {
     const opened = instance.current;
@@ -232,30 +259,9 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
     setShowSpinner(false);
     setPendingPath(path);
     try {
-      let entry = opened.cache.get(path);
-      if (!entry) {
-        entry = (async () => {
-          if (reader.size > ARCHIVE_ENTRY_LIMIT) throw new Error("文件过大（超过 64 MB）");
-          const file = await reader.extract();
-          const bytes = await blobBytes(file);
-          const extension = resolveFileType(file.name, configStore.getState().config.data?.serve_as_plaintext);
-          const type = knownPreviewType(extension, file.type, ArchiveSupportedRenderers);
-          const fileType = type ?? (isPreviewText(new Uint8Array(bytes, 0, Math.min(bytes.byteLength, PREVIEW_SAMPLE_BYTES))) ? "txt" : extension);
-          const mime = file.type || (fileType === "svg" ? "image/svg+xml" : "");
-          if (instance.current !== opened) throw new DOMException("Archive closed", "AbortError");
-          const uri = createPreviewBlobUrl(new Blob([bytes], { type: mime }));
-          opened.urls.add(uri);
-          return { path, bytes, doc: { uri, fileName: file.name, fileType, fileData: bytes } };
-        })();
-        opened.cache.set(path, entry);
-      }
-      const result = await entry;
-      if (currentRequest()) {
-        setFailedUri(undefined);
-        setSelection(result);
-      }
+      const result = await readEntry(opened, path, reader);
+      if (currentRequest()) setSelection(result);
     } catch (failure) {
-      opened.cache.delete(path);
       if (!currentRequest()) return;
       activePath.current = undefined;
       consoleLog(LOG_LEVEL_ERROR, failure);
@@ -271,22 +277,6 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
     return () => window.clearTimeout(timer);
   }, [pendingPath]);
 
-  const download = useCallback(async () => {
-    if (!selection || downloading) return;
-    setDownloading(true);
-    try {
-      await invoke("save_file_content", {
-        content: Array.from(new Uint8Array(selection.bytes)),
-        fileName: selection.doc.fileName, ...(course ? { course } : {}),
-      });
-      messageApi.success("下载成功", 0.5);
-    } catch (failure) {
-      messageApi.error("下载失败：" + String(failure));
-    } finally {
-      setDownloading(false);
-    }
-  }, [course, downloading, messageApi, selection]);
-
   const toggleExpanded = useCallback((path: string) => {
     setExpanded((previous) => {
       const next = new Set(previous);
@@ -298,15 +288,16 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
 
   const visibleRows = useMemo(() => {
     const rows: { node: ArchiveNode; depth: number }[] = [];
+    const term = filter.trim().toLowerCase();
     const append = (nodes: ArchiveNode[], depth: number) => {
       for (const node of nodes) {
-        rows.push({ node, depth });
-        if (node.children && expanded.has(node.path)) append(node.children, depth + 1);
+        if (!term || (!node.children && node.path.toLowerCase().includes(term))) rows.push({ node, depth: term ? 0 : depth });
+        if (node.children && (term || expanded.has(node.path))) append(node.children, depth + 1);
       }
     };
     append(tree, 0);
     return rows;
-  }, [tree, expanded]);
+  }, [tree, expanded, filter]);
   const handleTreeKeys = (event: KeyboardEvent) => {
     const items = [...event.currentTarget.querySelectorAll<HTMLElement>("[role=treeitem]")];
     const index = items.indexOf(event.target as HTMLElement);
@@ -333,57 +324,35 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
     items[next]?.focus();
   };
 
-  const selectedDoc = selection?.doc;
-  const fileType = selectedDoc?.fileType;
-  const Renderer = useMemo(() => {
-    if (!fileType) return undefined;
-    return ArchiveSupportedRenderers
-      .filter((renderer) => renderer.fileTypes.includes(fileType))
-      .reduce<typeof ArchiveSupportedRenderers[number] | undefined>(
-        (best, renderer) => !best || renderer.weight > best.weight ? renderer : best, undefined);
-  }, [fileType]);
-  const previewFailed = useCallback(() => setFailedUri(selectedDoc?.uri), [selectedDoc?.uri]);
-  const viewer = useMemo(() => {
-    if (!selectedDoc) return undefined;
-    if (!Renderer || failedUri === selectedDoc.uri) {
-      return (
-        <PreviewUnavailable
-          document={selectedDoc}
-          fileName={selectedDoc.fileName ?? ""}
-          failed={failedUri === selectedDoc.uri}
-          onDownload={() => void download()}
-          downloading={downloading}
-        />
-      );
-    }
-    return (
-      <PreviewErrorContext.Provider value={previewFailed}>
-        <Renderer mainState={{ ...mainState, documents: [selectedDoc], currentFileNo: 0, currentDocument: selectedDoc }} />
-      </PreviewErrorContext.Provider>
-    );
-  }, [Renderer, download, downloading, failedUri, mainState, previewFailed, selectedDoc]);
   const tabPath = visibleRows.some(({ node }) => node.path === focusedPath) ? focusedPath : visibleRows[0]?.node.path;
 
-  if (!currentDocument) return null;
   if (loading) return <Box sx={{ flex: 1, display: "grid", placeItems: "center" }}><CircularProgress aria-label="正在解析压缩包" /></Box>;
   if (error) return <PreviewUnavailable document={currentDocument} fileName={archiveName ?? ""} error={error} failed />;
 
   return (
+    <Box sx={{ containerType: "inline-size", height: "100%", minHeight: 0, width: "100%" }}>
     <Box sx={{
       display: "grid", width: "100%", height: "100%", minHeight: 0,
-      gridTemplateColumns: { xs: "minmax(0, 1fr)", sm: `min(${paneWidth === undefined ? "clamp(166px, 23%, 260px)" : paneWidth + "px"}, 65%) 6px minmax(0, 1fr)` },
-      gridTemplateRows: { xs: "minmax(104px, 34%) minmax(0, 1fr)", sm: "minmax(0, 1fr)" },
-      "& [data-preview-surface]": { border: 0, borderRadius: 0 },
+      gridTemplateColumns: "min(" + (paneWidth === undefined ? "clamp(166px, 23%, 260px)" : paneWidth + "px") + ", 65%) 6px minmax(0, 1fr)",
+      gridTemplateRows: "minmax(0, 1fr)",
+      "@container (max-width: 580px)": {
+        gridTemplateColumns: "minmax(0, 1fr)", gridTemplateRows: "minmax(104px, 34%) minmax(0, 1fr)",
+        "& > [role=separator]": { display: "none" },
+      },
     }}>
       {contextHolder}
       <Stack sx={{ minHeight: 0, minWidth: 0, bgcolor: "background.default" }}>
         <Stack direction="row" alignItems="center" sx={{ px: 1.5, py: 0.5, minHeight: 40, flexShrink: 0 }}>
-          <Typography variant="caption" color="text.secondary" fontWeight={700}>压缩包目录</Typography>
+          <InputBase placeholder="搜索压缩包目录" inputProps={{ "aria-label": "搜索压缩包目录" }}
+            value={filter} onChange={event => setFilter(event.target.value)}
+            onKeyDown={event => { if (event.key === "Escape" && filter) { event.stopPropagation(); setFilter(""); } }}
+            sx={{ fontSize: 13, width: "100%" }} />
         </Stack>
         <Divider />
         {tree.length ? (
           <Box sx={{ flex: 1, minHeight: 0, overflow: "auto", p: 0.75 }}>
             <List disablePadding role="tree" aria-label="压缩包目录" onKeyDown={handleTreeKeys}>
+              {!visibleRows.length && <Typography variant="caption" sx={{ px: 1 }}>未找到文件</Typography>}
               {visibleRows.map(({ node, depth }) => (
                 <ArchiveRow key={node.path + (node.children ? "/" : "")} node={node} depth={depth}
                   expanded={expanded.has(node.path)} selected={(pendingPath ?? selection?.path) === node.path}
@@ -407,35 +376,21 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
           setPaneWidth(Math.max(144, width + (event.key === "ArrowLeft" ? -16 : 16)));
         }}
         sx={{
-          display: { xs: "none", sm: "block" }, cursor: "col-resize", touchAction: "none",
+          cursor: "col-resize", touchAction: "none",
           bgcolor: "background.paper", borderLeft: 1, borderColor: "divider",
           transition: "background-color 120ms ease",
           "&:hover": { bgcolor: "action.hover" },
           "&:focus-visible": { bgcolor: "action.selected", outline: "none" },
         }} />
       <Stack sx={{ minHeight: 0, minWidth: 0, bgcolor: "background.paper" }}>
-        <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ px: 1.5, py: 0.5, gap: 1, minHeight: 40, flexShrink: 0 }}>
-          <Stack direction="row" alignItems="center" spacing={0.75} sx={{ minWidth: 0, flex: 1 }}>
-            {selectedDoc?.fileName && renderFileNameIcon(selectedDoc.fileName, 16)}
-            <Typography variant="subtitle2" noWrap title={selectedDoc?.fileName} sx={{ minWidth: 0 }}>
-              {selectedDoc?.fileName ?? "文件预览"}
-            </Typography>
-            {selection && (
-              <Typography variant="caption" color="text.secondary" sx={{ flexShrink: 0 }}>
-                {formatSize(selection.bytes.byteLength)}
-              </Typography>
-            )}
-          </Stack>
-          {selection && <Button size="small" startIcon={<DownloadRoundedIcon />} disabled={downloading || Boolean(pendingPath)} onClick={() => void download()}>下载文件</Button>}
-        </Stack>
-        <Divider />
         <Box sx={{ flex: 1, minHeight: 0, position: "relative", display: "flex", flexDirection: "column", overflow: "hidden" }}>
           <Box sx={{
             flex: 1, minHeight: 0, display: "flex", flexDirection: "column", overflow: "auto",
             opacity: pendingPath && showSpinner ? 0.55 : 1,
             transition: "opacity 150ms ease",
           }}>
-            {viewer ?? (
+            {selection ? <FilePreviewContent key={selection.path} files={[selection.file]} sourceBytes={selection.bytes}
+              onAskAboutPdf={askNested} /> : (
               <Stack spacing={1.25} sx={{ flex: 1, alignItems: "center", justifyContent: "center", p: 2 }}>
                 <ArticleRoundedIcon sx={{ fontSize: 36, color: "text.secondary" }} />
                 <Typography variant="body2" color="text.secondary">选择文件以预览</Typography>
@@ -451,6 +406,7 @@ export default function ArchiveRenderer({ mainState }: DocRendererProps) {
           </Stack>}
         </Box>
       </Stack>
+    </Box>
     </Box>
   );
 }

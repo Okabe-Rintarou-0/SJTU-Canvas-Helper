@@ -164,8 +164,8 @@ pub struct LlmApiKeyEntry {
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FilePreviewMode {
-    #[default]
     Canvas,
+    #[default]
     Inline,
 }
 
@@ -337,11 +337,11 @@ mod onboarding_tests {
     }
 
     #[test]
-    fn file_preview_mode_preserves_existing_behavior_and_round_trips() {
+    fn file_preview_mode_defaults_to_inline_and_round_trips() {
         use super::FilePreviewMode;
         let mut config: AppConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(config.file_preview_mode, FilePreviewMode::Canvas);
-        assert_eq!(AppConfig::default().file_preview_mode, FilePreviewMode::Canvas);
+        assert_eq!(config.file_preview_mode, FilePreviewMode::Inline);
+        assert_eq!(AppConfig::default().file_preview_mode, FilePreviewMode::Inline);
         for (mode, value) in [(FilePreviewMode::Inline, "inline"), (FilePreviewMode::Canvas, "canvas")] {
             config.file_preview_mode = mode;
             let saved = serde_json::to_value(&config).unwrap();

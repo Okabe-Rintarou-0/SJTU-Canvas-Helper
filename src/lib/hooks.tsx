@@ -1,16 +1,12 @@
 import { usePageActivity } from "./page_activity";
 /* eslint react-refresh/only-export-components: "off" -- These hooks also provide dialog content. */
-import { PaneCourse } from "./split_context";
+import { PaneCourse, PaneSurface } from "./split_context";
 import { invoke } from "@tauri-apps/api/core";
 import { currentTerm, isTeachingCourse } from "./course_terms";
 import {
-  CSSProperties,
-  MutableRefObject,
   Suspense,
   lazy,
-  Dispatch,
   ReactNode,
-  SetStateAction,
   useCallback,
   useContext,
   useEffect,
@@ -39,7 +35,7 @@ import {
 import { ConfigDispatch, ConfigState, courseSlice } from "./store";
 import { consoleLog, moduleItem2File } from "./utils";
 
-import type { SyncedPreviewSource } from "../components/preview_modal";
+import { samePreviewFile } from "./preview_format";
 
 const PreviewModal = lazy(() => import("../components/preview_modal"));
 const LoginAlertModal = lazy(() => import("../components/login_alert_modal").then(({ LoginAlertModal }) => ({ default: LoginAlertModal })));
@@ -47,166 +43,59 @@ const LoginAlertModal = lazy(() => import("../components/login_alert_modal").the
 const EMPTY_ARRAY: never[] = [];
 const EMPTY_FILES: File[] = [];
 
-export function usePreview(
-  footer?: ReactNode,
-  bodyStyle?: CSSProperties,
-  monitorBlankKey = true,
-  getSyncedSource?: (file: File) => SyncedPreviewSource | undefined,
-) {
-  const entries = useRef<Entry[]>([]);
-  const setEntries = useCallback<Dispatch<SetStateAction<Entry[]>>>((next) => {
-    entries.current = typeof next === "function" ? next(entries.current) : next;
+type PreviewSelection = { file: File; group?: File[] };
+
+export function usePreview({ course, footer }: {
+  course?: Course;
+  footer?: (file: File) => ReactNode;
+} = {}) {
+  const [selection, setSelection] = useState<PreviewSelection>();
+  const pane = useContext(PaneSurface);
+  const hovered = useRef<PreviewSelection>();
+  const onLeaveEntry = useCallback(() => { hovered.current = undefined; }, []);
+  const onHoverEntry = useCallback((entry: Entry, group?: File[]) => {
+    hovered.current = !selection && isFile(entry) ? { file: entry, group } : undefined;
+  }, [selection]);
+  const setPreviewEntry = useCallback((file?: File, group?: File[]) => {
+    hovered.current = undefined;
+    setSelection(file && { file, group });
   }, []);
-  const [previewEntry, setPreviewEntry] = useState<Entry | undefined>(
-    undefined
-  );
-  const hoveredEntry = useRef<EntryType>(undefined);
-
-  const onHoverEntry = useCallback((entry: Entry) => {
-    if (!previewEntry) {
-      hoveredEntry.current = entry;
-    }
-  }, [previewEntry]);
-
-  const onLeaveEntry = useCallback(() => {
-    if (!previewEntry) {
-      hoveredEntry.current = undefined;
-    }
-  }, [previewEntry]);
-
-  const previewer = useMemo(
-    () => (
-      <Previewer
-        previewEntry={previewEntry}
-        setPreviewEntry={setPreviewEntry}
-        hoveredEntry={hoveredEntry}
-        entries={entries}
-        footer={footer}
-        bodyStyle={bodyStyle}
-        monitorBlankKey={monitorBlankKey}
-        getSyncedSource={getSyncedSource}
-      />
-    ),
-    [bodyStyle, footer, monitorBlankKey, previewEntry, getSyncedSource]
-  );
-
-  return {
-    previewer,
-    previewEntry,
-    onHoverEntry,
-    onLeaveEntry,
-    setPreviewEntry,
-    setEntries,
-  };
-}
-
-type EntryType = Entry | undefined;
-
-function Previewer({
-  previewEntry,
-  setPreviewEntry,
-  hoveredEntry,
-  entries,
-  footer,
-  bodyStyle,
-  monitorBlankKey,
-  getSyncedSource,
-}: {
-  previewEntry: EntryType;
-  setPreviewEntry: Dispatch<SetStateAction<EntryType>>;
-  hoveredEntry: MutableRefObject<EntryType>;
-  entries: MutableRefObject<Entry[]>;
-  footer?: ReactNode;
-  bodyStyle?: CSSProperties;
-  monitorBlankKey: boolean;
-  getSyncedSource?: (file: File) => SyncedPreviewSource | undefined;
-}) {
-  const previewEntryRef = useRef<EntryType>(previewEntry);
-  const monitorBlankKeyRef = useRef(monitorBlankKey);
 
   useEffect(() => {
-    previewEntryRef.current = previewEntry;
-  }, [previewEntry]);
-
-  useEffect(() => {
-    monitorBlankKeyRef.current = monitorBlankKey;
-  }, [monitorBlankKey]);
-
-  useEffect(() => {
-    const handleKeyDownEvent = (ev: KeyboardEvent) => {
-      const currentPreviewEntry = previewEntryRef.current;
-      const currentHoveredEntry = hoveredEntry.current;
-
-      if (!monitorBlankKeyRef.current || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) {
-        return;
-      }
-      const target = ev.target as HTMLElement;
-      if (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable || target.closest('[role="tree"], [role="separator"], [aria-label="预览方式"]')) {
-        return;
-      }
-      if (ev.key === " " && !ev.repeat) {
-        if (currentPreviewEntry && target.closest("button, a")?.closest('[role="dialog"]')) return;
-        ev.stopPropagation();
-        ev.preventDefault();
-        if (currentHoveredEntry && !currentPreviewEntry) {
-          hoveredEntry.current = undefined;
-          setPreviewEntry(currentHoveredEntry);
-        } else if (currentPreviewEntry) {
-          setPreviewEntry(undefined);
-        }
-        return;
-      }
-      if (currentPreviewEntry && !ev.repeat && (ev.key === "ArrowRight" || ev.key === "ArrowLeft")) {
-        ev.stopPropagation();
-        ev.preventDefault();
-        const list = entries.current;
-        const index = list.findIndex((entry) => entry.id === currentPreviewEntry.id);
-        if (index >= 0) {
-          const step = ev.key === "ArrowRight" ? 1 : -1;
-          hoveredEntry.current = undefined;
-          setPreviewEntry(list[(index + step + list.length) % list.length]);
-        }
-      }
+    if (selection) return;
+    const quickLook = (event: KeyboardEvent) => {
+      if (pane && event.target instanceof Element && event.target !== document.body && !pane.contains(event.target)) return;
+      if (event.key !== " " || !hovered.current || event.defaultPrevented || event.repeat || event.isComposing ||
+          event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      const target = event.target;
+      if (target instanceof HTMLElement && (target.isContentEditable || target.closest(
+        'input,textarea,select,button,a,video,audio,[data-preview-root],[role="button"],[role="tree"],[role="slider"],[role="separator"],[role="combobox"]'
+      ))) return;
+      event.preventDefault();
+      setPreviewEntry(hovered.current.file, hovered.current.group);
     };
-
-    document.body.addEventListener("keydown", handleKeyDownEvent, true);
+    document.addEventListener("keydown", quickLook);
+    window.addEventListener("blur", onLeaveEntry);
     return () => {
-      document.body.removeEventListener("keydown", handleKeyDownEvent, true);
+      document.removeEventListener("keydown", quickLook);
+      window.removeEventListener("blur", onLeaveEntry);
     };
-  }, [entries, hoveredEntry, setPreviewEntry]);
+  }, [selection, setPreviewEntry, onLeaveEntry, pane]);
 
-  const currentFile = useMemo(() => {
-    if (previewEntry && isFile(previewEntry)) {
-      return previewEntry as File;
-    }
-    return undefined;
-  }, [previewEntry]);
-
-  const previewFiles = useMemo(() => {
-    return currentFile ? [currentFile] : [];
-  }, [currentFile]);
-
-  const handleCancelPreview = useCallback(() => {
-    setPreviewEntry(undefined);
-  }, [setPreviewEntry]);
-
-  const syncedSource = useMemo(() => currentFile && getSyncedSource?.(currentFile), [currentFile, getSyncedSource]);
-  const shouldOpen = previewEntry !== undefined && currentFile !== undefined;
-  return (
+  const file = selection?.file;
+  const group = selection?.group;
+  const index = group && file ? group.findIndex(item => samePreviewFile(item, file)) : -1;
+  const navigation = group && group.length > 1 && index >= 0 ? {
+    items: group, index, count: group.length,
+    step: (step: number) => setPreviewEntry(group[(index + step + group.length) % group.length], group),
+  } : undefined;
+  const previewer = file && (
     <Suspense fallback={null}>
-      {shouldOpen && (
-        <PreviewModal
-          open={shouldOpen}
-          files={previewFiles}
-          syncedSource={syncedSource}
-          footer={footer}
-          bodyStyle={bodyStyle}
-          title={currentFile.display_name}
-          handleCancelPreview={handleCancelPreview}
-        />
-      )}
+      <PreviewModal open files={[file]} navigation={navigation} syncedSource={{ course }} footer={footer?.(file)}
+        handleCancelPreview={() => setPreviewEntry()} />
     </Suspense>
   );
+  return { previewer, previewEntry: file, onHoverEntry, onLeaveEntry, setPreviewEntry };
 }
 
 export { useQRCode } from "./use_qrcode";

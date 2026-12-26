@@ -1,21 +1,23 @@
+import CourseDirectory from "../components/course_directory";
 import { downloadCourseContext } from "../lib/downloads";
 import { DownloadCourseContext } from "../lib/download_context";
 import PageTaskLists from "../components/page_task_lists";
 import { enqueueTask } from "../lib/task_runtime";
 import { useLegacyTasks } from "../lib/task_hooks";
 import { invoke } from "@tauri-apps/api/core";
-import ArticleRoundedIcon from "@mui/icons-material/ArticleRounded";
-import CheckCircleOutlineRoundedIcon from "@mui/icons-material/CheckCircleOutlineRounded";
 import CloudDownloadRoundedIcon from "@mui/icons-material/CloudDownloadRounded";
 import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
 import OpenInNewRoundedIcon from "@mui/icons-material/OpenInNewRounded";
-import PreviewRoundedIcon from "@mui/icons-material/PreviewRounded";
+import VisibilityOutlinedIcon from "@mui/icons-material/VisibilityOutlined";
 import RateReviewRoundedIcon from "@mui/icons-material/RateReviewRounded";
 import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
 import WarningAmberRoundedIcon from "@mui/icons-material/WarningAmberRounded";
 import {
   Alert,
   Autocomplete,
+  ButtonBase,
+  Tab,
+  Tabs,
   Box,
   Button,
   Card,
@@ -41,9 +43,8 @@ import {
   Typography,
 } from "@mui/material";
 import { html, pinyin } from "pinyin-pro";
-import { ReactNode, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
-import ClosableAlert from "../components/closable_alert";
 import CommentPanel from "../components/comment_panel";
 import CourseFileSelector from "../components/course_file_selector";
 import CourseSelect from "../components/course_select";
@@ -52,7 +53,6 @@ import GradeStatisticChart from "../components/grade_statistic";
 import BasicLayout from "../components/layout";
 import { WorkspaceHero } from "../components/workspace_hero";
 import { getConfig, saveConfig } from "../lib/config";
-import { SUBMISSION_PAGE_HINT_ALERT_KEY } from "../lib/constants";
 import { useAppMessage } from "../lib/message";
 import {
   useBaseURL,
@@ -129,10 +129,10 @@ function SubmissionGrade({
       placeholder="成绩"
       onChange={(event) => setValue(event.target.value)}
       onKeyDown={(event) => {
-        if (event.key !== "Enter") {
+        if (event.key !== "Enter" || event.nativeEvent.isComposing || event.repeat) {
           return;
         }
-        onSubmit((event.currentTarget as HTMLInputElement).value);
+        onSubmit(value);
       }}
     />
   );
@@ -154,14 +154,12 @@ export default function SubmissionsPage() {
   const [selectedAttachments, setSelectedAttachments] = useState<Attachment[]>(
     []
   );
-  const [statistic, setStatistic] = useState<GradeStatistic | undefined>();
   const [keywords, setKeywords] = useState<string[]>([]);
   const [attachmentToComment, setAttachmentToComment] = useState(-1);
   const [expandedRowKeys, setExpandedRowKeys] = useState<number[]>([]);
-  const [previewFooter, setPreviewFooter] = useState<ReactNode>(undefined);
-  const [commentingWhilePreviewing, setCommentingWhilePreviewing] =
-    useState(false);
-  const [notSubmitStudents, setNotSubmitStudents] = useState<User[]>([]);
+  const [reviewTab, setReviewTab] = useState("files");
+  const [submittedIds, setSubmittedIds] = useState<Set<number>>();
+  const [onlyUngraded, setOnlyUngraded] = useState(false);
   const [boundFiles, setBoundFiles] = useState<File[]>([]);
   const [page, setPage] = useState(0);
   const [rowsPerPage, setRowsPerPage] = useState(20);
@@ -193,36 +191,16 @@ export default function SubmissionsPage() {
         attachment.late = submission.late;
         attachment.comments = submission.submission_comments;
       });
-    setAttachments([...attachments]);
+    setAttachments(current => current === attachments ? [...attachments] : current);
   };
 
-  const shouldMonitor = !previewFooter || !commentingWhilePreviewing;
-  const {
-    previewEntry,
-    previewer,
-    onHoverEntry,
-    onLeaveEntry,
-    setPreviewEntry,
-    setEntries,
-  } = usePreview(
-    previewFooter,
-    undefined,
-    shouldMonitor
-  );
-
-  useEffect(() => {
-    if (!previewEntry) {
-      setPreviewFooter(undefined);
-      return;
-    }
-    const previewedAttachment = attachments.find(
-      (attachment) => attachment.id === previewEntry.id
-    );
-    if (!previewedAttachment || !selectedAssignment) {
-      return;
-    }
-    setPreviewFooter(
-      <Stack spacing={2} sx={{ mt: 1.5 }}>
+  const selectedCourse = courses.data.find(course => course.id === selectedCourseId);
+  const comments = usePreview({ course: selectedCourse });
+  const renderPreviewFooter = (file: File) => {
+    const previewedAttachment = attachments.find(attachment => attachment.id === file.id);
+    if (!previewedAttachment || !selectedAssignment) return null;
+    return (
+      <Stack key={previewedAttachment.id} spacing={2} sx={{ mt: 1.5 }}>
         <Stack
           direction={{ xs: "column", sm: "row" }}
           spacing={1.25}
@@ -242,8 +220,7 @@ export default function SubmissionsPage() {
         <CommentPanel
           me={me.data}
           onRefresh={refreshSubmission}
-          onFocus={() => setCommentingWhilePreviewing(true)}
-          onBlur={() => setCommentingWhilePreviewing(false)}
+          onPreviewEntry={comments.setPreviewEntry}
           attachment={previewedAttachment}
           assignmentId={selectedAssignment.id}
           courseId={selectedCourseId}
@@ -252,23 +229,15 @@ export default function SubmissionsPage() {
         />
       </Stack>
     );
-  }, [previewEntry, attachments, selectedAssignment, readonlyGrade, me.data]);
+  };
+  const { previewer, onHoverEntry, onLeaveEntry, setPreviewEntry } =
+    usePreview({ course: selectedCourse, footer: renderPreviewFooter });
 
-  useEffect(() => {
-    setEntries(attachments.map(attachmentToFile));
-  }, [attachments, setEntries]);
-
-  useEffect(() => {
-    if (attachments.length > 0) {
-      setNotSubmitStudents(getNotSubmitStudents());
-    } else {
-      setNotSubmitStudents([]);
-    }
-  }, [attachments, usersMap]);
+  const notSubmitStudents = submittedIds ? users.filter(user => !submittedIds.has(user.id) && user.name !== "测验学生") : [];
 
   useEffect(() => {
     setPage(0);
-  }, [selectedAssignment?.id, keywords, attachments.length]);
+  }, [selectedAssignment?.id, keywords, attachments.length, onlyUngraded]);
 
   const gatherGrades = (items: Attachment[]): [number[], number] => {
     const grades: number[] = [];
@@ -287,10 +256,10 @@ export default function SubmissionsPage() {
     return [grades, visitSet.size];
   };
 
-  const updateGradeStatistic = (items: Attachment[]) => {
-    const [grades, total] = gatherGrades(items);
-    setStatistic({ grades, total } as GradeStatistic);
-  };
+  const statistic = useMemo<GradeStatistic>(() => {
+    const [grades, total] = gatherGrades(attachments);
+    return { grades, total };
+  }, [attachments]);
 
   const handleGrade = async (grade: string, attachment: Attachment) => {
     try {
@@ -300,11 +269,7 @@ export default function SubmissionsPage() {
         studentId: attachment.user_id,
         grade,
       });
-      attachments
-        .filter((item) => item.user_id === attachment.user_id)
-        .forEach((item) => (item.grade = grade));
-      setAttachments([...attachments]);
-      updateGradeStatistic(attachments);
+      setAttachments(current => current.map(item => attachments.includes(item) && item.user_id === attachment.user_id ? { ...item, grade } : item));
       messageApi.success("打分成功", 0.5);
     } catch (error) {
       consoleLog(LOG_LEVEL_ERROR, error);
@@ -351,9 +316,11 @@ export default function SubmissionsPage() {
         courseId,
         assignmentId,
       })) as Submission[];
+      setSubmittedIds(new Set(submissions.filter(item => item.submitted_at || item.attachments?.length ||
+        item.workflow_state === "submitted" || item.workflow_state === "pending_review").map(item => item.user_id)));
       const nextAttachments: Attachment[] = [];
       submissions.forEach((submission) => {
-        const thisAttachments = submission.attachments;
+        const thisAttachments = submission.attachments ?? [];
         thisAttachments.forEach((attachment) => {
           attachment.user = usersMap.get(submission.user_id)?.name;
           attachment.user_id = submission.user_id;
@@ -366,7 +333,6 @@ export default function SubmissionsPage() {
         nextAttachments.push(...thisAttachments);
       });
       setAttachments(nextAttachments);
-      updateGradeStatistic(nextAttachments);
     } catch (error) {
       messageApi.error(error as string);
     }
@@ -391,8 +357,11 @@ export default function SubmissionsPage() {
     setOperating(true);
     if (courses.data.find((course) => course.id === courseId)) {
       setAttachments([]);
+      setSubmittedIds(undefined);
+      setAssignments([]);
+      setUsers([]);
+      setKeywords([]);
       setSelectedAttachments([]);
-      setStatistic(undefined);
       setSelectedAssignment(undefined);
       setSelectedCourseId(courseId);
       setExpandedRowKeys([]);
@@ -410,7 +379,11 @@ export default function SubmissionsPage() {
 
   const handleAssignmentSelect = async (assignmentId: number) => {
     setOperating(true);
-    setStatistic(undefined);
+    setReviewTab("files");
+    setSubmittedIds(undefined);
+    setAttachments([]);
+    setKeywords([]);
+    setOnlyUngraded(false);
     setSelectedAttachments([]);
     setExpandedRowKeys([]);
     setAttachmentToComment(-1);
@@ -419,32 +392,21 @@ export default function SubmissionsPage() {
       setSelectedAssignment(assignment);
       await handleGetSubmissions(selectedCourseId, assignmentId);
     }
-    const config = await getConfig(true);
-    if (assignmentId in config.course_assignment_file_bindings) {
-      setBoundFiles(config.course_assignment_file_bindings[assignmentId]);
-    } else {
+    try {
+      const config = await getConfig(true);
+      setBoundFiles(config.course_assignment_file_bindings?.[assignmentId] ?? []);
+    } catch (error) {
       setBoundFiles([]);
+      messageApi.error(String(error));
+    } finally {
+      setOperating(false);
     }
-    setOperating(false);
   };
 
   const handleDownloadSelectedAttachments = () => {
     selectedAttachments.forEach((attachment) => {
       void handleDownloadAttachment(attachment);
     });
-  };
-
-  const getNotSubmitStudents = () => {
-    const notSubmitStudentsMap = new Map<number, User>();
-    usersMap.forEach((user) => {
-      notSubmitStudentsMap.set(user.id, user);
-    });
-    attachments.forEach((attachment) => {
-      if (attachment.user_id != null) notSubmitStudentsMap.delete(attachment.user_id);
-    });
-    return [...notSubmitStudentsMap.values()].filter(
-      (student) => student.name !== "测验学生"
-    );
   };
 
   const getAssignmentChipProps = (assignment: Assignment) => {
@@ -469,17 +431,23 @@ export default function SubmissionsPage() {
     if (selectedAssignment) {
       config.course_assignment_file_bindings[selectedAssignment.id] = files;
       await saveConfig(config);
+      setBoundFiles(files);
     }
   };
 
   const visibleAttachments = attachments.filter((attachment) =>
-    shouldShow(attachment)
+    shouldShow(attachment) && (!onlyUngraded || !attachment.grade?.trim())
   );
 
+  const previewFiles = visibleAttachments.map(attachmentToFile);
   const paginatedAttachments = useMemo(() => {
     const start = page * rowsPerPage;
     return visibleAttachments.slice(start, start + rowsPerPage);
   }, [page, rowsPerPage, visibleAttachments]);
+
+  useEffect(() => {
+    setPage(current => Math.min(current, Math.max(0, Math.ceil(visibleAttachments.length / rowsPerPage) - 1)));
+  }, [visibleAttachments.length, rowsPerPage]);
 
   const selectedAttachmentIds = useMemo(
     () => new Set(selectedAttachments.map((attachment) => attachment.id)),
@@ -499,33 +467,20 @@ export default function SubmissionsPage() {
     return fc.includes(input) || input.includes(optionName);
   };
 
-  const selectedCourse = courses.data.find(
-    (course) => course.id === selectedCourseId
-  );
+
+  const selectedVisible = visibleAttachments.filter(item => selectedAttachmentIds.has(item.id)).length;
+  const queue = [...assignments].sort((a,b) => (b.needs_grading_count ?? 0) - (a.needs_grading_count ?? 0));
 
   return (
     <BasicLayout>
       {contextHolder}
-      <DownloadCourseContext.Provider value={selectedCourse ? downloadCourseContext(selectedCourse) : undefined}>{previewer}</DownloadCourseContext.Provider>
+      <DownloadCourseContext.Provider value={selectedCourse ? downloadCourseContext(selectedCourse) : undefined}>{previewer}{comments.previewer}</DownloadCourseContext.Provider>
       <Stack spacing={3}>
-        <ClosableAlert
-          message="使用指南"
-          alertType="info"
-          configKey={SUBMISSION_PAGE_HINT_ALERT_KEY}
-          description={
-            <div>
-              <p>可以绑定课程参考文件，预览时方便对照答案或评分标准。</p>
-              <p>填写分数后按回车即可提交成绩。</p>
-              <p>鼠标移到文件链接上后按空格，或点击“预览”，可以快速打开提交文件。</p>
-            </div>
-          }
-        />
-
         <WorkspaceHero
+          onBackToCourses={selectedCourse ? () => setSelectedCourseId(-1) : undefined}
           chipLabel="提交批改"
           chipIcon={<CloudDownloadRoundedIcon />}
           title="作业批改"
-          description="集中查看提交文件、批量下载、快速打分和管理评论。"
           aside={
             <Box
               sx={{
@@ -541,41 +496,30 @@ export default function SubmissionsPage() {
               />
             </Box>
           }
-          stats={[
-            {
-              label: "提交文件",
-              value: attachments.length,
-              icon: <ArticleRoundedIcon />,
-            },
-            {
-              label: "已选文件",
-              value: selectedAttachments.length,
-              icon: <CheckCircleOutlineRoundedIcon />,
-            },
-            {
-              label: "未交学生",
-              value: notSubmitStudents.length,
-              icon: <WarningAmberRoundedIcon />,
-            },
-            {
-              label: "下载任务",
-              value: downloadTasks.length,
-              icon: <CloudDownloadRoundedIcon />,
-            },
-          ]}
-          footer={
-            <Stack spacing={1.5}>
-              <Box
-                sx={{
-                  display: "grid",
-                  gap: 2,
-                  gridTemplateColumns: {
-                    xs: "minmax(0, 1fr)",
-                    lg: "minmax(0, 1.2fr) minmax(260px, 0.9fr)",
-                  },
-                }}
-              >
-                <FormControl fullWidth>
+        />
+
+        {!selectedCourse && !!courses.data.length && <CourseDirectory courses={courses.data} onSelect={setSelectedCourseId} />}
+        {!selectedCourse && !courses.isLoading && !courses.data.length &&
+          <Alert severity="info">当前没有可批改的课程，需要教师或助教权限。</Alert>}
+        {selectedCourse && !selectedAssignment && <Stack gap={0.5}>
+          <Typography variant="subtitle2" color="text.secondary" mb={1}>选择作业 · 待批改数量优先</Typography>
+          {queue.map(assignment => {
+            const status = getAssignmentChipProps(assignment);
+            return <ButtonBase key={assignment.id} disabled={operating} onClick={() => void handleAssignmentSelect(assignment.id)}
+              sx={{ justifyContent: "space-between", textAlign: "left", gap: 2, px: 1, py: 2, borderTop: 1,
+                borderColor: "divider", "&:hover, &:focus-visible": { bgcolor: "action.hover" } }}>
+              <Typography fontWeight={600} sx={{ overflowWrap: "anywhere" }}>{assignment.name}</Typography>
+              <Typography variant="body2" flexShrink={0} color={status.color === "warning" ? "warning.main" : "text.secondary"}>{status.label}</Typography>
+            </ButtonBase>;
+          })}
+          {!queue.length && <Typography color="text.secondary">{operating ? "正在读取作业…" : "本课程暂无作业"}</Typography>}
+        </Stack>}
+        {selectedCourse && selectedAssignment && <>
+          <Stack gap={1.5}>
+            <Stack direction="row" gap={1.5} alignItems="center" flexWrap="wrap">
+              <Button size="small" color="inherit" disabled={operating} onClick={() => setSelectedAssignment(undefined)}>全部作业</Button>
+              <Box sx={{ flex:"1 1 280px", minWidth:0 }}>
+                <FormControl size="small" fullWidth>
                   <InputLabel id="assignment-select-label">选择作业</InputLabel>
                   <Select
                     labelId="assignment-select-label"
@@ -586,7 +530,7 @@ export default function SubmissionsPage() {
                       void handleAssignmentSelect(Number(event.target.value))
                     }
                   >
-                    {assignments.map((assignment) => {
+                    {queue.map((assignment) => {
                       const chip = getAssignmentChipProps(assignment);
                       return (
                         <MenuItem key={assignment.id} value={assignment.id}>
@@ -616,32 +560,7 @@ export default function SubmissionsPage() {
                   </Select>
                 </FormControl>
 
-                <Autocomplete
-                  multiple
-                  options={users.map((user) => user.name)}
-                  value={keywords}
-                  onChange={(_, value) => setKeywords(value)}
-                  filterOptions={(options, state) =>
-                    options.filter((option) =>
-                      filterSelectorOptions(option, state.inputValue)
-                    )
-                  }
-                  renderInput={(params) => (
-                    <TextField
-                      {...params}
-                      label="筛选学生"
-                      placeholder="按姓名或拼音首字母筛选"
-                    />
-                  )}
-                />
               </Box>
-
-              <Stack direction={{ xs: "column", md: "row" }} spacing={1.5}>
-                {selectedCourse ? (
-                  <Chip label={selectedCourse.name} color="primary" variant="outlined" />
-                ) : (
-                  <Chip label="请选择课程" variant="outlined" />
-                )}
                 {selectedAssignment?.points_possible != null &&
                 selectedAssignment.points_possible > 0 ? (
                   <Chip
@@ -653,46 +572,34 @@ export default function SubmissionsPage() {
                   variant="outlined"
                   startIcon={<RefreshRoundedIcon />}
                   disabled={!selectedAssignment || operating}
-                  onClick={() =>
-                    selectedAssignment
-                      ? void handleGetSubmissions(
-                          selectedCourseId,
-                          selectedAssignment.id
-                        )
-                      : undefined
-                  }
-                >
+                  onClick={async () => {
+                    setOperating(true);
+                    setSelectedAttachments([]);
+                    try { await handleGetSubmissions(selectedCourseId, selectedAssignment.id); }
+                    finally { setOperating(false); }
+                  }}>
                   刷新提交
                 </Button>
-              </Stack>
             </Stack>
-          }
-        />
-
-        {selectedCourseId > 0 && selectedAssignment ? (
-          <Card sx={surfaceCardSx}>
-            <CardContent sx={{ p: { xs: 2.5, md: 3 } }}>
-              <Stack spacing={2}>
-                <Typography variant="h6" sx={{ fontWeight: 800 }}>
-                  参考文件绑定
-                </Typography>
+            <Tabs value={reviewTab} onChange={(_, value) => setReviewTab(value)} variant="scrollable" aria-label="批改工具">
+              <Tab value="files" label={"提交文件 · " + attachments.length} />
+              <Tab value="missing" label={"未提交 · " + notSubmitStudents.length} />
+              <Tab value="reference" label="参考文件" />
+              <Tab value="scores" label="成绩分布" />
+            </Tabs>
+          </Stack>
+          {operating ? <Typography color="text.secondary">正在更新提交…</Typography> : reviewTab === "reference" ? (
+            <Box>
                 <CourseFileSelector
+                  course={selectedCourse}
                   courseId={selectedCourseId}
                   onSelectFiles={bindCourseAssignmentFiles}
                   initialFiles={boundFiles}
                 />
-              </Stack>
-            </CardContent>
-          </Card>
-        ) : null}
-
-        {notSubmitStudents.length > 0 ? (
-          <Card sx={surfaceCardSx}>
-            <CardContent sx={{ p: { xs: 2.5, md: 3 } }}>
-              <Stack spacing={1.5}>
-                <Typography variant="h6" sx={{ fontWeight: 800 }}>
-                  未提交学生
-                </Typography>
+            </Box>
+          ) : reviewTab === "missing" ? (
+            !submittedIds ? <Alert severity="warning">未能读取提交记录，请刷新后重试。</Alert> :
+            !notSubmitStudents.length ? <Typography color="text.secondary">没有未提交的学生</Typography> :
                 <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
                   {notSubmitStudents.map((student) => (
                     <Tooltip
@@ -713,59 +620,61 @@ export default function SubmissionsPage() {
                     </Tooltip>
                   ))}
                 </Stack>
+          ) : reviewTab === "scores" ? (
+            statistic?.total ? <GradeStatisticChart statistic={statistic} /> : <Typography color="text.secondary">暂无文件评分数据</Typography>
+          ) : <Stack spacing={2}>
+              <Stack direction="row" alignItems="center" gap={1} flexWrap="wrap">
+                <Autocomplete size="small" sx={{ flex: "1 1 270px", maxWidth: 430 }}
+                  multiple
+                  options={users.map((user) => user.name)}
+                  value={keywords}
+                  onChange={(_, value) => setKeywords(value)}
+                  filterOptions={(options, state) =>
+                    options.filter((option) =>
+                      filterSelectorOptions(option, state.inputValue)
+                    )
+                  }
+                  renderInput={(params) => (
+                    <TextField
+                      {...params}
+                      label="筛选学生"
+                      placeholder="按姓名或拼音首字母筛选"
+                    />
+                  )}
+                />
+                <Button size="small" aria-pressed={onlyUngraded} variant={onlyUngraded ? "contained" : "text"}
+                  onClick={() => setOnlyUngraded(!onlyUngraded)}>只看未评分</Button>
+                <Typography variant="caption" color="text.secondary" sx={{ mr: "auto" }}>悬停文件按空格预览 · 输入分数后回车保存</Typography>
+                {selectedAttachments.length > 0 && <Button size="small" onClick={() => setSelectedAttachments([])}>清空选择</Button>}
+                <Button size="small" variant="contained" startIcon={<DownloadRoundedIcon />} disabled={!selectedAttachments.length}
+                  onClick={handleDownloadSelectedAttachments}>下载所选 · {selectedAttachments.length}</Button>
               </Stack>
-            </CardContent>
-          </Card>
-        ) : attachments.length === 0 ? (
-          <Alert severity="info" sx={{ borderRadius: "18px" }}>
-            当前还没有任何提交。
-          </Alert>
-        ) : null}
-
-        {statistic ? (
-          <Card sx={surfaceCardSx}>
-            <CardContent sx={{ p: { xs: 2.5, md: 3 } }}>
-              <Stack spacing={2}>
-                <Typography variant="h6" sx={{ fontWeight: 800 }}>
-                  成绩分布
-                </Typography>
-                <GradeStatisticChart statistic={statistic} />
-              </Stack>
-            </CardContent>
-          </Card>
-        ) : null}
-
-        <Card sx={surfaceCardSx}>
-          <CardContent sx={{ p: { xs: 2.5, md: 3 } }}>
-            <Stack spacing={3}>
+              {selectedAttachments.length > selectedVisible && <Typography variant="caption" color="text.secondary">
+                已选文件中有 {selectedAttachments.length - selectedVisible} 份不在当前筛选结果内
+              </Typography>}
               {visibleAttachments.length > 0 ? (
                 <>
                   <Box
                     sx={{
-                      borderRadius: "8px",
-                      border: "1px solid",
-                      borderColor: "divider",
+                      maxHeight: "calc(100dvh - 360px)", minHeight: 180,
                       overflow: "auto",
                     }}
                   >
-                    <Table stickyHeader>
+                    <Table stickyHeader size="small">
                       <TableHead>
                         <TableRow>
                           <TableCell padding="checkbox">
                             <Checkbox
-                              checked={
-                                visibleAttachments.length > 0 &&
-                                selectedAttachments.length === visibleAttachments.length
-                              }
-                              indeterminate={
-                                selectedAttachments.length > 0 &&
-                                selectedAttachments.length < visibleAttachments.length
-                              }
-                              onChange={(event) =>
-                                setSelectedAttachments(
-                                  event.target.checked ? visibleAttachments : []
-                                )
-                              }
+                              inputProps={{ "aria-label": "选择当前筛选结果" }}
+                              checked={selectedVisible === visibleAttachments.length}
+                              indeterminate={selectedVisible > 0 && selectedVisible < visibleAttachments.length}
+                              onChange={(_, checked) => {
+                                const visibleIds = new Set(visibleAttachments.map(item => item.id));
+                                setSelectedAttachments(previous => [
+                                  ...previous.filter(item => !visibleIds.has(item.id)),
+                                  ...(checked ? visibleAttachments : []),
+                                ]);
+                              }}
                             />
                           </TableCell>
                           <TableCell>学生</TableCell>
@@ -828,7 +737,7 @@ export default function SubmissionsPage() {
                                       rel="noreferrer"
                                       underline="hover"
                                       onMouseEnter={() =>
-                                        onHoverEntry(attachmentToFile(attachment))
+                                        onHoverEntry(attachmentToFile(attachment), previewFiles)
                                       }
                                       onMouseLeave={onLeaveEntry}
                                     >
@@ -868,10 +777,10 @@ export default function SubmissionsPage() {
                                       <IconButton
                                         size="small"
                                         onClick={() =>
-                                          setPreviewEntry(attachmentToFile(attachment))
+                                          setPreviewEntry(attachmentToFile(attachment), previewFiles)
                                         }
                                       >
-                                        <PreviewRoundedIcon fontSize="small" />
+                                        <VisibilityOutlinedIcon fontSize="small" />
                                       </IconButton>
                                     </Tooltip>
                                     <Tooltip title="评论">
@@ -912,8 +821,9 @@ export default function SubmissionsPage() {
                                           <CommentPanel
                                             me={me.data}
                                             onRefresh={refreshSubmission}
-                                            onHoverEntry={onHoverEntry}
-                                            onLeaveEntry={onLeaveEntry}
+                                            onHoverEntry={comments.onHoverEntry}
+                                            onLeaveEntry={comments.onLeaveEntry}
+                                            onPreviewEntry={comments.setPreviewEntry}
                                             attachment={attachment}
                                             assignmentId={selectedAssignment.id}
                                             courseId={selectedCourseId}
@@ -949,31 +859,12 @@ export default function SubmissionsPage() {
                       `${from}-${to} / ${count}`
                     }
                   />
-
-                  <Stack direction={{ xs: "column", sm: "row" }} spacing={1.5}>
-                    <Button
-                      variant="contained"
-                      startIcon={<DownloadRoundedIcon />}
-                      disabled={operating || selectedAttachments.length === 0}
-                      onClick={handleDownloadSelectedAttachments}
-                    >
-                      下载所选
-                    </Button>
-                    <Chip
-                      icon={<ArticleRoundedIcon />}
-                      label={`当前筛选结果 ${visibleAttachments.length} 份`}
-                      variant="outlined"
-                    />
-                  </Stack>
                 </>
-              ) : (
-                <Alert severity="info" sx={{ borderRadius: "18px" }}>
-                  选择课程与作业后，这里会展示提交文件列表。
-                </Alert>
-              )}
-            </Stack>
-          </CardContent>
-        </Card>
+              ) : <Typography color="text.secondary" align="center" py={5}>
+                {!submittedIds ? "无法读取提交，请刷新后重试" : attachments.length ? "没有匹配的提交文件" : "此作业没有提交附件"}
+              </Typography>}
+            </Stack>}
+        </>}
 
         <PageTaskLists>
           <Card sx={surfaceCardSx}>

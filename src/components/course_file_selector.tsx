@@ -14,17 +14,18 @@ import { alpha, useTheme } from "@mui/material/styles";
 import { useEffect, useState } from "react";
 
 import { usePreview } from "../lib/hooks";
-import { File } from "../lib/model";
+import { Course, File } from "../lib/model";
 import CourseFileSelectModal from "./course_file_select_modal";
 
 interface CourseFileSelectorProps {
   courseId: number;
+  course?: Course;
   initialFiles: File[];
   onSelectFiles?: (files: File[]) => void;
 }
 
 function CourseFileSelector({
-  courseId,
+  courseId, course,
   initialFiles,
   onSelectFiles,
 }: CourseFileSelectorProps) {
@@ -32,7 +33,7 @@ function CourseFileSelector({
   const [showModal, setShowModal] = useState(false);
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const { previewer, onHoverEntry, onLeaveEntry, setPreviewEntry } =
-    usePreview();
+    usePreview({ course });
 
   const handleSelect = (files: File[]) => {
     setSelectedFiles(files);
@@ -152,9 +153,9 @@ function CourseFileSelector({
                           <Button
                             variant="text"
                             size="small"
-                            onMouseEnter={() => onHoverEntry(file)}
+                            onMouseEnter={() => onHoverEntry(file, selectedFiles)}
                             onMouseLeave={onLeaveEntry}
-                            onClick={() => setPreviewEntry(file)}
+                            onClick={() => setPreviewEntry(file, selectedFiles)}
                           >
                             预览
                           </Button>
@@ -193,7 +194,7 @@ function CourseFileSelector({
       </Card>
 
       <CourseFileSelectModal
-        courseId={courseId}
+        courseId={courseId} course={course}
         open={showModal}
         onCancel={() => setShowModal(false)}
         onOk={handleSelect}

@@ -145,21 +145,21 @@ it("defaults to the original video UI and persists both choices from appearance 
   await waitFor(() => expect(mocks.saveConfig).toHaveBeenLastCalledWith(expect.objectContaining({ video_workspace_v2: false })));
 });
 
-it("defaults to Canvas previews and persists both preview modes", async () => {
+it("defaults to inline previews and persists both preview modes", async () => {
   await openSettings();
   section("界面偏好");
-  expect(screen.getByRole("combobox", { name: "文件预览方式" })).toHaveTextContent("支持的类型使用 Canvas");
+  expect(screen.getByRole("combobox", { name: "文件预览方式" })).toHaveTextContent("使用内置预览");
   fireEvent.mouseDown(screen.getByRole("combobox", { name: "文件预览方式" }));
-  fireEvent.click(await screen.findByRole("option", { name: "全部内联预览" }));
+  fireEvent.click(await screen.findByRole("option", { name: "支持的类型使用 Canvas" }));
   expect(mocks.saveConfig).not.toHaveBeenCalled();
   section("账号与连接");
   save();
-  await waitFor(() => expect(mocks.saveConfig).toHaveBeenLastCalledWith(expect.objectContaining({ file_preview_mode: "inline" })));
+  await waitFor(() => expect(mocks.saveConfig).toHaveBeenLastCalledWith(expect.objectContaining({ file_preview_mode: "canvas" })));
   section("界面偏好");
   fireEvent.mouseDown(screen.getByRole("combobox", { name: "文件预览方式" }));
-  fireEvent.click(await screen.findByRole("option", { name: "支持的类型使用 Canvas" }));
+  fireEvent.click(await screen.findByRole("option", { name: "使用内置预览" }));
   save();
-  await waitFor(() => expect(mocks.saveConfig).toHaveBeenLastCalledWith(expect.objectContaining({ file_preview_mode: "canvas" })));
+  await waitFor(() => expect(mocks.saveConfig).toHaveBeenLastCalledWith(expect.objectContaining({ file_preview_mode: "inline" })));
 });
 
 it("previews the current release without changing the upgrade baseline or saving drafts", async () => {

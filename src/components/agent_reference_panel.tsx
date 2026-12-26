@@ -20,12 +20,13 @@ const fillWindow = { height: "100%" };
 
 export type ReferenceWindow = { key: string; reference: CanvasResourceReference; seekRequest?: string };
 
-function ReferencedFile({ source, course, pageRequest, onAskAboutPdf }: {
+function ReferencedFile({ source, course, pageRequest, onAskAboutPdf, active }: {
+  active: boolean;
   source: NonNullable<PdfExcerptReference["file"]>; course?: Course; pageRequest?: FilePageRequest; onAskAboutPdf: AskAboutPdf;
 }) {
   const result = useReferencedFile(source.fileId, source.courseId ?? undefined, source.moduleItem);
   const files = useMemo(() => result?.data ? [result.data] : [], [result?.data]);
-  const syncedSource = useMemo(() => course ? { course, format: "original" as const } : undefined, [course]);
+  const syncedSource = useMemo(() => ({ course }), [course]);
   if (result?.error) return <Alert severity="error">无法打开文件。{result.error}</Alert>;
   const loading = <Stack spacing={1} alignItems="center" justifyContent="center" sx={{ height: "100%" }}>
     <CircularProgress size={22} aria-label="正在读取文件" />
@@ -36,7 +37,7 @@ function ReferencedFile({ source, course, pageRequest, onAskAboutPdf }: {
     <CircularProgress size={22} aria-label="正在加载文件预览" />
     <Typography variant="body2" color="text.secondary">正在加载预览组件…</Typography>
   </Stack>}>
-    <FilePreviewContent files={files} bodyStyle={fillWindow} pdfSource={source} pageRequest={pageRequest} syncedSource={syncedSource}
+    <FilePreviewContent active={active} files={files} bodyStyle={fillWindow} pdfSource={source} pageRequest={pageRequest} syncedSource={syncedSource}
       referenceLoadMs={result?.elapsedMs}
       onAskAboutPdf={onAskAboutPdf} />
   </Suspense>;
@@ -200,8 +201,8 @@ export default function AgentReferencePanel({ windows, activeKey, visible, onSel
             {excerpt.text}
           </Typography>
         </Box>}
-        <Box sx={{ flex: 1, minHeight: 0, overflow: "auto", overscrollBehaviorY: "contain", p: 1.5 }}>
-          {fileSource && <ReferencedFile source={fileSource} course={fileSource.courseId === null ? undefined : courseById.get(fileSource.courseId)}
+        <Box sx={{ flex: 1, minHeight: 0, overflow: "auto", overscrollBehaviorY: "contain", p: fileSource ? 0 : 1.5 }}>
+          {fileSource && <ReferencedFile active={visible && key === activeKey} source={fileSource} course={fileSource.courseId === null ? undefined : courseById.get(fileSource.courseId)}
             pageRequest={pageRequest} onAskAboutPdf={onAskAboutPdf} />}
           {reference.kind === "assignment" && <ReferencedAssignment {...reference} />}
           {reference.kind === "video" && <ReferencedVideo reference={reference} seekRequest={seekRequest}

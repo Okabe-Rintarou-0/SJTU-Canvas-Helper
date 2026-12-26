@@ -2,7 +2,6 @@ import { StrictMode, useEffect, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
 import type { DocumentProps, PageProps } from "react-pdf";
-import type { IMainState } from "@cyntler/react-doc-viewer/dist/cjs/store/mainStateReducer";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "../../test/test-utils";
 import PdfRenderer from "../pdf_renderer";
 import { FilePreviewContext } from "../preview_pdf_question";
@@ -37,16 +36,14 @@ vi.mock("react-pdf", () => ({
 function createPdf(count = 200): PDFDocumentProxy {
   return {
     numPages: count,
-    getPage: vi.fn(async () => ({
+    getPage: vi.fn(async (number: number) => ({
+      getTextContent: async () => ({ items: [{ str: "第" + number + "页的文字" }] }),
       getViewport: () => ({ width: 100, height: 100 }),
     })),
   } as unknown as PDFDocumentProxy;
 }
-function mainState(fileData = "data:application/pdf;base64,JVBERg=="): IMainState {
-  return {
-    currentFileNo: 0, documents: [], language: "en",
-    currentDocument: { uri: "test.pdf", fileName: "test.pdf", fileType: "pdf", fileData },
-  };
+function pdfDocument(uri = "test.pdf") {
+  return { uri, fileName: "test.pdf", fileType: "pdf" };
 }
 let frames: Map<number, FrameRequestCallback>;
 let nextFrame: number;
@@ -115,7 +112,7 @@ describe("PdfRenderer core state transitions", () => {
     const ask = vi.fn().mockResolvedValue(true);
     render(<FilePreviewContext.Provider value={{ ask }}>
       <p>预览外的文字</p>
-      <PdfRenderer mainState={mainState()} />
+      <PdfRenderer document={pdfDocument()} />
     </FilePreviewContext.Provider>);
     const first = (await screen.findByText("页面 1 的文字")).firstChild!;
     const second = (await screen.findByText("页面 2 的文字")).lastChild!;
@@ -142,9 +139,9 @@ describe("PdfRenderer core state transitions", () => {
   });
 
   it("jumps to the cited page on load and again when a citation is reopened", async () => {
-    const state = mainState();
+    const state = pdfDocument();
     const viewer = (key: string) => <FilePreviewContext.Provider value={{ pageRequest: { page: 99, key } }}>
-      <PdfRenderer mainState={state} />
+      <PdfRenderer document={state} />
     </FilePreviewContext.Provider>;
     const view = render(viewer("first"));
     await waitFor(() => expect(renderedPages()).toContain(99));
@@ -158,8 +155,17 @@ describe("PdfRenderer core state transitions", () => {
     expect(renderedPages()).toContain(99);
   });
 
+  it("finds text outside the mounted window without rendering all the pages", async () => {
+    render(<PdfRenderer document={pdfDocument()} />);
+    await screen.findByText("页面 1 的文字");
+    fireEvent.click(screen.getByRole("button", { name: "搜索" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "在文件中搜索" }), { target: { value: "第175页" } });
+    expect(await screen.findByText("页面 175 的文字")).toBeInTheDocument();
+    expect(renderedPages().length).toBeLessThan(10);
+  });
+
   it("renders only nearby pages in a long document without reducing page quality", async () => {
-    render(<PdfRenderer mainState={mainState()} />);
+    render(<PdfRenderer document={pdfDocument()} />);
     await waitFor(() => expect(renderedPages().length).toBeGreaterThan(0));
     expect(renderedPages()).toEqual([1, 2]);
     expect(pdfMock.pages[pdfMock.pages.length - 1]).toMatchObject({ width: 768, renderTextLayer: true, renderAnnotationLayer: true });
@@ -170,7 +176,7 @@ describe("PdfRenderer core state transitions", () => {
   });
 
   it("replaces distant pages, coalesces scroll work, and supports internal page links", async () => {
-    render(<PdfRenderer mainState={mainState()} />);
+    render(<PdfRenderer document={pdfDocument()} />);
     await waitFor(() => expect(renderedPages()).toEqual([1, 2]));
     const root = scrollRoot();
     root.scrollTop = 56 + 100 * 788;
@@ -188,13 +194,13 @@ describe("PdfRenderer core state transitions", () => {
   it("does not accumulate observers/listeners/frames across StrictMode, document switches and unmount", async () => {
     const add = vi.spyOn(window, "addEventListener");
     const remove = vi.spyOn(window, "removeEventListener");
-    const view = render(<StrictMode><PdfRenderer mainState={mainState()} /></StrictMode>);
+    const view = render(<StrictMode><PdfRenderer document={pdfDocument()} /></StrictMode>);
     await waitFor(() => expect(renderedPages()).toEqual([1, 2]));
     const oldRoot = scrollRoot();
     const pendingObserver = observers[observers.length - 1];
     fireEvent.scroll(oldRoot);
     expect(frames.size).toBe(1);
-    view.rerender(<StrictMode><PdfRenderer mainState={mainState("data:application/pdf;base64,UERG")}/></StrictMode>);
+    view.rerender(<StrictMode><PdfRenderer document={pdfDocument("data:application/pdf;base64,UERG")}/></StrictMode>);
     await waitFor(() => expect(renderedPages()).toEqual([1, 2]));
     view.unmount();
     expect(frames.size).toBe(0);
@@ -219,7 +225,7 @@ describe("PdfRenderer core state transitions", () => {
       if (pageNumber === 17) return new Promise((resolve) => { resolveMiddle = resolve; });
       return { getViewport: () => ({ width: 100, height: 100 }) } as unknown as PDFPageProxy;
     });
-    render(<PdfRenderer mainState={mainState()} />);
+    render(<PdfRenderer document={pdfDocument()} />);
     await waitFor(() => expect(pdfMock.current!.getPage).toHaveBeenCalledTimes(17));
     const root = scrollRoot();
     clampScrollToGeometry(root);
@@ -254,7 +260,7 @@ describe("PdfRenderer core state transitions", () => {
   });
 
   it("preserves the current logical page and within-page position on zoom and resize", async () => {
-    render(<PdfRenderer mainState={mainState()} />);
+    render(<PdfRenderer document={pdfDocument()} />);
     await waitFor(() => expect(pdfMock.current!.getPage).toHaveBeenCalledTimes(200));
     const root = scrollRoot();
     clampScrollToGeometry(root);
@@ -270,7 +276,7 @@ describe("PdfRenderer core state transitions", () => {
     expect(root.scrollTop).toBeCloseTo(56 + 30 * 1084 + 1064 / 4);
     expect(renderedPages()).toContain(31);
     expect(getComputedStyle(root).overflowAnchor).toBe("none");
-    expect(screen.getByText(/⌘F.*Ctrl\+F.*已加载页面/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "搜索" })).toBeEnabled();
   });
 
   it("does not let an old pending link navigate a replacement document", async () => {
@@ -281,11 +287,11 @@ describe("PdfRenderer core state transitions", () => {
       return { getViewport: () => ({ width: 100, height: 100 }) } as unknown as PDFPageProxy;
     });
     pdfMock.current = oldPdf;
-    const view = render(<PdfRenderer mainState={mainState()} />);
+    const view = render(<PdfRenderer document={pdfDocument()} />);
     await waitFor(() => expect(renderedPages()).toEqual([1]));
     act(() => pdfMock.documents[0].onItemClick?.({ pageIndex: 198, pageNumber: 199 }));
     pdfMock.current = createPdf(200);
-    view.rerender(<PdfRenderer mainState={mainState("data:application/pdf;base64,UERG")} />);
+    view.rerender(<PdfRenderer document={pdfDocument("data:application/pdf;base64,UERG")} />);
     await waitFor(() => expect(renderedPages()).toEqual([1, 2]));
     await act(async () => { resolveOld({ getViewport: () => ({ width: 100, height: 100 }) } as unknown as PDFPageProxy); });
     expect(oldPdf.getPage).toHaveBeenCalledTimes(2);

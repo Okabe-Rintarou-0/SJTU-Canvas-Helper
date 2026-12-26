@@ -1,6 +1,4 @@
 import { describe, expect, it, vi } from "vitest";
-import { encode } from "js-base64";
-import type { IMainState } from "@cyntler/react-doc-viewer/dist/cjs/store/mainStateReducer";
 import CodeRenderer from "../code_renderer";
 import { fireEvent, render, screen, waitFor } from "../../test/test-utils";
 
@@ -8,51 +6,22 @@ const pyCode = `print("hello world")
 for i in range(10):
     print(i)`;
 
-const pyFileData = `data:text/plain;base64,${encode(pyCode)}`;
+const pyFileData = new TextEncoder().encode(pyCode).buffer;
 
 const largeLines = Array.from({ length: 5500 }, (_, i) => `line ${i + 1}`);
 const largeCode = largeLines.join("\n");
-const largeFileData = `data:text/plain;base64,${encode(largeCode)}`;
-
-function createMainState(overrides?: Partial<IMainState>): IMainState {
-  return {
-    currentFileNo: 0,
-    documents: [],
-    language: "en" as const,
-    ...overrides,
-  };
-}
+const largeFileData = new TextEncoder().encode(largeCode).buffer;
 
 describe("CodeRenderer", () => {
-  it("returns null when no currentDocument", () => {
-    const { container } = render(
-      <CodeRenderer mainState={createMainState({ currentDocument: undefined })} />
-    );
-    expect(container.innerHTML).toBe("");
-  });
-
-  it("returns null when fileData is undefined", () => {
+  it("renders code content from binary fileData with syntax highlighting", async () => {
     const { container } = render(
       <CodeRenderer
-        mainState={createMainState({
-          currentDocument: { uri: "blob:test", fileName: "test.py", fileType: "py" },
-        })}
-      />
-    );
-    expect(container.innerHTML).toBe("");
-  });
-
-  it("renders code content from base64 fileData with syntax highlighting", async () => {
-    const { container } = render(
-      <CodeRenderer
-        mainState={createMainState({
-          currentDocument: {
+        document={{
             uri: "blob:test",
             fileName: "test.py",
             fileType: "py",
             fileData: pyFileData,
-          },
-        })}
+          }}
       />
     );
 
@@ -69,14 +38,12 @@ describe("CodeRenderer", () => {
   it("uses fileType as syntax language", () => {
     const { container } = render(
       <CodeRenderer
-        mainState={createMainState({
-          currentDocument: {
+        document={{
             uri: "blob:test",
             fileName: "test.py",
             fileType: "py",
             fileData: pyFileData,
-          },
-        })}
+          }}
       />
     );
 
@@ -89,12 +56,11 @@ describe("CodeRenderer", () => {
     const onKeyDown = vi.fn();
     const { container } = render(
       <div onKeyDown={onKeyDown}>
-        <CodeRenderer mainState={createMainState({
-          currentDocument: { uri: "blob:test", fileName: "test.py", fileType: "py", fileData: pyFileData },
-        })} />
+        <CodeRenderer document={{ uri: "blob:test", fileName: "test.py", fileType: "py", fileData: pyFileData }} />
       </div>
     );
     await waitFor(() => expect(container.querySelector('span[class*="token"]')).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "搜索" }));
     const search = screen.getByRole("textbox");
     search.focus();
     fireEvent.change(search, { target: { value: "print" } });
@@ -107,23 +73,21 @@ describe("CodeRenderer", () => {
 
     onKeyDown.mockClear();
     fireEvent.keyDown(search, { key: "Escape" });
-    expect(search).toHaveValue("");
+    expect(search).not.toBeInTheDocument();
     expect(onKeyDown).not.toHaveBeenCalled();
-    fireEvent.keyDown(search, { key: "Escape" });
+    fireEvent.keyDown(screen.getByRole("button", { name: "搜索" }), { key: "Escape" });
     expect(onKeyDown).toHaveBeenCalledTimes(1);
   });
 
   it("skips syntax highlighting for large files and shows warning", () => {
     const { container } = render(
       <CodeRenderer
-        mainState={createMainState({
-          currentDocument: {
+        document={{
             uri: "blob:test",
             fileName: "large.html",
             fileType: "html",
             fileData: largeFileData,
-          },
-        })}
+          }}
       />
     );
 
@@ -133,7 +97,10 @@ describe("CodeRenderer", () => {
 
     // content should still be visible as plain text (virtual scroll renders visible lines)
     expect(container.textContent).toContain("line 1");
-    expect(container.textContent).toContain("line 50");
+    expect(container.textContent).not.toContain("line 5500");
+    fireEvent.click(screen.getByRole("button", { name: "搜索" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "line 5500" } });
+    expect(container.querySelector("mark[data-active-match]")).toHaveTextContent("line 5500");
 
     // no Prism token spans
     expect(container.querySelector('span[class*="token"]')).not.toBeInTheDocument();

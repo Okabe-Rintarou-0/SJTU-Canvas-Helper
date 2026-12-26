@@ -10,8 +10,8 @@ SJTU Canvas 小帮手基于 [Tauri](https://tauri.app/) 开发，助您更便捷
 
 <div align="center">
   <img align="center" src="https://img.shields.io/badge/rust-1.75-blue" alt="">
-  <img align="center" src="https://img.shields.io/github/stars/Okabe-Rintarou-0/SJTU-Canvas-Helper" /> 
-  <img align="center" src="https://img.shields.io/github/v/release/Okabe-Rintarou-0/SJTU-Canvas-Helper?include_prereleases" /> 
+  <img align="center" src="https://img.shields.io/github/stars/Okabe-Rintarou-0/SJTU-Canvas-Helper" />
+  <img align="center" src="https://img.shields.io/github/v/release/Okabe-Rintarou-0/SJTU-Canvas-Helper?include_prereleases" />
   <img align="center" src="https://img.shields.io/github/downloads/Okabe-Rintarou-0/SJTU-Canvas-Helper/total" />
 </div>
 
@@ -34,12 +34,12 @@ SJTU Canvas 小帮手基于 [Tauri](https://tauri.app/) 开发，助您更便捷
    - 也可选择免安装便携版：`SJTU.Canvas.Helper_3.0.16_x64_portable.zip`
 
 3. **MacOS 系统**：
-   - 下载对应版本安装包 
+   - 下载对应版本安装包
    - 或打开终端（terminal）运行 `bash script/install_mac.sh` 自动下载安装（自动识别 Intel / Apple Silicon 芯片）
    - 若遇到打不开的问题，可参考 [在 Mac 上安全地打开 App](https://support.apple.com/zh-cn/102445)
    - 若显示已损坏，尝试执行以下命令：
      ```shell
-     cd /Applications 
+     cd /Applications
      sudo xattr -r -d com.apple.quarantine /Applications/SJTU\ Canvas\ Helper.app
      ```
 
@@ -95,7 +95,7 @@ Claude Code CLI 需安装 ACP 适配器（`npm install -g @agentclientprotocol/c
 ## Main Features
 + [x] 文件下载 / 预览(免下载) / PDF & PPTX 混合合并(免下载)
 + [x] 一键上传[交大云盘（新）](https://pan.sjtu.edu.cn/)
-+ [x] DDL 日历 
++ [x] DDL 日历
 + [x] 人员名单导出
 + [x] 查看/提交作业
 + [x] 批改作业/修改作业 DDL
@@ -103,34 +103,46 @@ Claude Code CLI 需安装 ACP 适配器（`npm install -g @agentclientprotocol/c
 + [x] 视频下载/播放/字幕下载/截图抓取合成PDF
 + [x] 多 API Key 管理：支持添加多个 LLM 服务商 Key，自动识别提供商并拉取可用模型列表
 + [x] MCP Server：将 Canvas 数据能力通过标准 MCP 协议开放给 AI 客户端
-+ [x] 自动更新 
++ [x] 自动更新
 
 ### 文件下载/预览
 
-采用类似 macOS Quick Look 的预览体验：
-- 按下空格打开预览
-- 再次按下空格关闭预览
+在文件列表、作业附件或提交记录中，点击文件名或预览按钮即可阅读。鼠标悬停在文件上时也可按空格打开预览。批改时，左右切换只会浏览当前筛选范围内的文件。
+
+| 操作 | 内置预览快捷键 |
+| --- | --- |
+| 关闭预览或退出展开状态 | Esc（弹窗中也可按空格关闭） |
+| 上一个或下一个文件 | ← / → |
+| 翻页 | Page Up / Page Down |
+| 搜索，前往下一个或上一个匹配 | Ctrl + F，Enter / Shift + Enter |
+| 缩放或重置 | Ctrl + 加号 / 减号 / 0 |
+| 保存原文件 | Ctrl + S |
+| 展开或还原 | F11 |
+
+macOS 可用 Command 代替 Ctrl。快捷键随当前阅读器和焦点生效。搜索框、评分框、播放器和压缩包目录保留自身的键盘操作。
+
+在设置中可选择默认预览方式。Canvas 中的 PDF、Word、PowerPoint 支持在弹窗内切换预览方式。Agents 文件引用使用内置预览。工具栏可保存原文件或在独立窗口阅读。
 
 https://github.com/Okabe-Rintarou-0/SJTU-Canvas-Helper/assets/58595459/7f05cabc-7bf9-4f58-91ea-f3efed151733
 
-**支持预览主流压缩文件（7z, zip, rar...）**
+**压缩包支持按文件名筛选、逐项解压预览和单独保存。**
 
 ![](./images/file.png)
 
 #### 支持的文件预览格式
 
-| 文件类型 | 格式                                                 | 支持状态 |
-| -------- | ---------------------------------------------------- | -------- |
-| 文档     | PDF                                                  | ✅        |
-| 文档     | DOCX                                                 | ✅        |
-| 文档     | Markdown                                             | ✅        |
-| 表格     | XLSX                                                 | ✅        |
-| 代码     | 多种编程语言代码（见说明）                           | ✅        |
-| 图片     | PNG, JPG, JPEG, BMP, GIF, TIFF, SVG, ICO, WEBP, AVIF | ✅        |
-| 笔记本   | IPYNB (Jupyter Notebook)                             | ✅        |
-| 压缩包   | ZIP, RAR, 7Z 等主流格式                              | ✅        |
+| 文件类型 | 支持的格式和操作 |
+| --- | --- |
+| PDF 和幻灯片 | PDF、PPTX 可跳页、搜索全文和复制本页文字。扫描件与图片内的文字需要先做 OCR。 |
+| Word | DOCX 可缩放、查找和复制文字。旧版 DOC、PPT 在内置预览中需要可用的 Office 转换环境。 |
+| 表格 | XLSX、XLS、CSV、TSV、ODS 支持切换工作表、分页和当前工作表内搜索。 |
+| 代码与文本 | 支持 C/C++、Java、Python、JavaScript、TypeScript、Go、Rust 等。大文件默认按可视区域显示，设置中可指定纯文本扩展名。 |
+| Markdown 和笔记本 | Markdown 支持源码切换、公式和 Mermaid 图。IPYNB 显示代码、Markdown、文本和常用图片输出，不执行代码或嵌入脚本。 |
+| 图片 | PNG、JPEG、BMP、GIF、TIFF、SVG、ICO、WebP、AVIF 等支持旋转、查看原始尺寸和放大拖动。 |
+| 音视频 | MP4、WebM、MP3、WAV 等，实际解码能力取决于系统和 WebView。 |
+| 压缩包 | ZIP、RAR、7Z、TAR 等。 |
 
-**代码文件支持说明：** 支持多种编程语言代码预览，包括但不限于：C/C++, Java, Python, JavaScript, TypeScript, Go, Rust, PHP, Ruby, Swift, Kotlin 等。详细支持列表请参考 [highlight.js 支持的语言](https://github.com/highlightjs/highlight.js/blob/main/SUPPORTED_LANGUAGES.md)。
+内置预览优先使用可用的已同步副本。需要完整读入内存的文件和单个压缩包条目上限为 64 MB。文件过大、格式无法解析或网络异常时，可保存原文件后在本地打开。
 
 ### 文件一键上传交大云盘
 
@@ -145,7 +157,7 @@ https://github.com/Okabe-Rintarou-0/SJTU-Canvas-Helper/assets/58595459/7f05cabc-
 ![](./images/assignment.png)
 
 ### 学生提交作业查看/批改/修改 DDL
-  
+
 输入合法的分数，然后按下回车；如果想撤回分数，则清空输入框，再次按下回车。
 
 ![](./images/submission.png)

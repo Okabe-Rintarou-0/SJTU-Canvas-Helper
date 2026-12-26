@@ -18,7 +18,7 @@ import { useRef } from "react";
 
 import { useBaseURL } from "../lib/hooks";
 import { AppMessageApi } from "../lib/message";
-import { Attachment, Entry, LOG_LEVEL_ERROR, User } from "../lib/model";
+import { Attachment, File, LOG_LEVEL_ERROR, User } from "../lib/model";
 import { attachmentToFile, consoleLog, formatDate } from "../lib/utils";
 
 export default function CommentPanel({
@@ -31,6 +31,7 @@ export default function CommentPanel({
   onFocus,
   onBlur,
   onHoverEntry,
+  onPreviewEntry,
   onLeaveEntry,
   messageApi,
 }: {
@@ -42,9 +43,9 @@ export default function CommentPanel({
   onRefresh?: (userId: number) => Promise<void>;
   onFocus?: () => void;
   onBlur?: () => void;
-  onHoverEntry?: (entry: Entry) => void;
+  onHoverEntry?: (entry: File, group?: File[]) => void;
   onLeaveEntry?: () => void;
-  onPreviewEntry?: (entry: Entry) => void;
+  onPreviewEntry?: (entry: File, group?: File[]) => void;
   messageApi: AppMessageApi;
 }) {
   const commentInputRef = useRef<HTMLInputElement | null>(null);
@@ -160,9 +161,14 @@ export default function CommentPanel({
                             <Box
                               key={commentAttachment.id}
                               component="a"
-                              href={commentAttachment.preview_url ?? ""}
+                              href={commentAttachment.preview_url || commentAttachment.url}
+                              onClick={event => {
+                                if (!onPreviewEntry || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+                                event.preventDefault();
+                                onPreviewEntry(attachmentToFile(commentAttachment), comment.attachments?.map(attachmentToFile));
+                              }}
                               onMouseEnter={() =>
-                                onHoverEntry?.(attachmentToFile(commentAttachment))
+                                onHoverEntry?.(attachmentToFile(commentAttachment), comment.attachments?.map(attachmentToFile))
                               }
                               onMouseLeave={() => onLeaveEntry?.()}
                               sx={{

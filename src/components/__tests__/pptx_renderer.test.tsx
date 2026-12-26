@@ -1,4 +1,3 @@
-import type { IMainState } from "@cyntler/react-doc-viewer/dist/cjs/store/mainStateReducer";
 import { afterEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "../../test/test-utils";
 import type { SlideRequest, SlideResponse } from "../../lib/pptx_preview_worker";
@@ -30,10 +29,9 @@ it("prioritizes a cited slide and follows later citations without reloading the 
   vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(424);
   vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(500);
   vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:slide");
-  const state: IMainState = { currentFileNo: 0, documents: [], language: "en",
-    currentDocument: { uri: "https://example.test/slides.pptx", fileName: "slides.pptx", fileType: "pptx" } };
+  const document = { uri: "https://example.test/slides.pptx", fileName: "slides.pptx", fileType: "pptx" };
   const viewer = (page: number, key: string) => <FilePreviewContext.Provider value={{ pageRequest: { page, key } }}>
-    <PptxRenderer mainState={state} />
+    <PptxRenderer document={document} />
   </FilePreviewContext.Provider>;
   const view = render(viewer(20, "first"));
   const worker = MockWorker.instances[0];
@@ -65,7 +63,7 @@ it("prioritizes a cited slide and follows later citations without reloading the 
   root.scrollTop = 12 + 8 * 220;
   fireEvent.scroll(root);
   act(() => frame?.(0));
-  expect(screen.getByText("9 / 40")).toBeInTheDocument();
+  expect(screen.getByRole("textbox", { name: "页码" })).toHaveValue("9");
   expect(root.querySelector("[data-slide='9']")).toBeInTheDocument();
   expect(worker.postMessage.mock.calls.filter(([request]) => "uri" in request)).toHaveLength(1);
   expect(view.container.querySelector<HTMLElement>("[data-pptx-pages]")?.style.height).toBe(`${40 * 200 + 39 * 20}px`);

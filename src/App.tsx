@@ -1,6 +1,7 @@
 import { CssBaseline, GlobalStyles } from "@mui/material";
 import { alpha, createTheme, darken, getContrastRatio, lighten, ThemeProvider } from "@mui/material/styles";
-import { useMemo } from "react";
+import { lazy, Suspense, useMemo } from "react";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 
 import AppRouter from "./components/router";
 import "./css/global.css";
@@ -12,9 +13,11 @@ import { useAppZoom } from "./lib/app_zoom";
 import { DEFAULT_PRIMARY } from "./components/primary_color_field";
 
 const FONT_BODY = "var(--font-body)";
+const LocalPreviewWindow = lazy(() => import("./components/local_preview_window"));
 
 function App() {
   useAppZoom();
+  const standalone = "__TAURI_INTERNALS__" in window && getCurrentWebviewWindow().label.startsWith("local-preview-");
   const config = useConfigSelector((state) => state.config.data);
 
   const muiTheme = useMemo(() => {
@@ -340,7 +343,8 @@ function App() {
         }}
       />
       <AppMessageProvider>
-          <UpdateNoticeProvider><AppRouter /></UpdateNoticeProvider>
+        {standalone ? <Suspense fallback={null}><LocalPreviewWindow /></Suspense> :
+          <UpdateNoticeProvider><AppRouter /></UpdateNoticeProvider>}
       </AppMessageProvider>
     </ThemeProvider>
   );

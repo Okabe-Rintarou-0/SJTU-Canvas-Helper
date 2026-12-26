@@ -1,30 +1,23 @@
-import { decodePreviewText } from "./preview_file_loader";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import CodeRoundedIcon from "@mui/icons-material/CodeRounded";
-import KeyboardArrowDownRoundedIcon from "@mui/icons-material/KeyboardArrowDownRounded";
-import KeyboardArrowUpRoundedIcon from "@mui/icons-material/KeyboardArrowUpRounded";
-import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
-import {
-  Box,
-  Button,
-  IconButton,
-  InputAdornment,
-  TextField,
-  Typography,
-} from "@mui/material";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Box, Button, Typography } from "@mui/material";
 import { alpha, useTheme } from "@mui/material/styles";
-import { DocRendererProps } from "@cyntler/react-doc-viewer";
+import type { PreviewRendererProps } from "../lib/preview_format";
+import { decodePreviewText } from "../lib/preview_bytes";
+import { CopyButton, FindControls, PreviewToolbar, WrapButton, ZoomControls } from "./preview_controls";
+import { FilePreviewContext } from "./preview_pdf_question";
+import { Compartment, EditorState } from "@codemirror/state";
+import { Decoration, EditorView, lineNumbers } from "@codemirror/view";
+import { usePreviewWrap } from "./use_preview_wrap";
+import { usePreviewZoom } from "./use_preview_zoom";
 import type { SyntaxHighlighterProps } from "react-syntax-highlighter";
 import SyntaxHighlighter from "react-syntax-highlighter/dist/esm/prism-async-light";
 import createSyntaxElement from "react-syntax-highlighter/dist/esm/create-element";
 import coy from "react-syntax-highlighter/dist/esm/styles/prism/coy";
 import oneDark from "react-syntax-highlighter/dist/esm/styles/prism/one-dark";
-import { decodeBase64Data } from "../lib/utils";
 import RendererShell from "./renderer_shell";
 
 const LAZY_THRESHOLD_LINES = 5_000;
 const LAZY_THRESHOLD_CHARS = 500_000;
-const VISIBLE_BUFFER = 20;
 
 type SyntaxRenderer = NonNullable<SyntaxHighlighterProps["renderer"]>;
 type SyntaxNode = Parameters<SyntaxRenderer>[0]["rows"][number];
@@ -45,6 +38,8 @@ function renderSearchMatches(matches: number[], length: number): SyntaxRenderer 
     let matchIndex = 0;
     const annotate = (node: SyntaxNode): SyntaxNode[] => {
       if (node.type === "element") {
+        // A wrapped line owns its number, but the number is not part of the source.
+        if (node.properties?.className?.includes("linenumber")) return [node];
         return [{ ...node, children: node.children?.flatMap(annotate) }];
       }
 
@@ -78,69 +73,107 @@ function renderSearchMatches(matches: number[], length: number): SyntaxRenderer 
   };
 }
 
-export default function CodeRenderer({
-  mainState: { currentDocument },
-}: DocRendererProps) {
+// Read-only CodeMirror virtualizes variable-height lines, including when the pane
+// is resized. Keep the same document and scroll anchor across search and wrap changes.
+function LargeText({ text, wrap, matches, current, length }: {
+  text: string; wrap: boolean; matches: number[]; current: number; length: number;
+}) {
+  const parent = useRef<HTMLDivElement>(null);
+  const editor = useRef<EditorView>();
+  const position = useContext(FilePreviewContext)?.position;
+  const wrapping = useMemo(() => new Compartment(), []);
+  const highlights = useMemo(() => new Compartment(), []);
+  useLayoutEffect(() => {
+    const view = new EditorView({
+      parent: parent.current!,
+      doc: text,
+      extensions: [
+        EditorState.readOnly.of(true), EditorView.editable.of(false), lineNumbers(),
+        EditorView.contentAttributes.of({ role: "document", "aria-label": "文件内容", tabindex: "0" }),
+        wrapping.of([]), highlights.of([]),
+        EditorView.domEventHandlers({ scroll: (_, v) => {
+          if (position) position.current.scrollTop = v.scrollDOM.scrollTop;
+        } }),
+      ],
+    });
+    editor.current = view;
+    view.scrollDOM.scrollTop = position?.current.scrollTop ?? 0;
+    return () => { editor.current = undefined; view.destroy(); };
+  }, [text, position, wrapping, highlights]);
+
+  useLayoutEffect(() => {
+    editor.current?.dispatch({ effects: wrapping.reconfigure(wrap ? EditorView.lineWrapping : []) });
+  }, [text, position, wrapping, wrap]);
+
+  useLayoutEffect(() => {
+    const marks = matches.map((from, index) => Decoration.mark({ tagName: "mark",
+      attributes: { "data-code-match": String(index), ...(index === current && { "data-active-match": "" }) },
+    }).range(from, from + length));
+    const effects = [highlights.reconfigure(EditorView.decorations.of(Decoration.set(marks)))];
+    const target = matches[current];
+    if (target !== undefined) effects.push(EditorView.scrollIntoView(target, { y: "center" }));
+    editor.current?.dispatch({ effects });
+  }, [text, position, highlights, matches, current, length]);
+
+  return <Box ref={parent} sx={{ height: "100%",
+    "& .cm-editor": { height: "100%" },
+    "& .cm-scroller": { fontFamily: "Consolas, Monaco, monospace", lineHeight: "inherit", overscrollBehavior: "contain" },
+    "& .cm-gutters": { bgcolor: "background.paper", color: "text.secondary", borderColor: "divider" },
+  }} />;
+}
+
+const MAX_MATCHES = 10_000;
+
+export default function CodeRenderer({ document: { fileData, fileType: language } }: PreviewRendererProps) {
   const theme = useTheme();
-  const searchRef = useRef<HTMLInputElement>(null);
-  const containerRef = useRef<HTMLDivElement>(null);
   const syntaxRef = useRef<HTMLDivElement>(null);
   const matchesByIndex = useRef(new Map<number, HTMLElement[]>());
   const activeMarks = useRef<HTMLElement[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [currentMatch, setCurrentMatch] = useState(0);
   const [showHighlight, setShowHighlight] = useState(false);
-  const [scrollTop, setScrollTop] = useState(0);
-  const lineHeight = 21;
-
-  const data = useMemo(
-    () => {
-      const data = currentDocument?.fileData;
-      return data instanceof ArrayBuffer ? decodePreviewText(data) : decodeBase64Data(data as string);
-    },
-    [currentDocument?.fileData]
-  );
-
-  const lines = useMemo(() => data.split("\n"), [data]);
-  const isLarge = lines.length > LAZY_THRESHOLD_LINES || data.length > LAZY_THRESHOLD_CHARS;
+  const position = useContext(FilePreviewContext)?.position;
+  const wrapping = usePreviewWrap();
+  const zoom = usePreviewZoom(0.7, 2.5);
+  const lineHeight = Math.round(21 * zoom.scale);
+  const fontSize = Math.round(14 * zoom.scale);
+  const original = useMemo(() => fileData ? decodePreviewText(fileData) : "", [fileData]);
+  const data = useMemo(() => original.replace(/\r\n?/g, "\n"), [original]);
+  const lines = useMemo(() => {
+    let count = 1;
+    for (let i = data.indexOf("\n"); i !== -1; i = data.indexOf("\n", i + 1)) count++;
+    return count;
+  }, [data]);
+  const isLarge = lines > LAZY_THRESHOLD_LINES || data.length > LAZY_THRESHOLD_CHARS;
+  const shownAsSyntax = !isLarge || showHighlight;
 
   const matches = useMemo(() => {
     if (!searchQuery.trim()) return [];
-    const q = searchQuery.toLowerCase();
-    const text = data.toLowerCase();
+    // Case folding the entire document can shift offsets (e.g. dotted I).
+    const literal = new RegExp(searchQuery.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
     const indices: number[] = [];
-    let pos = 0;
-    while (true) {
-      const idx = text.indexOf(q, pos);
-      if (idx === -1) break;
-      indices.push(idx);
-      pos = idx + q.length;
+    for (let match = literal.exec(data); match && indices.length < MAX_MATCHES; match = literal.exec(data)) {
+      indices.push(match.index);
     }
     return indices;
   }, [data, searchQuery]);
 
-  useEffect(() => {
-    if (currentMatch > 0 && currentMatch >= matches.length) {
-      setCurrentMatch(Math.max(0, matches.length - 1));
-    }
-  }, [matches.length, currentMatch]);
-
-  const language = currentDocument?.fileType;
-  const code = useMemo(() => (
+  const code = useMemo(() => shownAsSyntax && (
     <SyntaxHighlighter
-      language={language && (languageAliases[language] ?? language)}
-      codeTagProps={language ? { className: "language-" + language } : undefined}
+      language={languageAliases[language] ?? language}
+      codeTagProps={{ className: "language-" + language }}
       style={theme.palette.mode === "dark" ? oneDark : coy}
       showLineNumbers
-      showInlineLineNumbers={matches.length === 0}
+      wrapLines
+      lineProps={{ className: "preview-code-line" }}
+      lineNumberStyle={{ position: "absolute", left: 0, width: "6ch" }}
       customStyle={syntaxStyle}
       renderer={matches.length ? renderSearchMatches(matches, searchQuery.length) : undefined}
     >
       {data}
     </SyntaxHighlighter>
-  ), [data, language, matches, searchQuery.length, theme.palette.mode]);
+  ), [data, language, matches, searchQuery.length, shownAsSyntax, theme.palette.mode]);
 
-  const shownAsSyntax = !isLarge || showHighlight;
   const activateMatch = useCallback((index: number) => {
     activeMarks.current.forEach((mark) => mark.removeAttribute("data-active-match"));
     const marks = matchesByIndex.current.get(index) ?? [];
@@ -180,232 +213,39 @@ export default function CodeRenderer({
     activateMatch(currentMatch);
   }, [activateMatch, currentMatch]);
 
-  // scroll to current match for virtual-scroll mode
-  useEffect(() => {
-    const idx = matches[currentMatch];
-    if (idx === undefined || !containerRef.current) return;
-    const textBefore = data.slice(0, idx);
-    const lineBreaks = (textBefore.match(/\n/g) || []).length;
-    containerRef.current.scrollTop = Math.max(0, lineBreaks * lineHeight - 200);
-  }, [currentMatch, matches, data]);
+  useLayoutEffect(() => {
+    if (shownAsSyntax && syntaxRef.current) syntaxRef.current.scrollTop = position?.current.scrollTop ?? 0;
+  }, [position, shownAsSyntax]);
 
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === "f") {
-        e.preventDefault();
-        searchRef.current?.focus();
-      }
-      if (e.key === "Escape" && (searchQuery.length > 0 || document.activeElement === searchRef.current)) {
-        e.preventDefault();
-        e.stopPropagation();
-        setSearchQuery("");
-        setCurrentMatch(0);
-        searchRef.current?.blur();
-      }
-    };
-    window.addEventListener("keydown", handler, true);
-    return () => window.removeEventListener("keydown", handler, true);
-  }, [searchQuery]);
-
-  const handleSearchNav = useCallback(
-    (dir: "next" | "prev") => {
-      if (matches.length === 0) return;
-      setCurrentMatch((prev) => {
-        if (dir === "next") return (prev + 1) % matches.length;
-        return (prev - 1 + matches.length) % matches.length;
-      });
-    },
-    [matches.length]
-  );
-
-  const searchBar = (
-    <Box
-      sx={{
-        display: "flex",
-        alignItems: "center",
-        gap: 0.5,
-        px: 1.5,
-        py: 0.5,
-        borderBottom: "1px solid",
-        borderColor: "divider",
-        bgcolor: "background.default",
-        flexShrink: 0,
-      }}
-    >
-      <TextField
-        inputRef={searchRef}
-        size="small"
-        placeholder="在文件中搜索…"
-        value={searchQuery}
-        onChange={(e) => {
-          setSearchQuery(e.target.value);
-          setCurrentMatch(0);
-        }}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") {
-            e.preventDefault();
-            handleSearchNav(e.shiftKey ? "prev" : "next");
-          }
-        }}
-        slotProps={{
-          input: {
-            startAdornment: (
-              <InputAdornment position="start">
-                <SearchRoundedIcon sx={{ fontSize: 18, color: "text.secondary" }} />
-              </InputAdornment>
-            ),
-            sx: { fontSize: 13, borderRadius: "8px" },
-          },
-        }}
-        sx={{ width: 220 }}
-      />
-      {searchQuery.trim() && (
-        <>
-          <Typography variant="caption" color="text.secondary" sx={{ minWidth: 48, textAlign: "center" }}>
-            {matches.length > 0 ? `${currentMatch + 1}/${matches.length}` : "0/0"}
-          </Typography>
-          <IconButton size="small" disabled={matches.length === 0} onClick={() => handleSearchNav("prev")}>
-            <KeyboardArrowUpRoundedIcon fontSize="small" />
-          </IconButton>
-          <IconButton size="small" disabled={matches.length === 0} onClick={() => handleSearchNav("next")}>
-            <KeyboardArrowDownRoundedIcon fontSize="small" />
-          </IconButton>
-          <IconButton size="small" onClick={() => { setSearchQuery(""); setCurrentMatch(0); searchRef.current?.blur(); }}>
-            <Typography variant="caption" sx={{ lineHeight: 1 }}>✕</Typography>
-          </IconButton>
-        </>
-      )}
+  return <RendererShell toolbar={<PreviewToolbar>
+    <Typography variant="caption" color="text.secondary">{lines} 行</Typography>
+    <ZoomControls zoom={zoom} resetLabel="重置字号" />
+    <WrapButton {...wrapping} />
+    <CopyButton read={() => original} />
+    <FindControls query={searchQuery} onChange={value => { setSearchQuery(value); setCurrentMatch(0); }}
+      index={currentMatch} count={matches.length} unit={matches.length === MAX_MATCHES ? "+" : ""}
+      onMove={step => { if (matches.length) setCurrentMatch((currentMatch + step + matches.length) % matches.length); }} />
+  </PreviewToolbar>} contentSx={{ overflow: "hidden", display: "flex", flexDirection: "column" }}>
+    {!shownAsSyntax && <Box sx={{ px: 2, py: 0.75, display: "flex", alignItems: "center", gap: 1,
+      bgcolor: alpha(theme.palette.warning.main, 0.08), borderBottom: 1, borderColor: "divider" }}>
+      <Typography variant="caption" color="text.secondary" sx={{ flex: 1 }}>
+        文件较大，已跳过语法高亮。
+      </Typography>
+      {data.length < 2_000_000 && lines < 30_000 &&
+        <Button size="small" onClick={() => setShowHighlight(true)}>显示语法高亮</Button>}
+    </Box>}
+    <Box ref={syntaxRef} onScroll={event => {
+      if (position && shownAsSyntax) position.current.scrollTop = event.currentTarget.scrollTop;
+    }} sx={{
+      flex: 1, minHeight: 0, overflow: shownAsSyntax ? "auto" : "hidden", fontSize, lineHeight: lineHeight + "px",
+      "& pre, & code": { fontSize: "inherit !important", lineHeight: "inherit !important", overflow: "visible !important" },
+      "& .preview-code-line": { display: "block", position: "relative", pl: "6ch", minHeight: lineHeight + "px",
+        whiteSpace: wrapping.wrap ? "pre-wrap" : "pre", overflowWrap: "anywhere" },
+      "& mark[data-code-match]": { backgroundColor: alpha("#f59e0b", 0.28), color: "inherit", borderRadius: "2px" },
+      "& mark[data-active-match]": { backgroundColor: alpha("#f59e0b", 0.65) },
+    }}>
+      {!data ? <Typography color="text.secondary" sx={{ p: 2 }}>文件为空。</Typography> : shownAsSyntax ? code :
+        <LargeText text={data} wrap={wrapping.wrap} matches={matches} current={currentMatch} length={searchQuery.length} />}
     </Box>
-  );
-
-  const totalHeight = lines.length * lineHeight;
-  const visibleLines = useMemo(() => {
-    const start = Math.max(0, Math.floor(scrollTop / lineHeight) - VISIBLE_BUFFER);
-    const end = Math.min(lines.length, Math.ceil((scrollTop + (containerRef.current?.clientHeight ?? 600)) / lineHeight) + VISIBLE_BUFFER);
-    return lines.slice(start, end + 1);
-  }, [lines, scrollTop]);
-  const visibleOffset = useMemo(
-    () => Math.max(0, Math.floor(scrollTop / lineHeight) - VISIBLE_BUFFER) * lineHeight,
-    [scrollTop]
-  );
-
-  const handleScroll = useCallback(() => {
-    if (containerRef.current) setScrollTop(containerRef.current.scrollTop);
-  }, []);
-
-  const isSearchActive = searchQuery.trim().length > 0;
-
-  if (!currentDocument || currentDocument.fileData === undefined) return null;
-
-  return (
-    <RendererShell
-      title={currentDocument.fileName ?? "Code"}
-      subtitle="Source preview"
-      fileType={currentDocument.fileType}
-      icon={<CodeRoundedIcon />}
-      headerMode="none"
-      contentSx={{ p: 0 }}
-    >
-      <Box sx={{ height: "100%", display: "flex", flexDirection: "column" }}>
-        {searchBar}
-
-        {isLarge && !showHighlight ? (
-          <>
-            <Typography
-              variant="caption"
-              sx={{
-                px: 2.5,
-                py: 1,
-                color: "text.secondary",
-                bgcolor: alpha(theme.palette.warning.main, 0.08),
-                borderBottom: "1px solid",
-                borderColor: "divider",
-                display: "flex",
-                alignItems: "center",
-                gap: 1.5,
-              }}
-            >
-              <Box sx={{ flex: 1 }}>
-                文件较大（{lines.length} 行），已跳过语法高亮以提升性能。
-              </Box>
-              <Button size="small" variant="outlined" onClick={() => setShowHighlight(true)}>
-                显示语法高亮
-              </Button>
-            </Typography>
-            <Box
-              ref={containerRef}
-              onScroll={handleScroll}
-              component="pre"
-              sx={{
-                m: 0, p: 2.5, flex: 1, overflow: "auto",
-                fontFamily: "Consolas, Monaco, 'Andale Mono', monospace",
-                fontSize: 13, lineHeight: `${lineHeight}px`,
-                whiteSpace: "pre", wordWrap: "normal",
-              }}
-            >
-              <Box sx={{ height: totalHeight, position: "relative" }}>
-                <Box sx={{ position: "absolute", top: 0, left: 0, right: 0, transform: `translateY(${visibleOffset}px)` }}>
-                  {visibleLines.map((line, i) => {
-                    const lineNum = Math.max(1, Math.floor(scrollTop / lineHeight) - VISIBLE_BUFFER + i + 1);
-                    const lineContent = line;
-                    let content: React.ReactNode = lineContent;
-
-                    // search highlight for virtual scroll mode
-                    if (isSearchActive) {
-                      const q = searchQuery.toLowerCase();
-                      const lower = lineContent.toLowerCase();
-                      const parts: React.ReactNode[] = [];
-                      let pos = 0;
-                      while (true) {
-                        const idx = lower.indexOf(q, pos);
-                        if (idx === -1) break;
-                        if (idx > pos) parts.push(<span key={`t-${pos}`}>{lineContent.slice(pos, idx)}</span>);
-                        parts.push(
-                          <mark
-                            key={`m-${idx}`}
-                            style={{
-                              backgroundColor: alpha("#f59e0b", 0.28),
-                              color: "inherit", borderRadius: 2, padding: "0 1px",
-                            }}
-                          >
-                            {lineContent.slice(idx, idx + searchQuery.length)}
-                          </mark>
-                        );
-                        pos = idx + searchQuery.length;
-                      }
-                      if (pos < lineContent.length) parts.push(<span key={`t-${pos}`}>{lineContent.slice(pos)}</span>);
-                      if (parts.length > 0) content = parts;
-                    }
-
-                    return (
-                      <Box key={i} sx={{ display: "flex" }}>
-                        <Typography component="span" variant="caption"
-                          sx={{ minWidth: 48, textAlign: "right", pr: 1.5, color: "text.disabled", userSelect: "none", fontFamily: "inherit", fontSize: "inherit" }}
-                        >
-                          {lineNum}
-                        </Typography>
-                        <Typography component="code" variant="body2"
-                          sx={{ fontFamily: "inherit", whiteSpace: "pre" }}
-                        >
-                          {content}
-                        </Typography>
-                      </Box>
-                    );
-                  })}
-                </Box>
-              </Box>
-            </Box>
-          </>
-        ) : (
-          <Box ref={syntaxRef} sx={{
-            flex: 1, minHeight: 0, overflow: "auto",
-            "& mark[data-code-match]": { backgroundColor: alpha("#f59e0b", 0.28), color: "inherit", borderRadius: "2px" },
-            "& mark[data-active-match]": { backgroundColor: alpha("#f59e0b", 0.55) },
-          }}>
-            {code}
-          </Box>
-        )}
-      </Box>
-    </RendererShell>
-  );
+  </RendererShell>;
 }
