@@ -13,7 +13,7 @@ import { pages } from "../lib/workspace_pages";
 import { SplitButton } from "./split_view";
 
 const defaultPins = {
-  student: ["files", "assignments", "calendar", "video", "agent"],
+  student: ["today", "files", "assignments", "calendar", "video", "agent"],
   teaching: ["submissions", "grades", "users", "assignments", "files", "discussions"],
 };
 const storageKey = (role: WorkspaceRole) => role === "student" ? "canvas-workspace-pins" : "canvas-teaching-pins";

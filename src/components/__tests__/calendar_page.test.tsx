@@ -295,13 +295,13 @@ it("merges overlapping Canvas and campus date ranges while colors are still load
   expect(await upcoming.findByText("未来七天没有作业截止或关闭。")).toBeVisible();
   expect(mocks.invoke.mock.calls.filter(([command]) => command === "list_calendar_events")).toHaveLength(1);
   expect(mocks.invoke.mock.calls.filter(([command]) => command === "get_campus_schedule")).toEqual([
-    ["get_campus_schedule", { startDate: "2026-12-01", endDate: "2026-12-31" }],
+    ["get_campus_schedule", { startDate: "2026-11-30", endDate: "2027-01-03" }],
   ]);
   fireEvent.click(screen.getByRole("button", { name: "上个月" }));
   await screen.findByRole("heading", { name: "11 月 1 日事项" });
   fireEvent.click(screen.getByRole("button", { name: "下个月" }));
   expect(await screen.findByRole("heading", { name: "12 月 18 日事项" })).toBeVisible();
-  expect(mocks.invoke.mock.calls.filter(([command, args]) => command === "get_campus_schedule" && args.startDate === "2026-12-01")).toHaveLength(1);
+  expect(mocks.invoke.mock.calls.filter(([command, args]) => command === "get_campus_schedule" && args.startDate === "2026-11-30")).toHaveLength(1);
 });
 
 it("queries only courses in the viewed and upcoming terms with a two-week lock-date buffer", async () => {

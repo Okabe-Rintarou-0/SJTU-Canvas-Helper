@@ -30,6 +30,7 @@ const UsersPage = lazy(() => import("../page/users"));
 
 // 路由配置对象
 const routesConfig = [
+    { path: "/today", element: <CalendarPage today /> },
     { path: "/agent", element: <CanvasAgentPage /> },
     { path: "/annual", element: <AnnualPage /> },
     { path: "/assignments", element: <CoursePage key="assignments" page="assignments"><AssignmentsPage /></CoursePage> },
@@ -81,7 +82,7 @@ export default function AppRouter() {
                         <RetainedVideoWorkspace />
                         <Suspense fallback={<WorkspaceLoading />}>
                             <Routes>
-                                <Route index element={<Navigate to="/files" replace />} />
+                                <Route index element={<Navigate to="/today" replace />} />
                                 {routesConfig.map((route, index) => (
                                     <Route key={index} path={route.path} element={route.element} />
                                 ))}
