@@ -33,7 +33,8 @@ afterEach(cleanup);
 
 it("selects courses in the hero, scans automatically, previews and copies decoded contents", async () => {
   render(<QRCodePage />);
-  expect(within(screen.getByRole("combobox", { name: "课程" }).closest(".MuiCard-root") as HTMLElement).getByRole("heading", { name: "二维码识别" })).toBeVisible();
+  expect(screen.getByRole("heading", { name: "二维码识别" })).toBeVisible();
+  expect(screen.getByRole("combobox", { name: "课程" })).toBeVisible();
   await screen.findByText("qr.png");
   expect(mocks.invoke).toHaveBeenCalledWith("scan_course_qrcodes", { courseId: 1 });
   expect(screen.getByRole("status")).toHaveTextContent("已扫描 2 / 2 张图片，1 张包含二维码");

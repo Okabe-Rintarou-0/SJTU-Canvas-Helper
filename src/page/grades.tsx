@@ -1,3 +1,4 @@
+import CourseDirectory from "../components/course_directory";
 import { downloadCourseContext, downloadDirectory } from "../lib/downloads";
 import { invoke } from "@tauri-apps/api/core";
 import AssignmentRoundedIcon from "@mui/icons-material/AssignmentRounded";
@@ -13,7 +14,7 @@ import {
   Card,
   CardContent,
   Chip,
-  Divider,
+  MenuItem,
   InputAdornment,
   Stack,
   Tab,
@@ -63,7 +64,6 @@ interface ExportInfo {
   folderPath: string;
 }
 
-import { surfaceCardSx } from "../lib/styles";
 
 export default function GradePage() {
   const { selectedCourseId, setSelectedCourseId } = useSelectedCourse();
@@ -96,12 +96,12 @@ function GradeWorkspace({
   selectedCourseId: number;
   setSelectedCourseId: (id: number) => void;
 }) {
+  const [search, setSearch] = useState("");
+  const [assignmentFilter, setAssignmentFilter] = useState("");
   const [currentView, setCurrentView] = useState("overview");
   const [messageApi, contextHolder] = useAppMessage();
-  const [statistics, setStatistics] = useState<DetailedGradeStatistic>({
-    eachAssignments: [],
-    total: {} as GradeStatistic,
-  });
+  const [saving, setSaving] = useState<Set<string>>(new Set());
+  const [confirmed, setConfirmed] = useState<Record<string, string>>({});
   const [editingGrades, setEditingGrades] = useState<Record<string, string>>({});
   const [page, setPage] = useState(0);
   const [rowsPerPage, setRowsPerPage] = useState(20);
@@ -116,7 +116,18 @@ function GradeWorkspace({
     () => students.data.map((student) => student.id),
     [students.data]
   );
-  const userSubmissions = useUserSubmissions(activeCourseId, studentIds, false);
+  const source = useUserSubmissions(activeCourseId, studentIds, false);
+  const userSubmissions = {
+    ...source,
+    data: useMemo(() => Object.keys(confirmed).length ? source.data.map(student => ({
+      ...student,
+      submissions: student.submissions.map(submission => {
+        const key = student.user_id + "-" + submission.assignment_id;
+        return key in confirmed ? { ...submission, grade: confirmed[key] } : submission;
+      }),
+    })) : source.data, [source.data, confirmed]),
+  };
+  useEffect(() => setConfirmed({}), [source.data]);
   const assignments = useAssignments(activeCourseId, false);
   const gradeErrors = [students.error, userSubmissions.error, assignments.error].filter(Boolean);
   const permissionDenied = gradeErrors.some((error) =>
@@ -143,13 +154,6 @@ function GradeWorkspace({
     }
     return () => { disposed = true; };
   }, [selectedCourse, messageApi]);
-
-  useEffect(() => {
-    if (currentView !== "statistic") {
-      return;
-    }
-    setStatistics(computeGradeStatistics());
-  }, [currentView, userSubmissions.data, assignments.data, students.data]);
 
   const isLoading = useMemo(
     () =>
@@ -191,10 +195,18 @@ function GradeWorkspace({
       .filter(Boolean) as Record<string | number, Submission | string | number>[];
   }, [selectedCourseId, studentMap, userSubmissions.data]);
 
+  const matchingRows = useMemo(() => {
+    const text = search.trim().toLowerCase();
+    return text ? rows.filter(row => {
+      const user = studentMap.get(Number(row.userId));
+      return [user?.name, user?.login_id, user?.email].some(value => value?.toLowerCase().includes(text));
+    }) : rows;
+  }, [search, rows, studentMap]);
+  const displayedAssignments = assignments.data.filter(item => !assignmentFilter || String(item.id) === assignmentFilter);
   const paginatedRows = useMemo(() => {
     const start = page * rowsPerPage;
-    return rows.slice(start, start + rowsPerPage);
-  }, [page, rows, rowsPerPage]);
+    return matchingRows.slice(start, start + rowsPerPage);
+  }, [page, matchingRows, rowsPerPage]);
 
   useEffect(() => {
     setPage(0);
@@ -224,7 +236,7 @@ function GradeWorkspace({
     };
   }, [assignments.data, students.data, userSubmissions.data]);
 
-  const computeGradeStatistics = () => {
+  const computeGradeStatistics = (): DetailedGradeStatistic => {
     const submissionMap = new Map<number, Submission[]>();
     const studentsTotalGradesMap = new Map<number, number>();
 
@@ -289,6 +301,8 @@ function GradeWorkspace({
     } as GradeStatistic;
   };
 
+  const statistics = currentView === "statistic" ? computeGradeStatistics() : null;
+
   const validateGrade = (grade: string, assignment: Assignment) => {
     if (grade.length === 0) {
       return true;
@@ -306,11 +320,13 @@ function GradeWorkspace({
     assignment: Assignment,
     studentId: number
   ) => {
-    if (!activeCourseId) return;
+    const key = studentId + "-" + assignment.id;
+    if (!activeCourseId || saving.has(key)) return;
     if (!validateGrade(grade, assignment)) {
       messageApi.error("请输入正确格式的评分");
       return;
     }
+    setSaving(prev => new Set(prev).add(key));
     try {
       await invoke("update_grade", {
         courseId: activeCourseId,
@@ -318,10 +334,22 @@ function GradeWorkspace({
         studentId,
         grade,
       });
+      setConfirmed(prev => ({ ...prev, [key]: grade }));
+      setEditingGrades(previous => {
+        const next = { ...previous };
+        delete next[key];
+        return next;
+      });
       messageApi.success("打分成功", 0.5);
     } catch (error) {
       consoleLog(LOG_LEVEL_ERROR, error);
       messageApi.error(`打分时出错：${error}`);
+    } finally {
+      setSaving(prev => {
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
     }
   };
 
@@ -424,10 +452,10 @@ function GradeWorkspace({
       {contextHolder}
       <Stack spacing={3}>
         <WorkspaceHero
+          onBackToCourses={selectedCourse ? () => setSelectedCourseId(-1) : undefined}
           chipLabel="成绩管理"
           chipIcon={<FactCheckRoundedIcon />}
           title="评分册"
-          description="批量查看学生作业成绩、录入分数，并导出 Excel 成绩表。"
           aside={
             <Box
               sx={{
@@ -464,181 +492,34 @@ function GradeWorkspace({
               icon: <ScheduleRoundedIcon />,
             },
           ] : undefined}
-          footer={selectedCourse && !accessNotice ?
-            <Stack
-              direction={{ xs: "column", md: "row" }}
-              justifyContent="space-between"
-              spacing={1.5}
-            >
-              <Chip label={selectedCourse.name} color="primary" variant="outlined" />
-              <Button
-                variant="outlined"
-                startIcon={<RefreshRoundedIcon />}
-                onClick={refreshGrades}
-                disabled={isLoading}
-              >
-                刷新数据
-              </Button>
-            </Stack>
-          : undefined}
         />
 
-        {accessNotice ?? <Card sx={surfaceCardSx}>
-          <CardContent sx={{ p: { xs: 2.5, md: 3 } }}>
+        {!selectedCourse && !!courses.data.length && !courses.error &&
+          <CourseDirectory courses={courses.data} onSelect={setSelectedCourseId} />}
+        {accessNotice ?? <Box sx={{ minWidth: 0 }}>
+          <Stack direction="row" alignItems="center" justifyContent="space-between" flexWrap="wrap" mb={2}>
             <Tabs
               value={currentView}
               onChange={(_, value) => setCurrentView(value)}
-              sx={{ mb: 3 }}
+              variant="scrollable"
             >
-              <Tab value="overview" label="总览视图" />
-              <Tab value="statistic" label="统计视图" />
+              <Tab value="overview" label="成绩录入" />
+              <Tab value="statistic" label="成绩分布" />
+              <Tab value="export" label="导出成绩" />
             </Tabs>
+            <Button size="small" startIcon={<RefreshRoundedIcon />} onClick={refreshGrades} disabled={isLoading || saving.size > 0}>刷新数据</Button>
+          </Stack>
 
             {isLoading ? (
               <TableSkeleton rows={8} cols={6} />
-            ) : currentView === "overview" ? (
-              <Stack spacing={3}>
-                {rows.length > 0 ? (
-                  <>
-                    <Box
-                      sx={{
-                        borderRadius: "8px",
-                        border: "1px solid",
-                        borderColor: "divider",
-                        overflow: "auto",
-                      }}
-                    >
-                      <Table stickyHeader sx={{ minWidth: 960 }}>
-                        <TableHead>
-                          <TableRow>
-                            <TableCell
-                              sx={{
-                                minWidth: 160,
-                                position: "sticky",
-                                left: 0,
-                                zIndex: 3,
-                                bgcolor: "background.paper",
-                              }}
-                            >
-                              学生
-                            </TableCell>
-                            {assignments.data.map((assignment) => (
-                              <TableCell key={assignment.id} sx={{ minWidth: 220 }}>
-                                <Stack spacing={0.75}>
-                                  <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>
-                                    {assignment.name}
-                                  </Typography>
-                                  <Typography variant="caption" color="text.secondary">
-                                    满分 {assignment.points_possible ?? "-"}
-                                  </Typography>
-                                </Stack>
-                              </TableCell>
-                            ))}
-                          </TableRow>
-                        </TableHead>
-                        <TableBody>
-                          {paginatedRows.map((record) => (
-                            <TableRow key={String(record.key)} hover>
-                              <TableCell
-                                sx={{
-                                  position: "sticky",
-                                  left: 0,
-                                  zIndex: 2,
-                                  bgcolor: "background.paper",
-                                  fontWeight: 600,
-                                }}
-                              >
-                                {String(record.username)}
-                              </TableCell>
-                              {assignments.data.map((assignment) => {
-                                const submission = record[
-                                  assignment.id
-                                ] as Submission | undefined;
-                                const isEnded = assignmentIsEnded(assignment);
-                                const readonlyGrade =
-                                  assignment.needs_grading_count === null;
-                                const notSubmitted =
-                                  isEnded &&
-                                  submission?.workflow_state === "unsubmitted";
-                                const inputKey = `${record.userId}-${assignment.id}`;
-                                const displayedValue =
-                                  editingGrades[inputKey] ??
-                                  (submission?.grade ? String(submission.grade) : "");
-
-                                return (
-                                  <TableCell key={`${record.key}-${assignment.id}`}>
-                                    <Stack spacing={1}>
-                                      <TextField
-                                        value={displayedValue}
-                                        disabled={readonlyGrade}
-                                        size="small"
-                                        placeholder="输入分数"
-                                        onChange={(event) =>
-                                          setEditingGrades((prev) => ({
-                                            ...prev,
-                                            [inputKey]: event.target.value,
-                                          }))
-                                        }
-                                        onKeyDown={(event) => {
-                                          if (event.key !== "Enter") {
-                                            return;
-                                          }
-                                          void handleGrade(
-                                            (event.currentTarget as HTMLInputElement).value,
-                                            assignment,
-                                            Number(record.userId)
-                                          );
-                                        }}
-                                      />
-                                      <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap>
-                                        {submission?.late ? (
-                                          <Chip size="small" label="迟交" color="info" variant="outlined" />
-                                        ) : null}
-                                        {notSubmitted ? (
-                                          <Chip size="small" label="未提交" color="error" variant="outlined" />
-                                        ) : null}
-                                        {readonlyGrade ? (
-                                          <Chip size="small" label="只读" variant="outlined" />
-                                        ) : (
-                                          <Chip size="small" label="回车保存" color="primary" variant="outlined" />
-                                        )}
-                                      </Stack>
-                                    </Stack>
-                                  </TableCell>
-                                );
-                              })}
-                            </TableRow>
-                          ))}
-                        </TableBody>
-                      </Table>
-                    </Box>
-
-                    <TablePagination
-                      component="div"
-                      count={rows.length}
-                      page={page}
-                      onPageChange={(_, nextPage) => setPage(nextPage)}
-                      rowsPerPage={rowsPerPage}
-                      onRowsPerPageChange={(event) => {
-                        setRowsPerPage(Number(event.target.value));
-                        setPage(0);
-                      }}
-                      rowsPerPageOptions={[10, 20, 50]}
-                      labelRowsPerPage="每页学生数"
-                      labelDisplayedRows={({ from, to, count }) =>
-                        `${from}-${to} / ${count}`
-                      }
-                    />
-
-                    <Divider />
-
+            ) : currentView === "export" ? (
                     <Stack spacing={2}>
                       <Box>
                         <Typography variant="h6" sx={{ fontWeight: 800 }}>
                           导出成绩
                         </Typography>
                         <Typography variant="body2" color="text.secondary">
-                          将当前评分数据导出为 Excel，便于归档或二次处理。
+                          导出全部学生与全部作业的已保存成绩，包含当前筛选范围外的数据。
                         </Typography>
                       </Box>
                       <Box
@@ -687,12 +568,162 @@ function GradeWorkspace({
                         <Button
                           variant="contained"
                           startIcon={<DownloadRoundedIcon />}
-                          onClick={() => void handleExport()}
+                          disabled={!rows.length || saving.size > 0} onClick={() => void handleExport()}
                         >
                           导出 Excel
                         </Button>
                       </Box>
                     </Stack>
+            ) : currentView === "overview" ? (
+              <Stack spacing={3}>
+                {rows.length > 0 ? (
+                  <>
+                    <Stack direction="row" gap={1.5} flexWrap="wrap" alignItems="center">
+                      <TextField label="查找学生" size="small" placeholder="姓名、学号或邮箱" type="search"
+                        sx={{ flex: "1 1 210px", maxWidth: 340 }} value={search}
+                        onChange={event => { setSearch(event.target.value); setPage(0); }} />
+                      <TextField label="作业" select size="small" value={assignmentFilter}
+                        sx={{ flex: "1 1 240px", maxWidth: 410, minWidth: 0 }}
+                        SelectProps={{ displayEmpty: true }} slotProps={{ inputLabel: { shrink: true } }}
+                        onChange={event => setAssignmentFilter(event.target.value)}>
+                        <MenuItem value="">全部作业</MenuItem>
+                        {assignments.data.map(item => <MenuItem key={item.id} value={String(item.id)}>{item.name}</MenuItem>)}
+                      </TextField>
+                      <Typography variant="body2" color="text.secondary" sx={{ ml: "auto" }}>匹配 {matchingRows.length} 人 · 回车保存分数</Typography>
+                    </Stack>
+                    <Box sx={{ overflow: "auto", maxHeight: "calc(100dvh - 340px)", minHeight: 140 }}>
+                      <Table stickyHeader size="small" aria-label="成绩录入">
+                        <TableHead>
+                          <TableRow>
+                            <TableCell
+                              sx={{
+                                minWidth: 160,
+                                position: "sticky",
+                                left: 0,
+                                zIndex: 3,
+                                bgcolor: "background.paper",
+                              }}
+                            >
+                              学生
+                            </TableCell>
+                            {displayedAssignments.map((assignment) => (
+                              <TableCell key={assignment.id} sx={{ minWidth: 156 }}>
+                                <Stack spacing={0.75}>
+                                  <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>
+                                    {assignment.name}
+                                  </Typography>
+                                  <Typography variant="caption" color="text.secondary">
+                                    满分 {assignment.points_possible ?? "-"}
+                                  </Typography>
+                                </Stack>
+                              </TableCell>
+                            ))}
+                          </TableRow>
+                        </TableHead>
+                        <TableBody>
+                          {paginatedRows.map((record) => (
+                            <TableRow key={String(record.key)} hover>
+                              <TableCell
+                                sx={{
+                                  position: "sticky",
+                                  left: 0,
+                                  zIndex: 2,
+                                  bgcolor: "background.paper",
+                                  fontWeight: 600,
+                                }}
+                              >
+                                {String(record.username)}
+                              </TableCell>
+                              {displayedAssignments.map((assignment) => {
+                                const submission = record[
+                                  assignment.id
+                                ] as Submission | undefined;
+                                const isEnded = assignmentIsEnded(assignment);
+                                const readonlyGrade =
+                                  assignment.needs_grading_count === null;
+                                const notSubmitted =
+                                  isEnded &&
+                                  submission?.workflow_state === "unsubmitted";
+                                const inputKey = `${record.userId}-${assignment.id}`;
+                                const saved = confirmed[inputKey] ?? submission?.grade ?? "";
+                                const displayedValue = editingGrades[inputKey] ?? saved;
+                                const dirty = displayedValue !== saved;
+                                const busy = saving.has(inputKey);
+
+                                return (
+                                  <TableCell key={`${record.key}-${assignment.id}`}>
+                                    <Stack spacing={1}>
+                                      <TextField
+                                        value={displayedValue}
+                                        disabled={readonlyGrade || busy}
+                                        inputProps={{ "aria-label": record.username + " · " + assignment.name }}
+                                        sx={{ maxWidth: 190, "& fieldset": { borderColor: dirty ? "warning.main" : "transparent" },
+                                          "& input": { fontVariantNumeric: "tabular-nums", py: 0.75 },
+                                          "&:hover": { bgcolor: "action.hover" } }}
+                                        size="small"
+                                        placeholder="输入分数"
+                                        onChange={(event) =>
+                                          setEditingGrades((prev) => ({
+                                            ...prev,
+                                            [inputKey]: event.target.value,
+                                          }))
+                                        }
+                                        onKeyDown={(event) => {
+                                          if (event.nativeEvent.isComposing || event.repeat) return;
+                                          if (event.key === "Escape") {
+                                            setEditingGrades(prev => ({ ...prev, [inputKey]: saved }));
+                                            return;
+                                          }
+                                          if (event.key !== "Enter" || !dirty || busy) return;
+                                          void handleGrade(
+                                            displayedValue,
+                                            assignment,
+                                            Number(record.userId)
+                                          );
+                                        }}
+                                      />
+                                      {(submission?.late || notSubmitted || readonlyGrade || dirty) && <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap>
+                                        {submission?.late ? (
+                                          <Chip size="small" label="迟交" color="info" variant="outlined" />
+                                        ) : null}
+                                        {notSubmitted ? (
+                                          <Chip size="small" label="未提交" color="error" variant="outlined" />
+                                        ) : null}
+                                        {readonlyGrade ? (
+                                          <Chip size="small" label="只读" variant="outlined" />
+                                        ) : dirty && (
+                                          <Typography variant="caption" color="warning.main">{busy ? "保存中…" : "回车保存 · Esc 还原"}</Typography>
+                                        )}
+                                      </Stack>}
+                                    </Stack>
+                                  </TableCell>
+                                );
+                              })}
+                            </TableRow>
+                          ))}
+                        </TableBody>
+                      </Table>
+                    </Box>
+
+                    <TablePagination
+                      component="div"
+                      count={matchingRows.length}
+                      page={page}
+                      onPageChange={(_, nextPage) => setPage(nextPage)}
+                      rowsPerPage={rowsPerPage}
+                      onRowsPerPageChange={(event) => {
+                        setRowsPerPage(Number(event.target.value));
+                        setPage(0);
+                      }}
+                      rowsPerPageOptions={[10, 20, 50]}
+                      labelRowsPerPage="每页学生数"
+                      labelDisplayedRows={({ from, to, count }) =>
+                        `${from}-${to} / ${count}`
+                      }
+                    />
+
+                    {!matchingRows.length && <Typography color="text.secondary">找不到匹配的学生</Typography>}
+
                   </>
                 ) : (
                   <Alert severity="info" sx={{ borderRadius: "18px" }}>
@@ -701,7 +732,7 @@ function GradeWorkspace({
                 )}
               </Stack>
             ) : (
-              <Stack spacing={3}>
+              statistics && <Stack spacing={3}>
                 {statistics.total.total > 0 ? (
                   <Card
                     sx={{
@@ -759,8 +790,7 @@ function GradeWorkspace({
                 ) : null}
               </Stack>
             )}
-          </CardContent>
-        </Card>}
+        </Box>}
       </Stack>
     </>
   );

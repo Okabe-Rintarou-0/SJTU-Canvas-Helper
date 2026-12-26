@@ -1,3 +1,5 @@
+import CourseDirectory from "../components/course_directory";
+import { usePreference } from "../lib/workspace_preferences";
 import GroupRoundedIcon from "@mui/icons-material/GroupRounded";
 import { downloadCourseContext } from "../lib/downloads";
 import { invoke } from "@tauri-apps/api/core";
@@ -7,8 +9,8 @@ import {
   Alert,
   Box,
   Button,
-  Card,
-  CardContent,
+  ToggleButton,
+  ToggleButtonGroup,
   Checkbox,
   IconButton,
   MenuItem,
@@ -38,7 +40,7 @@ import { useAppMessage } from "../lib/message";
 import { CourseMember, ExportUsersConfig, User } from "../lib/model";
 import { formatDate } from "../lib/utils";
 
-import { surfaceCardSx } from "../lib/styles";
+
 
 const roleNames = new Map([
   ["StudentEnrollment", "学生"],
@@ -112,6 +114,8 @@ function memberSortValue(row: ReturnType<typeof memberRow>, key: SortColumn) {
 export default function UsersPage() {
   const [messageApi, contextHolder] = useAppMessage();
   const [operating, setOperating] = useState(false);
+  const [view, setView] = usePreference("canvas-members-view", ["directory", "details"] as const);
+  const [query, setQuery] = useState("");
   const [users, setUsers] = useState<CourseMember[]>([]);
   const [selectedUserIds, setSelectedUserIds] = useState<Set<number>>(new Set());
   const [filters, setFilters] = useState<Partial<Record<MemberColumn["key"], string>>>({ role: "StudentEnrollment" });
@@ -132,6 +136,7 @@ export default function UsersPage() {
     let active = true;
     setOperating(true);
     setUsers([]);
+    setQuery("");
     setSelectedUserIds(new Set());
     setPage(0);
     void invoke<CourseMember[]>("list_course_members", { courseId })
@@ -157,13 +162,15 @@ export default function UsersPage() {
         : memberCollator.compare(String(left), String(right)));
     });
   }, [rows, sort]);
-  const filteredRows = useMemo(() => orderedRows.filter((row) => columns.every(({ key, kind }) => {
+  const filteredRows = useMemo(() => orderedRows.filter((row) =>
+    [row.cells.name, row.cells.login, row.cells.email, row.cells.id].some(value => (value ?? "").toLowerCase().includes(query.trim().toLowerCase())) &&
+    columns.every(({ key, kind }) => {
     const filter = filters[key]?.trim();
     if (!filter) return true;
     if (kind === "role") return filter === "unknown" ? !row.roles.size : row.roles.has(filter);
     if (kind === "date") return row.cells[key].slice(0, 10).replace(/\//g, "-") === filter;
     return row.cells[key].toLowerCase().includes(filter.toLowerCase());
-  })), [filters, orderedRows]);
+  })), [query, filters, orderedRows]);
   const filteredUsers = useMemo(() => filteredRows.map(({ user }) => user), [filteredRows]);
   const selectedUsers = useMemo(
     () => orderedRows.map(({ user }) => user).filter((user) => selectedUserIds.has(user.id)),
@@ -171,7 +178,7 @@ export default function UsersPage() {
   );
   const visibleSelectedCount = filteredUsers.filter((user) => selectedUserIds.has(user.id)).length;
   const paginatedRows = filteredRows.slice(page * rowsPerPage, (page + 1) * rowsPerPage);
-  const hasFilters = Object.values(filters).some((filter) => filter?.trim());
+  const hasFilters = !!query.trim() || Object.values(filters).some((filter) => filter?.trim());
 
   const changeSort = (key: SortColumn) => {
     setSort((current) => ({
@@ -222,10 +229,10 @@ export default function UsersPage() {
       {contextHolder}
       <Stack spacing={2}>
         <WorkspaceHero
+          onBackToCourses={selectedCourse ? () => setSelectedCourseId(-1) : undefined}
           chipLabel="成员导出"
           chipIcon={<GroupRoundedIcon />}
           title="课程成员"
-          description="筛选课程成员并导出 Excel 名单。"
           aside={
             <Box sx={{ width: { xs: "100%", lg: 640 } }}>
               <CourseSelect
@@ -238,14 +245,32 @@ export default function UsersPage() {
           }
         />
 
-        <Card sx={surfaceCardSx}>
-          <CardContent sx={{ p: { xs: 1.5, sm: 2 }, "&:last-child": { pb: 2 } }}>
+        {!selectedCourse && courses.data.length > 0 ? <CourseDirectory courses={courses.data} onSelect={setSelectedCourseId} /> :
             <Stack spacing={1.25}>
               {selectedCourse && operating ? (
                 <TableSkeleton rows={8} cols={10} />
               ) : selectedCourse && users.length > 0 ? (
                 <>
+                  <Stack direction="row" gap={1.5} alignItems="center" flexWrap="wrap">
+                    <TextField size="small" type="search" label="查找成员" placeholder="姓名、学号或邮箱" value={query}
+                      onChange={event => { setQuery(event.target.value); setPage(0); }} sx={{ flex:"1 1 210px", maxWidth: 360 }} />
+                    <TextField select size="small" label="身份" value={filters.role || "all"} sx={{ minWidth: 125 }}
+                      onChange={event => changeFilter("role", event.target.value === "all" ? "" : event.target.value)}>
+                      <MenuItem value="all">全部身份</MenuItem>
+                      {[...roles].map(role => <MenuItem key={role} value={role}>{roleNames.get(role) ?? role}</MenuItem>)}
+                      <MenuItem value="unknown">未知身份</MenuItem>
+                    </TextField>
+                    <Typography variant="body2" color="text.secondary" sx={{ mr: "auto" }}>{filteredUsers.length} 人</Typography>
+                    <ToggleButtonGroup exclusive value={view} size="small" aria-label="成员视图"
+                      onChange={(_, value) => { if (value) setView(value); }}>
+                      <ToggleButton value="directory">通讯录</ToggleButton><ToggleButton value="details">完整字段</ToggleButton>
+                    </ToggleButtonGroup>
+                  </Stack>
                   <Stack direction="row" gap={1} alignItems="center" flexWrap="wrap">
+                    {Object.keys(filters).some(key => key !== "role" && filters[key as MemberColumn["key"]]) &&
+                      <Button size="small" onClick={() => { setFilters({ role: filters.role }); setPage(0); }}>清除字段筛选</Button>}
+                    {!!selectedUsers.length && <Button size="small" onClick={() => setSelectedUserIds(new Set())}>清空选择 · {selectedUsers.length} 人</Button>}
+                    <Box sx={{ mr: "auto" }} />
                     <TextField
                       size="small"
                       label="导出文件名"
@@ -267,14 +292,35 @@ export default function UsersPage() {
                       导出所选
                     </Button>
                   </Stack>
-                  <Box
-                    sx={{
-                      borderRadius: "8px",
-                      border: "1px solid",
-                      borderColor: "divider",
-                      overflow: "auto",
-                    }}
-                  >
+                  {view === "directory" ? <Box>
+                    <Stack direction="row" alignItems="center" gap={1}>
+                      <Checkbox size="small" inputProps={{ "aria-label": "选择全部筛选结果" }}
+                        checked={!!filteredUsers.length && visibleSelectedCount === filteredUsers.length}
+                        indeterminate={!!visibleSelectedCount && visibleSelectedCount < filteredUsers.length}
+                        disabled={!filteredUsers.length} onChange={(_, checked) => toggleMembers(filteredUsers, checked)} />
+                      <TableSortLabel active={sort?.key === "name"} direction={sort?.key === "name" ? sort.direction : "asc"}
+                        onClick={() => changeSort("name")}>姓名</TableSortLabel>
+                      <Typography variant="caption" color="text.secondary">选择全部筛选结果</Typography>
+                    </Stack>
+                    <Box component="ul" sx={{ listStyle: "none", m: 0, p: 0, display: "grid", columnGap: 4,
+                      gridTemplateColumns: "repeat(auto-fill,minmax(min(100%, 340px),1fr))" }}>
+                      {paginatedRows.map(({ user, cells }) => <Box component="li" key={user.id} sx={{ borderTop: 1, borderColor: "divider" }}>
+                        <Stack component="label" direction="row" alignItems="center" gap={1.25} sx={{ py: 1.75,
+                          cursor: "pointer", bgcolor: selectedUserIds.has(user.id) ? "action.selected" : undefined,
+                          "&:hover": { bgcolor:"action.hover" } }}>
+                          <Checkbox size="small" checked={selectedUserIds.has(user.id)} inputProps={{ "aria-label": "选择 " + user.name }}
+                            onChange={(_, checked) => toggleMembers([user], checked)} />
+                          <Box sx={{ minWidth: 0, overflowWrap:"anywhere" }}>
+                            <Typography variant="body1" fontWeight={600}>{user.name}
+                              <Typography component="span" sx={{ ml:1 }} variant="caption" color="text.secondary">{cells.role}</Typography>
+                            </Typography>
+                            <Typography variant="body2" color="text.secondary">{[cells.login, cells.email].filter(Boolean).join(" · ")}</Typography>
+                          </Box>
+                        </Stack>
+                      </Box>)}
+                    </Box>
+                    {!filteredUsers.length && <Typography py={5} color="text.secondary" align="center">没有符合条件的成员</Typography>}
+                  </Box> : <Box sx={{ overflow: "auto" }}>
                     <Table
                       size="small"
                       aria-label="课程成员"
@@ -362,7 +408,7 @@ export default function UsersPage() {
                         })}
                       </TableBody>
                     </Table>
-                  </Box>
+                  </Box>}
                   {filterMenu && (
                     <Popover
                       open
@@ -435,9 +481,7 @@ export default function UsersPage() {
                   {selectedCourse ? "本课程暂无成员" : "请选择课程"}
                 </Alert>
               )}
-            </Stack>
-          </CardContent>
-        </Card>
+            </Stack>}
       </Stack>
     </BasicLayout>
   );

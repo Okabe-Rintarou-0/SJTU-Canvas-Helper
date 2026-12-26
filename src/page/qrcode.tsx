@@ -1,8 +1,9 @@
+import CourseDirectory from "../components/course_directory";
 import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
 import QrCode2RoundedIcon from "@mui/icons-material/QrCode2Rounded";
 import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
-import { Alert, Box, Button, Card, CardActionArea, CardContent, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, InputAdornment, Stack, TextField, Typography } from "@mui/material";
+import { Alert, Box, Button, CardActionArea, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, InputAdornment, Stack, TextField, Typography } from "@mui/material";
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -11,7 +12,7 @@ import BasicLayout from "../components/layout";
 import { WorkspaceHero } from "../components/workspace_hero";
 import { useCourses, useSelectedCourse } from "../lib/hooks";
 import { QRCodeScanReport, QRCodeScanResult } from "../lib/model";
-import { surfaceCardSx } from "../lib/styles";
+
 
 export default function QRCodePage() {
   const { selectedCourseId, setSelectedCourseId } = useSelectedCourse();
@@ -79,7 +80,9 @@ export default function QRCodePage() {
   return (
     <BasicLayout>
       <Stack spacing={2.5}>
-        <WorkspaceHero chipLabel="二维码管理" chipIcon={<QrCode2RoundedIcon />} title="二维码识别"
+        <WorkspaceHero
+          onBackToCourses={selectedCourse ? () => setSelectedCourseId(-1) : undefined}
+          chipLabel="二维码管理" chipIcon={<QrCode2RoundedIcon />} title="二维码识别"
           description="识别课程文件中的图片二维码，支持反色码、内容复制与原图核对。"
           aside={
             <Box sx={{ width: { xs: "100%", lg: 480 }, minWidth: 0 }}>
@@ -101,8 +104,10 @@ export default function QRCodePage() {
           }
         />
 
-        <Card sx={surfaceCardSx}>
-          <CardContent sx={{ p: { xs: 2, md: 2.5 } }}>
+        {!selectedCourse && courses.data.length > 0
+          ? <Stack gap={1}><Typography color="text.secondary">请先在上方选择课程。</Typography>
+              <CourseDirectory courses={courses.data} onSelect={setSelectedCourseId} /></Stack>
+          :
             <Stack spacing={2}>
               <TextField size="small" fullWidth label="搜索识别结果" value={keyword} onChange={(event) => setKeyword(event.target.value)}
                 placeholder="按文件名或二维码内容搜索…" disabled={!report?.results.length}
@@ -120,30 +125,28 @@ export default function QRCodePage() {
                     <CircularProgress /><Typography variant="body2" color="text.secondary">正在扫描，请稍候…</Typography>
                   </Stack>
                 ) : filteredResults.length ? (
-                  <Box sx={{ display: "grid", gap: 2, gridTemplateColumns: { xs: "minmax(0, 1fr)", sm: "repeat(2, minmax(0, 1fr))", xl: "repeat(3, minmax(0, 1fr))" } }}>
-                    {filteredResults.map((result) => (
-                      <Card key={result.file.id} variant="outlined" sx={{ minWidth: 0, boxShadow: "none" }}>
-                        <CardActionArea onClick={() => setPreviewImage(result)} aria-label={`查看原图：${result.file.display_name}`}>
+                  <Stack spacing={2}>
+                    {filteredResults.map(result => (
+                      <Box key={result.file.id} sx={{ display: "grid", alignItems: "start", pt: 2, borderTop: 1, borderColor: "divider",
+                        gridTemplateColumns: { xs: "minmax(0, 1fr)", sm: "180px minmax(0, 1fr)" }, gap: 3 }}>
+                        <CardActionArea onClick={() => setPreviewImage(result)} aria-label={"查看原图：" + result.file.display_name}>
                           <Box component="img" src={result.file.url} alt={result.file.display_name}
-                            sx={{ width: "100%", height: 240, objectFit: "contain", display: "block", bgcolor: "action.hover" }} />
-                          <CardContent sx={{ p: 2 }}>
-                            <Typography variant="subtitle1" sx={{ fontWeight: 700, overflowWrap: "anywhere" }}>{result.file.display_name}</Typography>
-                            <Typography variant="caption" color="text.secondary">识别到 {result.contents.length} 个二维码 · 点击查看完整原图</Typography>
-                          </CardContent>
+                            sx={{ width: "100%", height: 150, objectFit: "contain", display: "block", bgcolor: "action.hover" }} />
                         </CardActionArea>
-                        <Box sx={{ px: 2, pb: 2 }}>{renderContents(result.contents)}</Box>
-                      </Card>
+                        <Stack gap={1.25}>
+                          <Typography variant="subtitle1" fontWeight={700} sx={{ overflowWrap: "anywhere" }}>{result.file.display_name}</Typography>
+                          {renderContents(result.contents)}
+                        </Stack>
+                      </Box>
                     ))}
-                  </Box>
+                  </Stack>
                 ) : <Alert severity="info">
                   {!selectedCourse ? "请先在上方选择课程。" : keyword.trim() ? "没有匹配的识别结果，请调整搜索条件。"
                     : report?.image_files === 0 ? "课程文件中没有可扫描的独立图片；PDF／PPT 内的二维码暂不在扫描范围内。"
                     : report?.failed_images === report?.image_files && report?.failed_images ? "本次图片均扫描失败，请重试。"
                     : "扫描完成，暂未识别到二维码。可核对原图清晰度，或在课程文件更新后重新扫描。"}
                 </Alert>}
-            </Stack>
-          </CardContent>
-        </Card>
+            </Stack>}
       </Stack>
       <Dialog open={Boolean(previewImage)} onClose={() => setPreviewImage(null)} fullWidth maxWidth="md" aria-labelledby="qrcode-preview-title">
         <DialogTitle id="qrcode-preview-title">{previewImage?.file.display_name}</DialogTitle>

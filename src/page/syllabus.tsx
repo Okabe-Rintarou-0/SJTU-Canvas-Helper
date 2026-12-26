@@ -2,6 +2,7 @@ import AutoStoriesRoundedIcon from "@mui/icons-material/AutoStoriesRounded";
 import { Box } from "@mui/material";
 import { useEffect, useRef } from "react";
 
+import CourseDirectory from "../components/course_directory";
 import CourseSelect from "../components/course_select";
 import BasicLayout from "../components/layout";
 import { ReferencedConversationDock } from "../components/canvas_agent_dock";
@@ -29,10 +30,10 @@ export default function SyllabusPage() {
     <BasicLayout><ReferencedConversationDock courses={courses} priorityCourseId={syllabusCourseId}>
       <Box sx={{ minHeight: "100%", color: "text.primary" }}>
         <WorkspaceHero
+          onBackToCourses={syllabusCourseId ? () => setSelectedCourseId(-1) : undefined}
           chipLabel="教学大纲"
           chipIcon={<AutoStoriesRoundedIcon />}
           title="教学大纲"
-          description="查看课程发布的 HTML 教学大纲，了解考核方式与授课安排。"
           aside={
             <Box
               sx={{
@@ -49,7 +50,9 @@ export default function SyllabusPage() {
           }
         />
 
-        <SyllabusContent courseId={syllabusCourseId} />
+        {!syllabusCourseId && courses.length > 0
+          ? <CourseDirectory courses={courses} onSelect={setSelectedCourseId} />
+          : <SyllabusContent courseId={syllabusCourseId} />}
       </Box>
     </ReferencedConversationDock></BasicLayout>
   );
