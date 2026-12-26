@@ -18,7 +18,7 @@ import { canvasAgentSession as session, type AgentConversation, type VideoSummar
 import { EXTERNAL_AGENT_NAMES } from "../lib/external_agents";
 import { useCanvasAgentDock } from "../lib/use_canvas_agent_dock";
 import type { Course } from "../lib/model";
-import { AgentConversationProvider, AgentConversationTitle } from "./agent_provider_icon";
+import { AgentConversationProvider, AgentConversationTitle, UnreadDot } from "./agent_provider_icon";
 import { PdfQuestionContext } from "./preview_pdf_question";
 import { AgentDockAction } from "./agent_dock_action";
 
@@ -89,15 +89,16 @@ function SidebarConversationList({ courseNames, referenceDrag, priorityCourseId,
           const description = [matchLabel, courseName].filter(Boolean).join(" · ") || undefined;
           const current = !referenceDrag && session.sidebarConversationId() === chat.id;
           return <ListItemButton component="li" key={chat.id} selected={summaryChoices ? !!match : current || referenceDrag?.target === chat.id}
-            aria-current={current ? "true" : undefined} aria-description={description}
+            aria-current={current ? "true" : undefined} aria-description={chat.unread ? ["未读", description].filter(Boolean).join(" · ") : description}
             aria-label={`${title} · ${summaryKind ? SUMMARY_KIND_LABELS[summaryKind] : agentLabel}`}
             data-agent-drop-target={referenceDrag && !managingData ? chat.id : undefined} disabled={managingData}
             onClick={onSelect ? () => onSelect(chat.id) : undefined}
             sx={{ gap: 0.75, px: 0.75, py: 0.75, mb: 0.25, minHeight: 34, borderRadius: "6px", minWidth: 0 }}>
             <AgentConversationProvider provider={chat.provider} agentLabel={agentLabel} />
             <ListItemText primary={<AgentConversationTitle title={title} summaryKind={summaryKind} />} secondary={description} sx={{ m: 0, minWidth: 0 }}
-              slotProps={{ primary: { title, noWrap: true, sx: { lineHeight: 1.35 } },
+              slotProps={{ primary: { title, noWrap: true, fontWeight: chat.unread ? 600 : undefined, sx: { lineHeight: 1.35 } },
               secondary: { title: description, noWrap: true, variant: "caption", sx: { display: "block", mt: 0.25 } } }} />
+            {chat.unread && !runningIds.includes(chat.id) && <UnreadDot />}
             {runningIds.includes(chat.id) && <CircularProgress size={12} aria-label="正在回复" sx={{ flexShrink: 0 }} />}
           </ListItemButton>;
         })}

@@ -1,16 +1,13 @@
+import { SyncDestination, SyncHeading } from "./sync_destination";
 import { useEffect, useId, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
-  Alert, Box, Button, ButtonBase, Checkbox, Chip, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel,
-  IconButton, LinearProgress, Stack, Step, StepButton, StepLabel, Stepper, TextField, Typography,
+  Alert, Box, Button, Checkbox, Chip, Dialog, DialogActions, DialogContent, FormControlLabel,
+  IconButton, LinearProgress, Stack, TextField, Typography,
 } from "@mui/material";
-import { alpha } from "@mui/material/styles";
 import ArrowForwardRoundedIcon from "@mui/icons-material/ArrowForwardRounded";
-import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
 import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
-import CloudUploadRoundedIcon from "@mui/icons-material/CloudUploadRounded";
-import ComputerRoundedIcon from "@mui/icons-material/ComputerRounded";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import FolderOpenRoundedIcon from "@mui/icons-material/FolderOpenRounded";
 import type { CanvasVideo, VideoInfo } from "../lib/model";
@@ -47,10 +44,7 @@ interface Props {
 }
 
 const defaultTracks = [1, 2];
-const targetOptions = [
-  { value: "local", Icon: ComputerRoundedIcon, title: "同步到本地目录", description: "按课程归档，可离线播放" },
-  { value: "cloud", Icon: CloudUploadRoundedIcon, title: "同步到交大云盘", description: "可云端播放，优先复用本地资料" },
-] as const;
+
 const sectionSx = { border: 1, borderColor: "divider", borderRadius: "8px", p: 1.25, minWidth: 0 };
 const keysFor = (recordings: CanvasVideo[]) => new Set(recordings.map(recordingKey));
 const timeLabel = (value: string) => value?.split(/[ T]/)[1]?.slice(0, 5);
@@ -82,8 +76,6 @@ export default function VideoSyncDialog({ account, course, recordings, selected,
   const ffmpeg = useVideoFfmpeg(visible && kinds.video);
   const [step, setStep] = useState(0);
   const [editingPath, setEditingPath] = useState(false);
-  const radioRefs = useRef<Partial<Record<VideoSyncTarget, HTMLButtonElement | null>>>({});
-  const radioId = useId();
   const [tracks, setTracks] = useState([1]);
   const [trackOptions, setTrackOptions] = useState(defaultTracks);
   const [trackCheck, setTrackCheck] = useState<"checking" | "done" | "failed">();
@@ -248,48 +240,13 @@ export default function VideoSyncDialog({ account, course, recordings, selected,
   const enabled = !!settings && !!items.length && !!assets.length && (!kinds.video || !!tracks.length) && (target === "cloud" || !!settings.localDir.trim());
   const percentage = progress?.total ? Math.min(100, Math.floor(progress.processed / progress.total * 100)) : undefined;
   return <>
-    <Dialog open={visible} onClose={dismiss} maxWidth="md" fullWidth
+    <Dialog aria-labelledby="video-sync-title" open={visible} onClose={dismiss} maxWidth="md" fullWidth
       slotProps={{ paper: { sx: { m: { xs: 2, sm: 3 }, width: "calc(100% - 32px)", maxHeight: "calc(100vh - 32px)" } } }}>
-      <DialogTitle sx={{ px: { xs: 2, sm: 2.5 }, py: 1.25 }}>同步课堂录像与资料</DialogTitle>
-      <DialogContent dividers sx={{ px: { xs: 2, sm: 2.5 }, py: 1.25 }}>
-        <Stack spacing={1.25}>
-          <Stepper activeStep={step} sx={{ "& .MuiStep-root": { px: { xs: 0.25, sm: 0.75 } }, "& .MuiStepLabel-iconContainer": { pr: 0.5 },
-            "& .MuiStepLabel-label": { fontSize: { xs: 12, sm: 14 } }, "& .MuiStepIcon-root": { fontSize: 20 }, "& .MuiStepButton-root": { m: 0, p: 0 } }}>
-            <Step completed={step > 0}>
-              {step === 1 && !planning && !saving ? <StepButton onClick={backToConfig}>配置同步选项</StepButton> : <StepLabel>配置同步选项</StepLabel>}
-            </Step>
-            <Step><StepLabel>检查差异并确认</StepLabel></Step>
-            <Step><StepLabel>执行同步</StepLabel></Step>
-          </Stepper>
+      <SyncHeading id="video-sync-title" title="同步课堂录像与资料" step={step} onBack={planning || saving ? undefined : backToConfig} />
+      <DialogContent dividers sx={{ px: { xs: 2, sm: 2.5 }, py: 2 }}>
+        <Stack spacing={2}>
           {step === 0 && <>
-          <Stack role="radiogroup" aria-label="同步目标" direction={{ xs: "column", sm: "row" }} gap={1}>
-            {targetOptions.map(({ value, Icon, title, description }) => {
-              const selected = target === value;
-              return <ButtonBase key={value} role="radio" aria-label={title} aria-describedby={`${radioId}-${value}`}
-                aria-checked={selected} tabIndex={selected ? 0 : -1} ref={(element) => { radioRefs.current[value] = element; }}
-                onClick={() => changeTarget(value)}
-                onKeyDown={(event) => {
-                  if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
-                  event.preventDefault();
-                  const next = value === "local" ? "cloud" : "local";
-                  changeTarget(next);
-                  radioRefs.current[next]?.focus();
-                }}
-                sx={(theme) => ({ ...sectionSx, py: 0.9, px: 1.25, flex: 1, gap: 1, alignItems: "center", justifyContent: "flex-start",
-                  textAlign: "left", borderColor: selected ? "primary.main" : "divider",
-                  bgcolor: selected ? alpha(theme.palette.primary.main, 0.08) : "background.paper",
-                  "&:hover": { borderColor: "primary.main" },
-                  "&.Mui-focusVisible": { outline: "2px solid", outlineColor: "primary.main", outlineOffset: 2 },
-                })}>
-                <Icon color={selected ? "primary" : "action"} />
-                <Box component="span" sx={{ flex: 1 }}>
-                  <Typography component="span" display="block" variant="body2" fontWeight={700}>{title}</Typography>
-                  <Typography component="span" id={`${radioId}-${value}`} sx={{ display: { xs: "none", sm: "block" }, "@media (max-height: 740px)": { display: "none" } }} variant="caption" color="text.secondary">{description}</Typography>
-                </Box>
-                {selected && <CheckCircleRoundedIcon color="primary" fontSize="small" />}
-              </ButtonBase>;
-            })}
-          </Stack>
+          <SyncDestination target={target} onChange={changeTarget} />
           <Box sx={{ display: "grid", gap: 1, alignItems: "start", gridTemplateColumns: { xs: "minmax(0, 1fr)", sm: "minmax(0, 1fr) minmax(200px, 30%)" } }}>
           <Stack sx={{ ...sectionSx, py: 0.5, bgcolor: "action.hover" }} gap={0.75}>
             <Stack direction="row" gap={1} alignItems="center">
@@ -307,7 +264,7 @@ export default function VideoSyncDialog({ account, course, recordings, selected,
             reset(); setSettings({ ...settings, conflict });
           }} />}
           </Box>
-          <Box sx={{ display: "grid", gap: 1.25, alignItems: "start",
+          <Box sx={{ display: "grid", gap: 2.5, alignItems: "start",
             gridTemplateColumns: { xs: "minmax(0, 1fr)", md: "minmax(0, 1.05fr) minmax(0, 1fr)" } }}>
           <Stack sx={sectionSx} spacing={1}>
             <Typography variant="subtitle2">同步范围</Typography>
@@ -369,7 +326,7 @@ export default function VideoSyncDialog({ account, course, recordings, selected,
               {probeKey && <Button size="small" disabled={trackCheck === "checking" || (lastTrackProbe.current === probeKey && trackCheck === "done")}
                 onClick={() => void checkTracks()}>{trackCheck === "checking" ? "正在检查机位" : "检查更多机位"}</Button>}
             </Stack>
-            <Typography variant="caption" color="text.secondary">教师和屏幕为常见机位，缺少所选机位的小节会自动跳过。</Typography>
+            <Typography variant="caption" color="text.secondary">缺少所选机位的小节会自动跳过。</Typography>
             {lastTrackProbe.current === probeKey && trackCheck === "failed" && <Typography display="block" variant="caption" color="error">机位检查失败，可重试或继续同步。</Typography>}
             {lastTrackProbe.current === probeKey && trackCheck === "done" && <Typography display="block" variant="caption" color="text.secondary">已检查首个可播放小节。</Typography>}
           </Box>

@@ -8,7 +8,8 @@ export function PathSegments({ target, path }: { target: VideoSyncTarget; path: 
   if (target === "cloud") segments.unshift("交大云盘");
   const windows = target === "local" && /^[a-z]:|^\\\\/i.test(path);
   const prefix = target === "cloud" ? "" : /^\\\\/.test(path) ? "\\\\" : path.startsWith("/") ? "/" : "";
-  return <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>
+  if (segments.length > 3) segments.splice(1, segments.length - 3, "…");
+  return <Typography variant="body2" title={path} noWrap>
     {prefix}{segments.map((segment, index) => <Fragment key={index}>
       {index > 0 && <Box component="span" sx={{ color: "text.secondary", px: 0.5 }}>{windows ? "\\" : "/"}</Box>}
       {segment}

@@ -1,7 +1,7 @@
 import { createContext } from "react";
 import type { AgentReference } from "./agent_references";
 
-export type OpenRecording = (reference: Extract<AgentReference, { kind: "video" }>) => boolean;
+export type OpenRecording = (reference: Extract<AgentReference, { kind: "video" | "videoLesson" }>) => boolean;
 
 export const SplitContext = createContext<{ open: boolean; setPage: (page: string) => void }>({ open: false, setPage: () => {} });
 export const PaneSurface = createContext<HTMLElement | null>(null);

@@ -9,6 +9,7 @@ import { isExternalAgentProvider, type ExternalAgentProvider } from "./external_
 export interface VideoPreparedContext { sourceHash: string; text: string }
 
 export interface VideoSummaryCache {
+  unread?: boolean;
   key: string;
   namespace: string;
   title: string;

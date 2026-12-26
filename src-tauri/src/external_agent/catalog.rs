@@ -110,12 +110,13 @@ impl Catalog {
         }
     }
 
-    pub(super) fn add_codex_models(&mut self, response: &Value) {
+    pub(super) fn add_codex_models(&mut self, response: &Value, current: Option<&str>) {
         for item in response["data"].as_array().into_iter().flatten() {
             let Some(model) = item["model"].as_str().or_else(|| item["id"].as_str()) else {
                 continue;
             };
-            if self.codex_efforts.contains_key(model) {
+            if model.trim().is_empty() || (item["hidden"] == true && current != Some(model))
+                || self.codex_efforts.contains_key(model) {
                 continue;
             }
             self.models.push(Choice {
@@ -149,6 +150,19 @@ impl Catalog {
 
     pub(super) fn configure_codex(&mut self, model: Option<&str>, effort: Option<&str>) {
         if let Some(model) = model {
+            // A custom provider may omit the active thread model from every page.
+            // Keep this server-confirmed ID selectable after the user switches away.
+            if !self.contains(OptionKind::Model, model) {
+                self.models.insert(0, Choice {
+                    value: model.to_owned(),
+                    label: model.to_owned(),
+                    group: None,
+                });
+                let choices = effort.into_iter().map(|value| Choice {
+                    value: value.to_owned(), label: value.to_owned(), group: None,
+                }).collect();
+                self.codex_efforts.insert(model.to_owned(), (choices, effort.map(str::to_owned)));
+            }
             self.model = Some(model.to_owned());
         }
         let info = self
@@ -213,6 +227,22 @@ fn acp_choices(options: &Value, kind: OptionKind, group: Option<&ChoiceGroup>) -
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn codex_keeps_the_active_model_when_catalogs_are_partial() {
+        let mut catalog = Catalog::default();
+        let page = json!({"data":[{"model":"other"},{"model":"private","hidden":true},
+            {"model":"old","hidden":true}]});
+        catalog.add_codex_models(&page, Some("old"));
+        catalog.add_codex_models(&page, Some("old"));
+        assert_eq!(catalog.models.len(), 2);
+        assert!(!catalog.contains(OptionKind::Model, "private"));
+        catalog.configure_codex(Some("custom"), Some("high"));
+        catalog.configure_codex(Some("other"), None);
+        assert!(catalog.contains(OptionKind::Model, "custom"));
+        catalog.configure_codex(Some("custom"), None);
+        assert_eq!(catalog.effort.as_deref(), Some("high"));
+    }
 
     #[test]
     fn preserves_model_ids_and_provider_groups_from_both_acp_catalog_formats() {

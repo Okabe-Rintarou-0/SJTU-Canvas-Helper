@@ -259,11 +259,14 @@ async fn session(id: &str) -> Result<Arc<Session>, String> {
 }
 
 #[tauri::command]
-pub(crate) fn list_external_agents() -> Vec<Provider> {
-    Provider::ALL
-        .into_iter()
-        .filter(|provider| provider.executable().is_some())
-        .collect()
+pub(crate) async fn list_external_agents() -> Vec<Provider> {
+    // PATH can include offline shares. Never scan it on the WebView thread.
+    tauri::async_runtime::spawn_blocking(|| {
+        Provider::ALL
+            .into_iter()
+            .filter(|provider| provider.executable().is_some())
+            .collect()
+    }).await.unwrap_or_default()
 }
 
 #[derive(Serialize)]
@@ -933,25 +936,27 @@ impl Connection {
     }
 
     async fn load_codex_models(&mut self, thread: &Value) -> Result<(), String> {
+        let current = thread["model"].as_str().filter(|id| !id.trim().is_empty());
         let mut cursor = Value::Null;
+        let mut seen = HashSet::new();
         loop {
             let page = self
                 .request(
                     "model/list",
                     json!({
-                        "limit": 50, "cursor": cursor, "includeHidden": false,
+                        "limit": 50, "cursor": cursor, "includeHidden": current.is_some(),
                         "modelProvider": thread["modelProvider"],
                     }),
                 )
                 .await?;
-            self.catalog.add_codex_models(&page);
+            self.catalog.add_codex_models(&page, current);
             cursor = page["nextCursor"].clone();
-            if cursor.is_null() {
+            if !cursor.as_str().is_some_and(|next| !next.is_empty() && seen.insert(next.to_owned())) {
                 break;
             }
         }
         self.catalog
-            .configure_codex(thread["model"].as_str(), thread["reasoningEffort"].as_str());
+            .configure_codex(current, thread["reasoningEffort"].as_str());
         Ok(())
     }
 

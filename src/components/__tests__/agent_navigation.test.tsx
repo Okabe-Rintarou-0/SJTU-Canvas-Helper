@@ -529,9 +529,8 @@ it("continues an unsent conversation after visiting a different conversation", a
   act(() => canvasAgentSession.addDraftReference(source));
   fireEvent.click(screen.getByRole("button", { name: "绑定课程" }));
   const picker = within(screen.getByRole("dialog", { name: "设置会话课程" }));
-  fireEvent.mouseDown(picker.getByRole("combobox", { name: "课程" }));
-  fireEvent.click(screen.getByRole("option", { name: "手动绑定的课程" }));
-  fireEvent.click(picker.getByRole("button", { name: "保存" }));
+  fireEvent.change(picker.getByRole("textbox", { name: "搜索课程或学期" }), { target: { value: "手动" } });
+  fireEvent.click(picker.getByRole("button", { name: /手动绑定的课程/ }));
   fireEvent.click(await screen.findByRole("button", { name: "已有会话 · Canvas Agent" }));
   expect(agentDraft(input)).toBe("");
   expect(screen.queryByRole("button", { name: "课程大纲" })).not.toBeInTheDocument();
@@ -615,7 +614,7 @@ it("attaches a Canvas reference with @ and opens the source selected by the assi
   const picker = await screen.findByRole("dialog", { name: "添加 Canvas 引用" });
   fireEvent.mouseDown(within(picker).getByRole("combobox", { name: "课程" }));
   expect((await screen.findAllByRole("option")).map((item) => item.textContent)).toEqual([
-    "其他课 · Spring 2026", "实验课 · 2025-2026 秋",
+    "其他课 · 2026 春", "实验课 · 2025-2026 秋",
   ]);
   fireEvent.click(screen.getByRole("option", { name: /实验课/ }));
   fireEvent.mouseDown(within(picker).getByRole("combobox", { name: "类型" }));

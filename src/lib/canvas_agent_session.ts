@@ -64,6 +64,7 @@ interface AgentDetails {
 }
 
 export interface AgentConversation {
+  unread?: boolean;
   id: string;
   title: string;
   provider: AgentProvider;
@@ -137,6 +138,7 @@ function isConversation(value: unknown): value is StoredConversation {
       && Number.isSafeInteger(item.fileSummary.fileId) && item.fileSummary.fileId > 0
       && typeof item.fileSummary.id === "string" && typeof item.fileSummary.label === "string"))
     && item.videoSummaryKey === undefined
+    && (item.unread === undefined || typeof item.unread === "boolean")
     && (item.courseScope == null || isCourseScope(item.courseScope))
     && (item.courseId == null || validCourseId(item.courseId))
     && Array.isArray(item.messages) && item.messages.every((message) => message
@@ -453,7 +455,7 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
         if (videoKey !== undefined) {
           const previous = this.videoEntries.get(videoKey);
           if (!previous) throw new Error("找不到课堂总结历史");
-          const entry = { ...previous, title: conversation.title, courseId: conversation.courseId,
+          const entry = { ...previous, unread: conversation.unread, title: conversation.title, courseId: conversation.courseId,
             canvasModelProfile: conversation.canvasModelProfile, nativeSessionId: conversation.nativeSessionId,
             manualTitle: conversation.manualTitle, titleSyncPending: conversation.titleSyncPending, nativeTitle: conversation.nativeTitle,
             messages: conversation.messages, savedAt: conversation.updatedAt };
@@ -469,6 +471,12 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
     this.writes.set(id, write);
     await write;
     if (this.writes.get(id) === write) this.writes.delete(id);
+  }
+
+  markRead(id: string) {
+    const chat = this.conversation(id);
+    if (!chat?.unread || this.removingId === id || this.state.managingData || isAccountTransitioning()) return;
+    return this.save({ ...chat, unread: false });
   }
 
   private saveMessages(conversation: AgentConversation, update?: Partial<Pick<AgentConversation, "title" | "courseId" | "nativeTitle" | "manualTitle" | "titleSyncPending">>) {
@@ -581,6 +589,12 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
     }
   }
 
+  // A split Agents pane also serves as the companion for the other page.
+  // Reopening the drawer should resume that editor without consuming pending drops.
+  rememberCompanion = () => {
+    if (!this.navigationBlocked && !this.state.managingData) this.sidebarRuntime = this.active;
+  };
+
   sidebarIsActive = () => this.sidebarRuntime === this.active;
 
   sidebarConversationId = () => this.sidebarRuntime?.view.currentId;
@@ -608,12 +622,12 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
     return true;
   };
 
-  openSidebarQuestion = async (reference: AgentReference, reuse: "matchingCourse" | "active" | "draft" = "matchingCourse") => {
+  openSidebarQuestion = async (reference: AgentReference, reuse: "matchingCourse" | "active" | "visible" | "draft" = "matchingCourse") => {
     const generation = this.generation;
     await this.loadHistory();
     if (this.generation !== generation || this.navigationBlocked || this.state.managingData) return "unavailable";
     const courseId = canvasReferenceCourseId(reference);
-    const runtime = reuse === "draft" ? undefined : this.sidebarRuntime;
+    const runtime = reuse === "draft" ? undefined : reuse === "visible" ? this.active : this.sidebarRuntime;
     const chat = this.conversation(runtime?.view.currentId);
     const matchesCourse = (boundCourse?: number | null) => !courseId || boundCourse == null || boundCourse === courseId;
     if (runtime && this.alive(runtime)
@@ -643,14 +657,35 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
   };
 
   removeDraftReference = (id: string) => {
-    this.update({ draftReferences: this.active.view.draftReferences.filter((reference) => reference.id !== id) });
+    const runtime = this.active;
+    const { draftReferences, input, draftInstruction, draftGenerateVideoTopics } = runtime.view;
+    const remaining = draftReferences.filter(reference => reference.id !== id);
+    if (remaining.length === draftReferences.length) return;
+    const summary = !!runtime.draftKey || draftInstruction !== undefined || draftGenerateVideoTopics !== undefined;
+    if (!summary || referencedRecordings(remaining).length) {
+      this.update({ draftReferences: remaining });
+      return;
+    }
+
+    // Forget the per-recording draft so the next Summary click starts with
+    // its recordings attached. Never overwrite an unrelated unsent message.
+    if (runtime.draftKey) {
+      this.prefilledDrafts.delete(runtime.draftKey);
+      runtime.draftKey = undefined;
+      runtime.summaryKind = undefined;
+      if (!hasDraftContent(this.draft)) this.draft = runtime;
+    }
+    this.update({
+      draftReferences: remaining, draftInstruction: undefined, draftGenerateVideoTopics: undefined,
+      input: input.startsWith(VIDEO_SUMMARY_REQUEST) ? input.slice(VIDEO_SUMMARY_REQUEST.length).trimStart() : input,
+    });
   };
 
   hasUnsentDraft = () => hasDraftContent(this.draft);
 
   private openDraft(provider: AgentProvider, selection?: SidebarSelection, draftKey?: string,
-    initial?: Pick<ConversationView, "input" | "draftReferences" | "draftCourseId"> & VideoSummaryDraftOptions & Pick<ConversationRuntime, "summaryKind">) {
-    const previous = draftKey ? this.prefilledDrafts.get(draftKey) : this.draft;
+    initial?: Pick<ConversationView, "input" | "draftReferences" | "draftCourseId"> & VideoSummaryDraftOptions & Pick<ConversationRuntime, "summaryKind">,
+    previous: ConversationRuntime | undefined = draftKey ? this.prefilledDrafts.get(draftKey) : this.draft) {
     if (previous?.view.provider === provider) {
       this.activate(previous, selection);
       return;
@@ -670,7 +705,7 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
     }
     const runtime = { view, epoch: this.generation, draftKey, summaryKind: previous?.summaryKind ?? summaryKind };
     if (draftKey) this.prefilledDrafts.set(draftKey, runtime);
-    else this.draft = runtime;
+    else if (previous === this.draft) this.draft = runtime;
     if (previous && this.sidebarRuntime === previous) this.sidebarRuntime = runtime;
     this.activate(runtime, selection);
   }
@@ -698,8 +733,8 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
   };
 
   changeProvider = (provider: AgentProvider, sidebar = false) => {
-    if ((this.active !== this.draft && !this.active.draftKey) || this.blocked || provider === this.active.view.provider) return;
-    this.openDraft(provider, { sidebar, preservePending: !!this.active.draftKey }, this.active.draftKey);
+    if (this.active.view.currentId || this.blocked || provider === this.active.view.provider) return;
+    this.openDraft(provider, { sidebar, preservePending: this.active !== this.draft }, this.active.draftKey, undefined, this.active);
     return this.savePreferences({ ...this.preferences, provider });
   };
 
@@ -749,7 +784,7 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
   };
 
   setDraftCourse = (courseId: number | null) => {
-    if ((this.active !== this.draft && !this.active.draftKey) || this.navigationBlocked || this.state.managingData
+    if (this.active.view.currentId || this.navigationBlocked || this.state.managingData
       || (courseId !== null && !validCourseId(courseId))) return;
     this.update({ draftCourseId: courseId });
   };
@@ -1091,12 +1126,6 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
       };
       await this.saveMessages(conversation);
       if (!this.alive(runtime)) return;
-      const setActivity = (activity: CanvasAgentActivity) => {
-        const index = activities.findIndex(({ id }) => id === activity.id);
-        activities = index < 0
-          ? [...activities, activity]
-          : activities.map((item, i) => i === index ? activity : item);
-      };
       let frame: number | undefined;
       let lastActivityAt = Date.now();
       const cancelPaint = () => {
@@ -1144,22 +1173,9 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
           response += event.text;
           if (firstText && provider === "canvas" && !runtime.stopping) this.report(runtime, "正在生成回复…");
         }
-        if (event.type === "reasoning") {
-          const previous = activities.find((item) => item.id === event.id);
-          setActivity({ kind: "reasoning", id: event.id, text: (previous?.kind === "reasoning" ? previous.text : "") + event.text });
-        }
-        if (event.type === "plan" && (event.steps.length || activities.some(({ kind }) => kind === "plan"))) {
-          setActivity({ kind: "plan", id: "plan", steps: event.steps });
-        }
-        if (event.type === "tool") {
-          setActivity({ kind: "tool", ...event.tool });
-          if (provider === "canvas" && !runtime.stopping) this.report(runtime, event.tool.status === "running" ? event.tool.label + "…" : "正在处理 Canvas 查询结果…");
-        }
+        activities = updateActivities(activities, event);
+        if (event.type === "tool" && provider === "canvas" && !runtime.stopping) this.report(runtime, toolProgress(event.tool));
         if (event.type === "references") collectReferences(event.references);
-        if (event.type === "subagent") {
-          if (event.replaces) activities = activities.filter(({ id }) => id !== event.replaces);
-          setActivity({ kind: "subagent", ...event.subagent });
-        }
         if ((event.type === "text" && !firstText) || event.type === "reasoning") {
           frame ??= requestAnimationFrame(publish);
         } else {
@@ -1241,7 +1257,7 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
         metadata.nativeTitle = nativeTitle;
         if (!stopped && autoTitle && !conversation.manualTitle && !runtime.manualTitle && conversation.nativeTitle === conversation.title) metadata.title = nativeTitle;
       }
-      await this.saveMessages({ ...conversation, messages: final }, metadata);
+      await this.saveMessages({ ...conversation, messages: final, unread: !stopped }, metadata);
       const saved = this.conversation(conversation.id);
       if (saved?.titleSyncPending && runtime.view.details?.canSetTitle && this.alive(runtime)) {
         await this.syncNativeTitle(runtime, saved);
@@ -1273,7 +1289,7 @@ export class CanvasAgentSession extends AISessionStore<AgentState> {
           references: referenceList,
         }];
         this.patch(runtime, { messages: final });
-        await this.saveMessages({ ...conversation, messages: final });
+        await this.saveMessages({ ...conversation, messages: final, unread: true });
       }
     } finally {
       this.patch(runtime, { loading: false, canStop: false, progress: undefined, interactions: [] });
@@ -1294,11 +1310,42 @@ function restoreSourceReferences(messages: CanvasAgentChatMessage[], references:
 
 function videoConversation(entry: VideoSummaryCache): AgentConversation {
   const courseId = storedCanvasCourseId(entry, summaryCourseIds(entry.namespace).canvasId ?? null);
-  return { id: videoSummaryId(entry.key), videoSummaryKey: entry.key, title: entry.title, provider: entry.provider ?? "canvas",
+  return { id: videoSummaryId(entry.key), videoSummaryKey: entry.key, unread: entry.unread, title: entry.title, provider: entry.provider ?? "canvas",
     nativeSessionId: entry.nativeSessionId, manualTitle: entry.manualTitle, titleSyncPending: entry.titleSyncPending, nativeTitle: entry.nativeTitle,
     videoSummaryNamespace: entry.namespace, courseId, canvasModelProfile: entry.canvasModelProfile,
     updatedAt: entry.savedAt, messages: restoreSourceReferences(entry.messages,
       [...videoSummaryReferences(entry.namespace, entry.scopes).values()]) };
+}
+
+function toolProgress(tool: CanvasAgentToolCall) {
+  return tool.status === "running" ? tool.label + "…" : "正在处理查询结果…";
+}
+
+function updateActivities(activities: CanvasAgentActivity[], event: AgentEvent): CanvasAgentActivity[] {
+  let activity: CanvasAgentActivity;
+  switch (event.type) {
+    case "reasoning": {
+      const previous = activities.find(item => item.id === event.id);
+      activity = { kind: "reasoning", id: event.id, text: (previous?.kind === "reasoning" ? previous.text : "") + event.text };
+      break;
+    }
+    case "plan":
+      if (!event.steps.length && !activities.some(item => item.kind === "plan")) return activities;
+      activity = { kind: "plan", id: "plan", steps: event.steps };
+      break;
+    case "tool":
+      activity = { kind: "tool", ...event.tool };
+      break;
+    case "subagent":
+      if (event.replaces) activities = activities.filter(item => item.id !== event.replaces);
+      activity = { kind: "subagent", ...event.subagent };
+      break;
+    default:
+      return activities;
+  }
+  const index = activities.findIndex(item => item.id === activity.id);
+  if (index < 0) return [...activities, activity];
+  return activities.map((item, i) => i === index ? activity : item);
 }
 
 function finishActivities(activities: CanvasAgentActivity[]): CanvasAgentActivity[] {

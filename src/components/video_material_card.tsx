@@ -1,5 +1,4 @@
 import { Alert, Checkbox, FormControlLabel, Stack, Typography } from "@mui/material";
-import { alpha } from "@mui/material/styles";
 import SmartDisplayRoundedIcon from "@mui/icons-material/SmartDisplayRounded";
 import SlideshowRoundedIcon from "@mui/icons-material/SlideshowRounded";
 import SubtitlesRoundedIcon from "@mui/icons-material/SubtitlesRounded";
@@ -21,11 +20,7 @@ export default function VideoMaterialCard({ kind, checked, onChange, summary, ch
   children: ReactNode;
 }) {
   const { label, Icon } = materials[kind];
-  return <Stack role="group" aria-label={label} spacing={1} sx={(theme) => ({
-    border: 1, borderRadius: "10px", p: 1.25, minWidth: 0,
-    borderColor: checked ? alpha(theme.palette.primary.main, 0.4) : "divider",
-    bgcolor: checked ? alpha(theme.palette.primary.main, 0.04) : "background.paper",
-  })}>
+  return <Stack role="group" aria-label={label} spacing={1} sx={{ borderBottom: 1, borderColor: "divider", py: 1, minWidth: 0 }}>
     <Stack direction="row" alignItems="center" columnGap={1.25} flexWrap="wrap">
       <FormControlLabel sx={{ ml: 0, mr: 0 }} control={<Checkbox size="small" checked={checked} onChange={(_, next) => onChange(next)} />}
         label={<Stack direction="row" alignItems="center" gap={0.75}>

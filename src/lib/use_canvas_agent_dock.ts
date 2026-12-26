@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
+import { SplitDock } from "./split_context";
+import { useCallback, useContext, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { useAccountTransitioning } from "./account_transition";
 import { useReferenceLocation } from "./agent_reference_location";
 import type { AgentReference, PdfExcerptReference } from "./agent_references";
@@ -13,6 +14,7 @@ function positionReferenceDragPreview(element: HTMLDivElement, { x, y }: { x: nu
 }
 
 export function useCanvasAgentDock(active = true) {
+  const inAgent = !!useContext(SplitDock)?.inAgent;
   const [open, setOpen] = useState(false);
   const [showList, setShowList] = useState(false);
   const [summaryChoices, setSummaryChoices] = useState<VideoSummaryChoices>();
@@ -144,6 +146,12 @@ export function useCanvasAgentDock(active = true) {
     show(reference?: AgentReference) {
       if (!available) return;
       if (reference) setSummaryChoices(undefined);
+      if (reference && inAgent) {
+        canvasAgentSession.addDraftReference(reference);
+        setShowList(false);
+        setOpen(true);
+        return;
+      }
       if (reference && !open) {
         void canvasAgentSession.openReferenceDraft(reference, true).then((opened) => {
           if (!opened) return;
@@ -160,9 +168,9 @@ export function useCanvasAgentDock(active = true) {
     askAboutVideo(reference: Extract<AgentReference, { kind: "video" }>) {
       if (!available || canvasAgentSession.getSnapshot().managingData) return false;
       setSummaryChoices(undefined);
-      setOpen(true);
-      void canvasAgentSession.openSidebarQuestion(reference).then((destination) => {
+      void canvasAgentSession.openSidebarQuestion(reference, inAgent ? "visible" : "matchingCourse").then((destination) => {
         if (destination === "unavailable") return;
+        setOpen(true);
         setShowList(destination === "list");
         if (destination === "composer") setComposerFocus((value) => value + 1);
       });
@@ -170,7 +178,7 @@ export function useCanvasAgentDock(active = true) {
     },
     async askAboutPdf(reference: PdfExcerptReference) {
       if (!available) return false;
-      const destination = await canvasAgentSession.openSidebarQuestion(reference, open && !showList ? "active" : "draft");
+      const destination = await canvasAgentSession.openSidebarQuestion(reference, inAgent ? "visible" : open && !showList ? "active" : "draft");
       if (destination === "unavailable") return false;
       setSummaryChoices(undefined);
       setShowList(destination === "list");

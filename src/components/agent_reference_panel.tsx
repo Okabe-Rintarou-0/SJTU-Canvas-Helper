@@ -1,3 +1,6 @@
+import SidebarGrip from "./sidebar_grip";
+import { useWorkspace } from "../lib/workspace_preferences";
+import { courseNumber, courseTitle } from "../lib/course_terms";
 import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
 import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
 import OpenInNewRoundedIcon from "@mui/icons-material/OpenInNewRounded";
@@ -103,6 +106,7 @@ export default function AgentReferencePanel({ windows, activeKey, visible, onSel
   const baseId = useId();
   const { data: courses } = useCourses();
   const courseById = useMemo(() => new Map(courses.map((course) => [course.id, course])), [courses]);
+  const { layout } = useWorkspace();
   const tabId = (key: string) => `${baseId}-tab-${encodeURIComponent(key)}`;
   const panelId = (key: string) => `${baseId}-window-${encodeURIComponent(key)}`;
   const activeTabId = tabId(activeKey);
@@ -130,15 +134,17 @@ export default function AgentReferencePanel({ windows, activeKey, visible, onSel
     minWidth: 0, minHeight: 0, zIndex: 2, bgcolor: "background.paper", borderLeft: 1, borderColor: "divider",
     "&[hidden]": { display: "none" },
   }}>
+    {!overlay && <SidebarGrip label="引用预览" left={layout === "reverse"} from="lg" min={320} max={layout === "equal" ? Math.max(800, window.innerWidth - 740) : 800} close={onHide}
+      preference={layout === "equal" ? "canvas-reference-equal-width" : "canvas-reference-width"} />}
     <Stack direction="row" alignItems="center" sx={{ pr: 0.5, borderBottom: 1, borderColor: "divider" }}>
       <Stack ref={tabList} role="tablist" direction="row" aria-label="引用窗口"
         sx={{ flex: 1, minWidth: 0, minHeight: 38, overflowX: "auto", scrollbarWidth: "thin" }}>
         {windows.map(({ key, reference }, index) => {
           const courseId = canvasReferenceCourseId(reference);
           const course = courseId === undefined ? undefined : courseById.get(courseId);
-          const code = course?.course_code?.trim();
+          const code = course && courseNumber(course);
           const label = course?.name && code && code.length < course.name.length
-            ? reference.label.replace(course.name, () => code) : reference.label;
+            ? reference.label.replace(course.name, () => code) : courseTitle(reference.label);
           const selected = key === activeKey;
           return <Stack role="presentation" key={key} direction="row" alignItems="center"
             sx={{ flexShrink: 0, pr: 0.25, borderBottom: 2, borderColor: selected ? "primary.main" : "transparent" }}>

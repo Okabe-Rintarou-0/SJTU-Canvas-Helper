@@ -6,6 +6,11 @@ import { SUMMARY_KIND_LABELS } from "../lib/agent_summaries";
 import type { ExternalAgentProvider } from "../lib/external_agents";
 import LlmBrandIcon from "./llm_brand_icon";
 
+export function UnreadDot() {
+  return <Box component="span" role="img" aria-label="未读" title="未读"
+    sx={{ width: 7, height: 7, flexShrink: 0, borderRadius: "50%", bgcolor: "primary.main" }} />;
+}
+
 const agentBrand = {
   "claude-code": "claude",
   "grok-build": "grok",

@@ -16,11 +16,11 @@ export default function VideoProcessingOptions({ available, recheck, offerDubbin
         onChange={(_, checked) => onDub(checked)} />} />}
     <WorkspaceSelect size="small" label="字幕内嵌方式" value={available === true ? subtitleEmbed : "none"}
       onChange={(event) => onSubtitleEmbed(event.target.value as SubtitleEmbedMode)} sx={{ width: "100%", maxWidth: 370 }}>
-      <MenuItem value="none">不内嵌字幕（默认）</MenuItem>
+      <MenuItem value="none">不内嵌字幕</MenuItem>
       <MenuItem value="soft" disabled={available !== true}>封装软字幕轨道（无损极速，播放器可开关）</MenuItem>
       <MenuItem value="hard" disabled={available !== true}>硬字幕烧录画面（重编码，耗时较长）</MenuItem>
     </WorkspaceSelect>
-    <Typography variant="caption" color="text.secondary">硬字幕需要重编码，耗时较长。小节没有可用字幕时，仍会导出视频并在结果中提示。</Typography>
+    {subtitleEmbed !== "none" && <Typography variant="caption" color="text.secondary">无字幕时仍导出视频，结果中会标明。</Typography>}
     {available === false && <Stack direction="row" alignItems="center" gap={0.5}>
       <Typography variant="caption" color="text.secondary">未检测到 ffmpeg，安装后可补声和内嵌字幕。</Typography>
       <Button size="small" onClick={recheck}>重新检测</Button>

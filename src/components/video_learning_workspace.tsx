@@ -1,12 +1,14 @@
+import CourseBack from "./course_back";
+import { courseTitle, translateCourseTermSeasons } from "../lib/course_terms";
+import { useWorkspace, splitColumns } from "../lib/workspace_preferences";
+import { RefreshCw, ListVideo, MonitorPlay, ChevronLeft, ChevronRight, CloudUpload, Download, Play, Sparkles } from "lucide-react";
 import { Fragment, useMemo, useState, type ReactNode } from "react";
-import { Box, Button, Card, CardContent, Checkbox, IconButton, LinearProgress, Link as MuiLink, MenuItem, Stack, TextField, Tooltip, Typography } from "@mui/material";
+import { Box, Button, Card, CardContent, Checkbox, IconButton, Link as MuiLink, MenuItem, Stack, TextField, Tooltip, Typography } from "@mui/material";
 import { CanvasAgentReferenceButton } from "./canvas_agent_dock";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
-import PlayArrowRoundedIcon from "@mui/icons-material/PlayArrowRounded";
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
 import SmartDisplayRoundedIcon from "@mui/icons-material/SmartDisplayRounded";
-import CloudUploadRoundedIcon from "@mui/icons-material/CloudUploadRounded";
 import { alpha } from "@mui/material/styles";
 import { canPlayRecording, type VideoSyncStatus } from "../lib/video_sync";
 import type { CanvasVideo, Course } from "../lib/model";
@@ -20,6 +22,9 @@ import type { useCanvasAgentDock } from "../lib/use_canvas_agent_dock";
 
 interface VideoLearningWorkspaceProps {
   course?: Course;
+  onBackToCourses?: () => void;
+  timeline: boolean;
+  directory: ReactNode;
   resolveWeek: ReturnType<typeof videoWeekResolver>;
   courseSelect: ReactNode;
   sessions: VideoSession[];
@@ -34,10 +39,14 @@ interface VideoLearningWorkspaceProps {
   refreshing: boolean;
   alerts: ReactNode;
   tools: ReactNode;
+  sync?: ReactNode;
   live: ReactNode;
+  liveOpen?: boolean;
   workspace: ReactNode;
-  workspaceOpen: boolean;
+  playbackSections: number;
   activeKey?: string;
+  activeVideo?: CanvasVideo;
+  activeSection?: number;
   syncBadges?: (video: CanvasVideo, scope: VideoSession) => ReactNode;
   syncStatus?: VideoSyncStatus;
   canSync?: boolean;
@@ -64,19 +73,37 @@ const timeLabel = (value: string) => value.split(/[ T]/)[1]?.slice(0, 5) || "时
 const sourceLabel = (video: CanvasVideo) => [...new Set([video, ...(video.alternatives ?? [])].map((item) => ({ canvas: "Canvas", videoSpace: "视频空间", legacy: "旧版" })[item.source]))].join(" / ");
 
 export default function VideoLearningWorkspace(props: VideoLearningWorkspaceProps) {
-  const { course, resolveWeek, courseSelect, sessions, visible, selected, scopes, hiddenSelected, expanded, query, status, loading, refreshing,
-    alerts, tools, live, workspace, workspaceOpen, activeKey, topics = {}, onQuery, onStatus, onRefresh, onToggle, onExpand, onClear, onKeepVisible,
+  const { course, timeline, directory, resolveWeek, courseSelect, sessions, visible, selected, scopes, hiddenSelected, expanded, query, status, loading, refreshing,
+    alerts, tools, live, workspace, playbackSections, activeKey, topics = {}, onQuery, onStatus, onRefresh, onToggle, onExpand, onClear, onKeepVisible,
     onPlay, onSync, onUploadCloud, onDownload, onSummarize, referenceDock, recordingReference, lessonReference, syncBadges, syncStatus, canSync } = props;
+  const { layout } = useWorkspace();
+  const workspaceOpen = !!workspace;
+  // Reserve room for the actions, a short topic and each time button. Use the
+  // hypothetical two-column width so hiding the timeline can't trigger a resize loop.
+  const playerWidth = 482 + 108 * playbackSections;
+  const columnGap = 24;
+  const indexMin = 390, indexMax = 530, indexPercent = 36;
+  const indexWidth = layout === "equal" ? playerWidth
+    : Math.min(indexMax, Math.max(indexMin, Math.ceil((playerWidth + columnGap) * indexPercent / (100 - indexPercent))));
+  const sideBySideAt = workspaceOpen ? playerWidth + columnGap + indexWidth : 960;
   const playable = (video: CanvasVideo) => canPlayRecording(video, syncStatus);
   const [directoryOpen, setDirectoryOpen] = useState(false);
+  const [picked, setPicked] = useState<{ course?: number; date: string }>();
   const allVideos = useMemo(() => sessions.flatMap((session) => session.videos), [sessions]);
   const showTeacher = useMemo(() => new Set(allVideos.map((video) => video.userName?.trim()).filter(Boolean)).size > 1, [allVideos]);
   const termYear = videoTermYear(course?.term.name);
   const dates = groupSessionsByDate(visible);
-  const allDates = groupSessionsByDate(sessions.map((session) => ({ session })));
+  const allDates = useMemo(() => new Map(groupSessionsByDate(sessions.map(session => ({ session }))).map(day =>
+    [day.id, { lessons: day.items, videos: chronological(day.items.flatMap(({ session }) => session.videos)) }])), [sessions]);
   const visibleVideos = visible.flatMap((item) => item.matching);
   const selectedVideos = scopes.flatMap((scope) => scope.videos);
   const total = allVideos.length;
+  const playing = props.activeVideo;
+  const section = props.activeSection;
+  const playingLabel = playing && [
+    playing.courseBeginTime?.slice(0, 10), section && "第 " + section + " 节",
+    timeLabel(playing.courseBeginTime), recordingTopic(playing, topics) || playing.classroomName,
+  ].filter(Boolean).join(" · ");
   const filtering = !!query.trim() || status !== "all";
   const play = (session: VideoSession, key?: string) => { setDirectoryOpen(false); onPlay(session, key); };
   const summarize = (next: VideoSession[]) => { setDirectoryOpen(false); onSummarize(next); };
@@ -86,88 +113,137 @@ export default function VideoLearningWorkspace(props: VideoLearningWorkspaceProp
       disabled={!videos.length} inputProps={{ "aria-label": label, "aria-checked": count > 0 && count < videos.length ? "mixed" : count === videos.length && !!videos.length }} onChange={() => onToggle(videos)} />;
   };
 
-  return <Stack spacing={2} aria-label="新版视频工作台">
-    <Card sx={surfaceCardSx}><CardContent sx={{ p: { xs: 2, md: 2.5 }, "&:last-child": { pb: { xs: 2, md: 2.5 } } }}>
-      <Stack direction={{ xs: "column", lg: "row" }} gap={2} justifyContent="space-between" alignItems={{ lg: "center" }}>
-        <Box sx={{ minWidth: 0 }}>
-          <Typography component="h1" sx={{ fontFamily: "var(--font-body)", fontSize: 24, fontWeight: 700, overflowWrap: "anywhere" }}>{course?.name || "课堂视频"}</Typography>
-          <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
-            {course ? `${course.term.name} · ${sessions.length} 堂课 · ${total} 小节` : "选择课程，开始观看或整理课堂资料。"}
-          </Typography>
-        </Box>
-        <Box sx={{ width: { xs: "100%", lg: 420 }, maxWidth: "100%", flexShrink: 0 }}>{courseSelect}</Box>
-      </Stack>
-    </CardContent></Card>
+  const pick = (date: string) => setPicked({ course: course?.id, date });
+  const featured = dates.find(day => picked?.course === course?.id && picked?.date === day.id)
+    ?? dates.find(day => day.items.some(({ matching }) => matching.some(playable))) ?? dates[0];
+  const featuredIndex = dates.indexOf(featured);
+  const featuredVideos = featured ? chronological(featured.items.flatMap(item => item.matching)) : [];
+  const first = featuredVideos.find(playable) ?? featuredVideos[0];
+  const showStage = !!workspace || (!!first && !timeline);
+  const actions = (scope: VideoSession, playback: VideoSession, reference?: AgentReference, key?: string) => {
+    const videos = scope.videos;
+    return <Stack className="recording-actions" direction="row" alignItems="center" gap={0.25}
+      sx={{ ml: "auto", "& .MuiIconButton-root": { borderRadius: 1, p: 0.65 } }}>
+      <IconButton size="small" aria-label="下载" title="下载资料" onClick={() => onDownload([scope])}><Download size={16} /></IconButton>
+      {onUploadCloud && <IconButton size="small" aria-label="上传云盘" title="上传云盘" disabled={!canSync}
+        onClick={() => onUploadCloud(videos)}><CloudUpload size={16} /></IconButton>}
+      <IconButton size="small" aria-label="AI 总结" title={key ? "总结小节" : "总结当天"} disabled={!videos.some(canSummarizeRecording)}
+        onClick={() => summarize([scope])}><Sparkles size={16} /></IconButton>
+      {reference && <CanvasAgentReferenceButton label={key ? "引用到 Agents" : "引用整堂课到 Agents"} onClick={() => referenceDock.show(reference)} />}
+      <IconButton size="small" aria-label="播放" title="播放" color="primary" disabled={!videos.some(playable)}
+        onClick={() => play(playback, key)}><Play size={16} fill="currentColor" /></IconButton>
+    </Stack>;
+  };
 
+  return <Stack gap={2} sx={{ containerType: "inline-size" }}>
+    <Stack direction="row" flexWrap="wrap" alignItems="center" gap={1.5}>
+      {course && props.onBackToCourses && <CourseBack onClick={props.onBackToCourses} />}
+      {!course && <Typography component="h1" variant="h4" fontWeight={700} flex={1}>视频中心</Typography>}
+      <Box key="course-picker" sx={{ flex: course ? "1 1 160px" : "0 1 350px", minWidth: 0,
+        ...(!course && { "@container (max-width: 720px)": { order: 2, flexBasis: "100%" } }) }}>
+        <Box role={course ? "heading" : undefined} aria-level={course ? 1 : undefined}
+          aria-label={course && courseTitle(course.name)}>{courseSelect}</Box>
+        {course && <Typography color="text.secondary" variant="body2" sx={{ overflowWrap: "anywhere", pl: .75 }}>{props.liveOpen ? translateCourseTermSeasons(course.term.name) : playingLabel ||
+          [translateCourseTermSeasons(course.term.name), sessions.length + " 堂课", total + " 小节"].join(" · ")}</Typography>}
+      </Box>
+      <Stack direction="row" alignItems="center" gap={0.5} flexWrap="wrap">
+        <Tooltip title="刷新课程、录像和直播"><span>
+          <IconButton aria-label="刷新" size="small" disabled={refreshing} onClick={onRefresh}><RefreshCw size={16} /></IconButton>
+        </span></Tooltip>
+        {!props.liveOpen && props.sync}
+        {!props.liveOpen && tools}
+      </Stack>
+    </Stack>
     {alerts}
     {live}
-
-    <Box sx={{ display: "grid", gridTemplateColumns: workspaceOpen ? { xs: "minmax(0, 1fr)", xl: "minmax(280px, 320px) minmax(0, 1fr)" } : "minmax(0, 1fr)", gap: 2, alignItems: "start" }}>
-      {workspaceOpen && <Stack direction="row" gap={1} sx={{ display: { xs: "flex", xl: "none" } }} aria-label="工作区视图">
-        <Button variant={directoryOpen ? "outlined" : "contained"} onClick={() => setDirectoryOpen(false)} aria-pressed={!directoryOpen}>观看与复习</Button>
-        <Button variant={directoryOpen ? "contained" : "outlined"} onClick={() => setDirectoryOpen(true)} aria-pressed={directoryOpen}>课堂目录</Button>
+    {!props.liveOpen && (directory && !workspaceOpen ? directory :
+    <Box sx={{
+      display: "grid", minWidth: 0, gap: columnGap + "px", alignItems: "start", gridTemplateColumns: "minmax(0,1fr)",
+      [`@container (width < ${sideBySideAt}px)`]: workspaceOpen ? {
+        [directoryOpen ? "& > .video-screen" : "& > .video-index"]: { display: "none" },
+      } : {},
+      [`@container (min-width: ${sideBySideAt}px)`]: showStage ? {
+        ...splitColumns(layout, `clamp(${indexMin}px, ${indexPercent}%, ${indexMax}px)`),
+        "& > .video-screen": { order: layout === "reverse" ? 1 : 0,
+          position: workspaceOpen ? "static" : "sticky", top: "16px" },
+        "& > .video-view-switch": { display: "none" },
+      } : {},
+    }}>
+      {workspaceOpen && <Stack direction="row" className="video-view-switch" role="group" aria-label="工作区视图"
+        sx={{ bgcolor: "action.hover", borderRadius: 2, p: .5, mb: -1.5, gap: .5,
+          "& button": { flex: 1, color: "text.secondary", borderRadius: 1.5 },
+          '& button[aria-pressed="true"]': { bgcolor: "background.paper", color: "primary.main", boxShadow: 1, fontWeight: 700 } }}>
+        <Button startIcon={<MonitorPlay size={17}/>} onClick={() => setDirectoryOpen(false)} aria-pressed={!directoryOpen}>观看与复习</Button>
+        <Button startIcon={<ListVideo size={17}/>} onClick={() => setDirectoryOpen(true)} aria-pressed={directoryOpen}>课堂目录</Button>
       </Stack>}
-      <Card sx={{ ...surfaceCardSx, minWidth: 0, overflow: "visible", display: workspaceOpen ? { xs: directoryOpen ? "block" : "none", xl: "block" } : "block" }}>
-        <CardContent sx={{ p: { xs: 1.5, md: 2 }, "&:last-child": { pb: 2 } }}>
-          <Stack spacing={1.5}>
-            <Stack direction="row" gap={1} justifyContent="space-between" alignItems="center" flexWrap="wrap">
-              <Typography component="h2" sx={{ fontFamily: "var(--font-body)", fontSize: 17, fontWeight: 700 }}>课堂时间轴</Typography>
-              <Button size="small" disabled={refreshing} onClick={onRefresh}>刷新</Button>
+      {showStage && <Box className="video-screen" sx={{ minWidth: 0 }}>
+        {workspace || <RecordingStage date={featured.title.split(" ")[0]} videos={featuredVideos} first={first}
+          topic={recordingTopic(first, topics)} heading={videoDateHeading(featured.title, featuredVideos, resolveWeek, termYear).heading}
+          play={playable(first) ? () => play({ id: "date:" + featured.id, title: featured.title, videos: featuredVideos }, recordingKey(first)) : undefined}
+          newer={featuredIndex > 0 ? () => pick(dates[featuredIndex - 1].id) : undefined}
+          older={featuredIndex + 1 < dates.length ? () => pick(dates[featuredIndex + 1].id) : undefined} />}
+      </Box>}
+      <Box className="video-index" sx={{ minWidth: 0 }}>
+          <Stack gap={1.5}>
+            <Stack direction="row" gap={1} flexWrap="wrap" alignItems="center">
+              <Typography component="h2" variant="subtitle1" fontWeight={700}>课堂时间轴</Typography>
+              <Typography variant="caption" color="text.secondary">{dates.length} 天</Typography>
             </Stack>
-            <Stack direction={workspaceOpen ? "column" : { xs: "column", sm: "row" }} gap={1}>
-              <TextField size="small" fullWidth placeholder="搜索日期或课程主题" inputProps={{ "aria-label": "搜索课堂" }} value={query} onChange={(event) => onQuery(event.target.value)}
+            <Stack direction="row" flexWrap="wrap" gap={1}>
+              <TextField size="small" sx={{ flex: "1 1 175px" }} placeholder="搜索日期或主题" inputProps={{ "aria-label": "搜索课堂" }} value={query} onChange={event => onQuery(event.target.value)}
                 slotProps={{ input: { startAdornment: <SearchRoundedIcon sx={{ mr: 0.75, color: "text.secondary", fontSize: 20 }} /> } }} />
-              <WorkspaceSelect size="small" label="录像状态" value={status} onChange={(event) => onStatus(event.target.value)} sx={{ minWidth: 140 }}>
+              <WorkspaceSelect size="small" label="录像状态" value={status} onChange={event => onStatus(event.target.value)} sx={{ minWidth: 122 }}>
                 <MenuItem value="all">全部状态</MenuItem><MenuItem value="ready">可播放</MenuItem><MenuItem value="unavailable">暂不可播放</MenuItem>
               </WorkspaceSelect>
             </Stack>
-            <Stack direction="row" gap={0.5} flexWrap="wrap" alignItems="center">{tools}</Stack>
-            {loading && <LinearProgress aria-label="正在读取录像" />}
             {!!visibleVideos.length && <Stack direction="row" alignItems="center" justifyContent="space-between">
               <Stack direction="row" alignItems="center">{checkbox(visibleVideos, "全选当前筛选结果")}<Typography variant="caption" color="text.secondary">选择当前结果</Typography></Stack>
               <Typography variant="caption" color="text.secondary">{visibleVideos.length} 节</Typography>
             </Stack>}
-            <Stack component="ol" aria-label="课堂目录" spacing={1.5} sx={{ listStyle: "none", p: 0, m: 0 }}>
+            <Stack component="ol" aria-label="课堂目录" sx={{
+              listStyle: "none", p: 0, m: 0,
+              "@media (hover: hover) and (pointer: fine)": {
+                "& [data-level]:not(:hover):not(:focus-within):not(:has(input:checked)) .recording-actions > :not(:last-child)": {
+                  opacity: 0, pointerEvents: "none",
+                },
+              },
+            }}>
               {dates.map((day) => {
-                const lessons = allDates.find((group) => group.id === day.id)!.items;
-                const all = chronological(lessons.flatMap(({ session }) => session.videos));
+                const { lessons, videos: all } = allDates.get(day.id)!;
                 const dayLesson = lessons.length === 1 ? lessonReference(lessons[0].session) : undefined;
                 const lessonHeadings = new Map(lessons.length > 1 ? day.items.map(({ session, matching }) => [recordingKey(matching[0]), session]) : []);
                 const matching = chronological(day.items.flatMap((item) => item.matching));
                 const scope: VideoSession = { id: `date:${day.id}`, title: day.title, videos: all };
                 const open = expanded.get(scope.id) ?? (filtering || day.id === dates[0]?.id || all.some((video) => recordingKey(video) === activeKey));
                 const { heading, date, fullDate } = videoDateHeading(day.title, all, resolveWeek, termYear);
-                return <Box component="li" key={day.id} aria-label={fullDate} sx={{ border: "1px solid", borderColor: "divider", borderRadius: "10px", overflow: "hidden" }}>
-                  <Box sx={{ px: 1, py: 0.65, bgcolor: "action.hover" }}>
-                    <Stack direction="row" alignItems="center" gap={0.5}>
-                      {checkbox(matching, `选择 ${fullDate} 的当前结果`)}
-                      <Box sx={{ flex: 1, minWidth: 0 }}>
-                        <Button color="inherit" size="small" {...referenceDock.referenceDragProps(dayLesson)} onClick={(event) => {
-                          if (!event.detail || !referenceDock.isReferenceDragClick(event.currentTarget)) onExpand(scope.id, open);
-                        }} aria-expanded={open} aria-controls={`video-day-${day.id}`}
-                          sx={{ fontWeight: 700, justifyContent: "flex-start", textAlign: "left", px: 0, minHeight: 24 }}>
-                          {heading}
-                        </Button>
-                        <Typography variant="caption" color="text.secondary" title={fullDate} display="block" sx={{ fontVariantNumeric: "tabular-nums" }}>
-                          {date && <>{date} · </>}{all.length} 节
-                        </Typography>
-                        {!open && all.some((video) => recordingTopic(video, topics)) && <Typography variant="body2" noWrap title={[...new Set(all.map((video) => recordingTopic(video, topics)).filter(Boolean))].join("；")} sx={{ mt: 0.25 }}>
-                          {[...new Set(all.map((video) => recordingTopic(video, topics)).filter(Boolean))].join("；")}
-                        </Typography>}
-                      </Box>
-                      <IconButton size="small" aria-label={`${open ? "收起" : "展开"}日期 ${fullDate}`} aria-expanded={open} aria-controls={`video-day-${day.id}`} onClick={() => onExpand(scope.id, open)}>
-                        {open ? <ExpandMoreRoundedIcon /> : <ChevronRightRoundedIcon />}
+                const focused = workspaceOpen ? all.some(video => recordingKey(video) === activeKey) : !timeline && featured?.id === day.id;
+                const dayTopics = [...new Set(matching.map(video => recordingTopic(video, topics)).filter(Boolean))].join(" · ");
+                function toggle() {
+                  pick(day.id);
+                  onExpand(scope.id, open);
+                }
+                return <Box component="li" key={day.id} aria-label={fullDate} sx={{ borderTop: 1, borderColor: "divider", py: 0.75 }}>
+                  <Stack data-level="date" gap={0.5} sx={{ py: 0.75, px: 0.5, color: focused ? "primary.main" : "text.primary" }}>
+                    <Stack direction="row" alignItems="center" gap={0.5} flexWrap="wrap">
+                      {checkbox(matching, `选择日期 ${fullDate}` + (matching.length < all.length ? " 中匹配的 " + matching.length + " 节" : ""))}
+                      <Button color="inherit" size="small" {...referenceDock.referenceDragProps(dayLesson)} onClick={event => {
+                        if (!event.detail || !referenceDock.isReferenceDragClick(event.currentTarget)) toggle();
+                      }} aria-expanded={open} aria-controls={`video-day-${day.id}`}
+                        sx={{ fontWeight: 700, px: 0.5, minHeight: 24, fontSize: 15 }}>{heading}</Button>
+                      <Typography variant="caption" color="text.secondary" title={fullDate} sx={{ fontVariantNumeric: "tabular-nums" }}>
+                        {date && <>{date} · </>}{all.length} 节
+                      </Typography>
+                      <IconButton size="small" aria-label={`${open ? "收起" : "展开"}日期 ${fullDate}`} aria-expanded={open}
+                        aria-controls={`video-day-${day.id}`} onClick={toggle}>
+                        {open ? <ExpandMoreRoundedIcon fontSize="small" /> : <ChevronRightRoundedIcon fontSize="small" />}
                       </IconButton>
+                      {actions(scope, scope, dayLesson)}
                     </Stack>
-                    {matching.length !== all.length && <Typography variant="caption" color="text.secondary" sx={{ display: "block", pl: 1 }}>筛选命中 {matching.length} 节；当天操作包含全部 {all.length} 节</Typography>}
-                    <Stack direction="row" flexWrap="wrap" gap={0.5} sx={{ pl: 0.5, mt: 0.5 }}>
-                      <Button size="small" startIcon={<PlayArrowRoundedIcon />} disabled={!all.some(playable)} onClick={() => play(scope)}>播放当天</Button>
-                      <Button size="small" onClick={() => onDownload([scope])}>下载当天资料</Button>
-                      {onUploadCloud && <Button size="small" startIcon={<CloudUploadRoundedIcon />} disabled={!canSync} onClick={() => onUploadCloud(all)}>上传云盘</Button>}
-                      <Button size="small" disabled={!all.some(canSummarizeRecording)} onClick={() => summarize([scope])}>总结当天</Button>
-                      {dayLesson && <CanvasAgentReferenceButton label="引用整堂课到 Agents" onClick={() => referenceDock.show(dayLesson)} />}
-                    </Stack>
-                  </Box>
+                    {!open && dayTopics && <Typography variant="body2" noWrap title={dayTopics} sx={{ pl: 4 }}>{dayTopics}</Typography>}
+                    {matching.length !== all.length && <Typography variant="caption" color="text.secondary" sx={{ pl: 4 }}>
+                      勾选仅选匹配的 {matching.length} 节，日期行快捷操作针对全天 {all.length} 节
+                    </Typography>}
+                  </Stack>
                   <Box id={`video-day-${day.id}`} hidden={!open}>
                     {matching.map((video) => {
                       const key = recordingKey(video);
@@ -190,11 +266,11 @@ export default function VideoLearningWorkspace(props: VideoLearningWorkspaceProp
                           </Typography>
                           {wholeLesson && <CanvasAgentReferenceButton label="引用整堂课到 Agents" onClick={() => referenceDock.show(wholeLesson)} />}
                         </Stack>}
-                        <Box data-level="recording" sx={{ px: 1, py: 0.6, borderTop: "1px solid", borderColor: "divider", bgcolor: (theme) => active ? alpha(theme.palette.primary.main, 0.08) : selected.has(key) ? theme.palette.action.selected : "transparent",
-                          borderLeft: "3px solid", borderLeftColor: active ? "primary.main" : "transparent" }}>
-                          <Stack direction="row" alignItems="flex-start" gap={0.5}>
+                        <Box data-level="recording" aria-current={active || undefined} sx={{ pl: 1.25, pr: 0.5, py: 0.75, ml: 1.9, bgcolor: (theme) => active ? alpha(theme.palette.primary.main, 0.08) : selected.has(key) ? theme.palette.action.selected : "transparent",
+                          borderLeft: "2px solid", borderLeftColor: active ? "primary.main" : "divider" }}>
+                          <Stack direction="row" alignItems="center" gap={0.5} flexWrap="wrap">
                             {checkbox([video], `选择小节 ${video.videoName}`)}
-                            <Box sx={{ minWidth: 0, flex: 1, pt: 0.25 }}>
+                            <Box sx={{ minWidth: 0, flex: "1 1 142px", pt: 0.25 }}>
                               <Stack direction="row" gap={0.75} flexWrap="wrap" alignItems="center">
                                 <MuiLink
                                   component="button"
@@ -221,14 +297,8 @@ export default function VideoLearningWorkspace(props: VideoLearningWorkspaceProp
                                 {!available && <Typography variant="caption" color="text.secondary">{[video.availabilityLabel || "暂不可播放", materials].filter(Boolean).join(" · ")}</Typography>}
                               </Stack>
                               {topic && <Typography variant="body2" fontWeight={600} noWrap title={topic} sx={{ mt: 0.25 }}>{topic}</Typography>}
-                              <Stack direction="row" gap={0.5} flexWrap="wrap" sx={{ mt: 0.5 }}>
-                                <Button size="small" variant={active ? "outlined" : "text"} disabled={!available} onClick={() => play(scope, key)}>播放</Button>
-                                <Button size="small" onClick={() => onDownload([single])}>下载资料</Button>
-                                {onUploadCloud && <Button size="small" startIcon={<CloudUploadRoundedIcon />} disabled={!canSync} onClick={() => onUploadCloud(single.videos)}>上传云盘</Button>}
-                                <Button size="small" disabled={!canSummarizeRecording(video)} onClick={() => summarize([single])}>总结小节</Button>
-                                {sectionRef && <CanvasAgentReferenceButton onClick={() => referenceDock.show(sectionRef)} />}
-                              </Stack>
                             </Box>
+                            {actions(single, scope, sectionRef, key)}
                           </Stack>
                         </Box>
                       </Fragment>;
@@ -248,17 +318,15 @@ export default function VideoLearningWorkspace(props: VideoLearningWorkspaceProp
               {filtering && <Button size="small" onClick={() => { onQuery(""); onStatus("all"); }}>清除搜索和筛选</Button>}
             </Stack>}
           </Stack>
-        </CardContent>
-      </Card>
-      {workspace && <Box sx={{ minWidth: 0, display: workspaceOpen ? { xs: directoryOpen ? "none" : "block", xl: "block" } : "block" }}>{workspace}</Box>}
-    </Box>
+      </Box>
+    </Box>)}
 
-    {!!selected.size && <Card sx={{ ...surfaceCardSx, position: "sticky", bottom: 12, zIndex: 5, boxShadow: 3 }}>
+    {!props.liveOpen && !!selected.size && <Card sx={{ ...surfaceCardSx, position: "sticky", bottom: 0, zIndex: 5, py: 1.5, borderTop: 1, borderColor: "divider" }}>
       <CardContent sx={{ p: 1.5, "&:last-child": { pb: 1.5 } }}>
         <Stack direction={{ xs: "column", md: "row" }} gap={1} alignItems={{ md: "center" }}>
           <Box sx={{ flex: 1 }}>
-            <Typography variant="body2" fontWeight={600}>已选 {scopes.length} 堂课，共 {selected.size} 小节</Typography>
-            {hiddenSelected > 0 && <Stack direction="row" gap={0.5} alignItems="center" flexWrap="wrap"><Typography variant="caption" color="text.secondary">含 {hiddenSelected} 个筛选外小节</Typography><Button size="small" onClick={onKeepVisible}>仅保留当前结果</Button></Stack>}
+            <Typography variant="body2" fontWeight={600}>已选 {scopes.length} 堂课 · {selected.size} 小节</Typography>
+            {hiddenSelected > 0 && <Stack direction="row" gap={0.5} alignItems="center" flexWrap="wrap"><Typography variant="caption" color="text.secondary">其中 {hiddenSelected} 小节不在当前筛选结果中</Typography><Button size="small" onClick={onKeepVisible}>仅保留当前结果</Button></Stack>}
           </Box>
           <Stack direction="row" gap={1} flexWrap="wrap">
             <Button size="small" onClick={onClear}>清空选择</Button>
@@ -271,4 +339,60 @@ export default function VideoLearningWorkspace(props: VideoLearningWorkspaceProp
       </CardContent>
     </Card>}
   </Stack>;
+}
+
+// Use the recording's schedule and topic. Opening the directory never loads a video stream.
+function RecordingStage({ date, heading, videos, first, topic, play, newer, older }: {
+  date: string;
+  heading: string;
+  videos: CanvasVideo[];
+  first: CanvasVideo;
+  topic?: string;
+  play?: () => void;
+  newer?: () => void;
+  older?: () => void;
+}) {
+  const teachers = [...new Set(videos.map(video => video.userName?.trim()).filter(Boolean))].join("、");
+  const time = timeLabel(first.courseBeginTime);
+  return <Box component="section" aria-label="课堂放映">
+    <Box sx={{
+      position: "relative", isolation: "isolate", overflow: "hidden", borderRadius: "14px",
+      display: "flex", flexDirection: "column", justifyContent: "space-between", gap: 4,
+      minHeight: "clamp(240px, 34cqw, 460px)", p: "clamp(22px, 3.2cqw, 54px)",
+      background: "radial-gradient(ellipse at 90% 85%, #225964, transparent 72%), linear-gradient(125deg,#111928,#192e43)",
+      color: "#fff",
+    }}>
+      <svg aria-hidden="true" viewBox="0 0 620 360" preserveAspectRatio="xMaxYMid slice"
+        style={{ position: "absolute", inset: 0, width: "100%", height: "100%", zIndex: -1 }}>
+        {Array.from({ length: 23 }, (_, index) => (
+          <ellipse key={index} cx={520 + index * 3} cy={210 - index * 1.5}
+            rx={120 + index * 7} ry={46 + index * 5} transform={`rotate(${-65 + index * 2} 520 210)`}
+            fill="none" stroke="#90e8d5" strokeWidth=".85" strokeOpacity={0.17 + index / 140} />
+        ))}
+      </svg>
+      <Typography sx={{ letterSpacing: ".07em", fontSize: 13, color: "#b4e4dc", fontVariantNumeric: "tabular-nums" }}>{date}</Typography>
+      <Box sx={{ maxWidth: "85%" }}>
+        <Typography component="h2" sx={{ fontSize: "clamp(26px, 3.2cqw, 46px)", lineHeight: 1.28, fontWeight: 650,
+          overflowWrap: "anywhere", display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
+          {topic || heading}
+        </Typography>
+        <Typography variant="body2" sx={{ mt: 1.5, color: "#d5e2ea" }}>
+          {[teachers, first.classroomName, videos.length + " 小节"].filter(Boolean).join(" · ")}
+        </Typography>
+      </Box>
+      <Stack direction="row" alignItems="center" gap={1} flexWrap="wrap">
+        <Button onClick={play} disabled={!play} startIcon={<Play fill="currentColor" size={16} />}
+          sx={{ px: 2.25, py: 1, bgcolor: "#fff", color: "#162c36", borderRadius: "28px",
+            "&:hover": { bgcolor: "#d8fff4" }, "&.Mui-disabled": { color: "#e2ebf1", bgcolor: "#ffffff20" } }}>
+          {play ? "开始观看" : "暂不可播放"}
+        </Button>
+        <Typography variant="caption" sx={{ ml: 0.5 }}>{play && time}</Typography>
+        <Box sx={{ ml: "auto" }} />
+        <IconButton color="inherit" aria-label="较早的课堂" title="较早的课堂" disabled={!older} onClick={older}
+          sx={{ "&.Mui-disabled": { color: "#ffffff60" } }}><ChevronLeft size={20} /></IconButton>
+        <IconButton color="inherit" aria-label="较新的课堂" title="较新的课堂" disabled={!newer} onClick={newer}
+          sx={{ "&.Mui-disabled": { color: "#ffffff60" } }}><ChevronRight size={20} /></IconButton>
+      </Stack>
+    </Box>
+  </Box>;
 }

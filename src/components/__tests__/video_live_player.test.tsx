@@ -259,7 +259,7 @@ describe("live player lifecycle", () => {
       return true;
     });
     let view!: ReturnType<typeof render>;
-    await act(async () => { view = render(<VideoLivePanel canvasCourseId={10} refresh={0} playback="live" onPlay={() => {}} />); });
+    await act(async () => { view = render(<VideoLivePanel canvasCourseId={10} refresh={0} playback="live" onModeChange={() => {}} />); });
     await act(async () => { fireEvent.click(screen.getAllByRole("button", { name: "观看直播" })[0]); });
     const video = screen.getByLabelText("课堂直播播放器");
     fireEvent.canPlay(video);
@@ -270,7 +270,7 @@ describe("live player lifecycle", () => {
     Object.defineProperty(video, "requestPictureInPicture", { configurable: true, value: restore });
     Object.defineProperty(document, "exitPictureInPicture", { configurable: true, value: exit });
     mocks.instances[0].destroy.mockImplementation(() => { pip = null; fireEvent(video, new Event("leavepictureinpicture")); });
-    view.rerender(<VideoLivePanel visible={false} canvasCourseId={10} refresh={0} playback="live" onPlay={() => {}} />);
+    view.rerender(<VideoLivePanel visible={false} canvasCourseId={10} refresh={0} playback="live" onModeChange={() => {}} />);
     await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
     expect(screen.getByText(/等待下一节自动接续/)).toBeInTheDocument();
     expect(pip).toBe(video);

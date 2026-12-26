@@ -1,3 +1,5 @@
+import { coursePriority, courseTitle, translateCourseTermSeasons } from "./course_terms";
+import { useWorkspace } from "./workspace_preferences";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useMemo, useState } from "react";
 import { useAccountTransitioning } from "./account_transition";
@@ -5,9 +7,10 @@ import { useCourses } from "./hooks";
 import type { Course } from "./model";
 import { compareVideoCourses, mergeVideoCourses } from "./video_courses";
 
-export type AgentCourseOption = { id: number; label: string; name: string; term?: string; teachingClassId?: number };
+export type AgentCourseOption = { id: number; label: string; name: string; searchText: string; term?: string; teachingClassId?: number };
 
 export function useAgentCourses(includeVideo = false) {
+  const { role } = useWorkspace();
   const { data: canvas, isLoading } = useCourses();
   const [video, setVideo] = useState<{ courses: Course[] } | { error: string }>();
   const [videoRequest, setVideoRequest] = useState(0);
@@ -33,11 +36,12 @@ export function useAgentCourses(includeVideo = false) {
         if (canvasId !== undefined && teachingClassId !== undefined) teachingClasses.set(canvasId, teachingClassId);
       }
     }
-    return [...canvas].sort(compareVideoCourses).map((course) => ({
-      id: course.id, name: course.name, term: course.term?.name, teachingClassId: teachingClasses.get(course.id),
-      label: [course.name, course.term?.name].filter(Boolean).join(" · "),
+    return [...canvas].sort((a, b) => coursePriority(a, role === "teaching") - coursePriority(b, role === "teaching") || compareVideoCourses(a, b)).map((course) => ({
+      id: course.id, name: courseTitle(course.name), term: translateCourseTermSeasons(course.term?.name ?? ""), teachingClassId: teachingClasses.get(course.id),
+      searchText: [course.name, course.course_code, course.term?.name, translateCourseTermSeasons(course.term?.name ?? "")].join(" ").toLowerCase(),
+      label: [courseTitle(course.name), translateCourseTermSeasons(course.term?.name ?? "")].filter(Boolean).join(" · "),
     }));
-  }, [canvas, video]);
+  }, [canvas, video, role]);
   return {
     options, loadingCanvas: isLoading, loadingVideo: includeVideo && !video,
     videoError: video && "error" in video ? video.error : undefined,

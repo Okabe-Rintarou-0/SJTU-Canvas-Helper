@@ -83,6 +83,8 @@ export default function VideoPlayerControls({
     position: "absolute", inset: "auto 0 0", px: 1.25, pb: 0.75, color: "#fff",
     background: "linear-gradient(transparent, rgba(0,0,0,.88) 50%)", opacity: shown ? 1 : 0, transition: "opacity 180ms",
     pointerEvents: shown ? "auto" : "none", fontSize: 12,
+    "&:has(:focus-visible)": { opacity: 1, pointerEvents: "auto" },
+    "& .MuiButtonBase-root.Mui-focusVisible": { outlineColor: "white" },
     "@container (width < 480px)": {
       px: 0.75, fontSize: 11,
       "& .control-row": { flexWrap: "wrap", rowGap: 0, "& > :last-child": { marginLeft: "auto" } },

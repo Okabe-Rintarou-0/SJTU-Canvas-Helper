@@ -11,6 +11,11 @@ export const EXTERNAL_AGENT_NAMES = {
 export type ExternalAgentProvider = keyof typeof EXTERNAL_AGENT_NAMES;
 export const externalAgentProviders = Object.keys(EXTERNAL_AGENT_NAMES) as ExternalAgentProvider[];
 
+export function modelDisplayName(label: string) {
+  const match = label.trim().match(/^(.+?)\s+\((.+)\)$/);
+  return match && match[1].toLowerCase() === match[2].toLowerCase() ? match[1] : label;
+}
+
 export function isExternalAgentProvider(value: string): value is ExternalAgentProvider {
   return Object.prototype.hasOwnProperty.call(EXTERNAL_AGENT_NAMES, value);
 }
