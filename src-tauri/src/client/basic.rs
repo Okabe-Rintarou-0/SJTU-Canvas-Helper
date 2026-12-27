@@ -17,6 +17,12 @@ use crate::{
     utils::{self, file::get_file_name},
 };
 
+pub(crate) struct SubmissionTarget {
+    url: String,
+    assignment_id: i64,
+    token: String,
+}
+
 pub(crate) const PREVIEW_FILE_LIMIT_MB: usize = 64;
 pub(crate) const PREVIEW_FILE_LIMIT: usize = PREVIEW_FILE_LIMIT_MB * 1024 * 1024;
 
@@ -1040,20 +1046,22 @@ impl Client {
         Ok(file)
     }
 
+    pub(crate) async fn submission_target(&self, course_id: i64, assignment_id: i64, token: String) -> SubmissionTarget {
+        let base = self.base_url.read().await;
+        SubmissionTarget {
+            url: format!("{base}/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions"),
+            assignment_id,
+            token,
+        }
+    }
+
     async fn prepare_upload_submission_file(
         &self,
-        course_id: i64,
-        assignment_id: i64,
+        target: &SubmissionTarget,
         file_path: &str,
         file_name: &str,
-        token: &str,
     ) -> Result<SubmissionUploadSuccessResponse> {
-        let url = format!(
-            "{}/api/v1/courses/{}/assignments/{}/submissions/self/files",
-            self.base_url.read().await,
-            course_id,
-            assignment_id,
-        );
+        let url = format!("{}/self/files", target.url);
         let metadata = fs::metadata(file_path)?;
         if !metadata.is_file() {
             let error_message = format!("{file_path} is not a valid file!");
@@ -1062,8 +1070,9 @@ impl Client {
 
         let form = [("name", file_name), ("size", &metadata.len().to_string())];
         let resp = self
-            .post_form_with_token(&url, None::<&str>, &form, token)
-            .await?;
+            .post_form_with_token(&url, None::<&str>, &form, &target.token)
+            .await?
+            .error_for_status()?;
         let bytes = resp.bytes().await?;
         let result = match utils::json::parse_json::<SubmissionUploadResult>(&bytes)? {
             SubmissionUploadResult::Success(success_response) => success_response,
@@ -1076,27 +1085,19 @@ impl Client {
 
     pub async fn submit_assignment(
         &self,
-        course_id: i64,
-        assignment_id: i64,
+        target: &SubmissionTarget,
         file_paths: &[String],
         comment: Option<&str>,
-        token: &str,
     ) -> Result<()> {
         let mut file_ids = vec![];
         for file_path in file_paths {
             let file_name = &get_file_name(file_path);
             let file = self
-                .upload_submission_file(course_id, assignment_id, file_path, file_name, token)
+                .upload_submission_file(target, file_path, file_name)
                 .await?;
             file_ids.push(file.id);
         }
 
-        let url = format!(
-            "{}/api/v1/courses/{}/assignments/{}/submissions",
-            self.base_url.read().await,
-            course_id,
-            assignment_id,
-        );
         let mut form = vec![("submission[submission_type]", "online_upload".to_owned())];
         for file_id in file_ids {
             form.push(("submission[file_ids][]", file_id.to_string()));
@@ -1104,23 +1105,45 @@ impl Client {
         if let Some(comment) = comment {
             form.push(("comment[text_comment]", comment.to_owned()));
         }
-        self.post_form_with_token(&url, None::<&str>, &form, token)
-            .await?;
+        // A successful upload only stages the files. A locked assignment can
+        // even redirect this final POST to an HTML page with HTTP 200.
+        #[derive(serde::Deserialize)]
+        struct Receipt {
+            assignment_id: i64,
+            workflow_state: crate::model::WorkflowState,
+            submitted_at: Option<String>,
+        }
+        use crate::model::WorkflowState::{Graded, PendingReview, Submitted};
+
+        let unconfirmed = || AppError::SubmissionUpload(
+            "未能确认提交结果，请先在 Canvas 中核对提交记录。".into(),
+        );
+        let response = self.post_form_with_token(&target.url, None::<&str>, &form, &target.token)
+            .await.map_err(|_| unconfirmed())?;
+        if !response.status().is_success() {
+            return Err(AppError::SubmissionUpload(format!(
+                "Canvas 返回 HTTP {}，请先核对提交记录。", response.status().as_u16()
+            )));
+        }
+        let receipt: Receipt = self.parse_response_json(response).await.map_err(|_| unconfirmed())?;
+        let submitted = matches!(receipt.workflow_state, Submitted | PendingReview)
+            || (receipt.workflow_state == Graded && receipt.submitted_at.is_some_and(|date| !date.is_empty()));
+        if receipt.assignment_id != target.assignment_id || !submitted {
+            return Err(unconfirmed());
+        }
         Ok(())
     }
 
     // Reference: https://canvas.instructure.com/doc/api/file.file_uploads.html
     pub async fn upload_submission_file(
         &self,
-        course_id: i64,
-        assignment_id: i64,
+        target: &SubmissionTarget,
         file_path: &str,
         file_name: &str,
-        token: &str,
     ) -> Result<File> {
         // Step 1: Telling Canvas about the file upload and getting a token
         let params = self
-            .prepare_upload_submission_file(course_id, assignment_id, file_path, file_name, token)
+            .prepare_upload_submission_file(target, file_path, file_name)
             .await?;
         // Step 2: Upload the file data to the URL given in the previous response
         let file = self.upload_submission_file_with(&params, file_path).await?;
@@ -1994,6 +2017,64 @@ mod mock_tests {
             assert!(course.syllabus_body.is_empty());
             mock.assert();
         }
+    }
+
+    #[tokio::test]
+    async fn submit_assignment_requires_confirmation_after_file_upload() {
+        let server = MockServer::start();
+        let client = create_test_client(&server.base_url());
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("answer.txt");
+        std::fs::write(&path, "answer").unwrap();
+        let paths = [path.to_string_lossy().into_owned()];
+        let endpoint = "/api/v1/courses/7/assignments/8/submissions";
+        let target = client.submission_target(7, 8, "token".into()).await;
+        let other = MockServer::start();
+        let unexpected = other.mock(|_, then| { then.status(401); });
+        client.set_base_url(other.base_url()).await;
+        server.mock(|when, then| {
+            when.method(POST).path(format!("{endpoint}/self/files")).header("authorization", "Bearer token");
+            then.json_body(json!({ "upload_url": server.url("/upload") }));
+        });
+        let upload = server.mock(|when, then| {
+            when.method(POST).path("/upload");
+            then.status(201).json_body_obj(&File { id: 42, ..Default::default() });
+        });
+        server.mock(|when, then| {
+            when.method(GET).path("/locked");
+            then.status(200).body("<html>Assignment locked</html>");
+        });
+
+        let date = Some("2026-12-01T01:00:00Z");
+        let cases = [
+            (201, 8, "submitted", date, true),
+            (201, 8, "pending_review", date, true),
+            (200, 8, "graded", date, true),
+            (200, 8, "graded", None, false),
+            (422, 8, "submitted", date, false),
+            (302, 8, "submitted", date, false),
+            (200, 9, "submitted", date, false),
+            (200, 8, "unsubmitted", None, false),
+        ];
+        for (status, assignment, state, submitted_at, accepted) in cases {
+            let mut submit = server.mock(|when, then| {
+                when.method(POST).path(endpoint).header("authorization", "Bearer token")
+                    .body_contains("submission%5Bfile_ids%5D%5B%5D=42");
+                if status == 302 {
+                    then.status(status).header("Location", server.url("/locked"));
+                } else {
+                    then.status(status).json_body(json!({
+                        "assignment_id": assignment, "workflow_state": state, "submitted_at": submitted_at
+                    }));
+                }
+            });
+            let result = client.submit_assignment(&target, &paths, None).await;
+            submit.assert_hits(1);
+            assert_eq!(result.is_ok(), accepted, "HTTP {status}, assignment {assignment}, {state}");
+            submit.delete();
+        }
+        upload.assert_hits(cases.len());
+        unexpected.assert_hits(0);
     }
 
     #[tokio::test]

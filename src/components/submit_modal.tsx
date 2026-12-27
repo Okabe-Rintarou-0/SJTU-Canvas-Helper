@@ -19,6 +19,10 @@ import { useEffect, useState } from "react";
 
 import { useAppMessage } from "../lib/message";
 
+// An upload can outlive its dialog. Do not start a second attempt for the
+// same assignment before Canvas has responded to the first one.
+const pendingSubmissions = new Set<string>();
+
 interface SubmitParam {
   filePaths: string[];
   comment?: string;
@@ -28,8 +32,10 @@ function FilesSelector({
   value,
   onChange,
   allowed_extensions,
+  disabled,
 }: {
   allowed_extensions: string[];
+  disabled: boolean;
   value?: string[];
   onChange?: (value: string[]) => void;
 }) {
@@ -80,7 +86,7 @@ function FilesSelector({
 
   return (
     <Stack spacing={2}>
-      <Button variant="outlined" startIcon={<UploadRoundedIcon />} onClick={handleSelectFiles}>
+      <Button variant="outlined" disabled={disabled} startIcon={<UploadRoundedIcon />} onClick={handleSelectFiles}>
         选择上传文件
       </Button>
       <List dense sx={{ border: "1px solid", borderColor: "divider", borderRadius: "18px" }}>
@@ -89,7 +95,7 @@ function FilesSelector({
             <ListItem
               key={`${fileBaseName}-${index}`}
               secondaryAction={
-                <Button color="error" size="small" onClick={() => handleRemove(index)}>
+                <Button color="error" size="small" disabled={disabled} onClick={() => handleRemove(index)}>
                   删除
                 </Button>
               }
@@ -114,17 +120,20 @@ export function SubmitModal({
   allowed_extensions,
   courseId,
   assignmentId,
+  assignmentName,
 }: {
   open: boolean;
   allowed_extensions: string[];
   courseId: number;
   assignmentId: number;
+  assignmentName: string;
   onCancel?: () => void;
   onSubmit?: () => void;
 }) {
   const [messageApi] = useAppMessage();
   const [formData, setFormData] = useState<SubmitParam>({ filePaths: [], comment: "" });
   const [submitting, setSubmitting] = useState(false);
+  const messageKey = `submission:${courseId}:${assignmentId}`;
 
   useEffect(() => {
     if (!visible) {
@@ -134,17 +143,23 @@ export function SubmitModal({
   }, [visible]);
 
   const handleSubmit = async () => {
+    if (pendingSubmissions.has(messageKey)) {
+      messageApi.warning("这份作业仍在提交中，请等待结果。");
+      return;
+    }
     if (formData.filePaths.length === 0) {
       messageApi.warning("请至少上传一个文件");
       return;
     }
 
+    pendingSubmissions.add(messageKey);
     try {
       setSubmitting(true);
       messageApi.open({
-        key: "submitting",
+        key: messageKey,
         type: "loading",
-        content: "正在提交中，请耐心等待...",
+        duration: 0,
+        content: `正在提交「${assignmentName}」…`,
       });
       await invoke("submit_assignment", {
         courseId,
@@ -152,13 +167,13 @@ export function SubmitModal({
         filePaths: formData.filePaths,
         comment: formData.comment || undefined,
       });
-      messageApi.destroy("submitting");
-      messageApi.success("提交成功");
+      messageApi.success(`「${assignmentName}」提交成功`);
       onSubmit?.();
     } catch (e) {
-      messageApi.destroy("submitting");
-      messageApi.error(`提交失败：${e}`);
+      messageApi.error(`「${assignmentName}」提交遇到问题：${e}`);
     } finally {
+      pendingSubmissions.delete(messageKey);
+      messageApi.destroy(messageKey);
       setSubmitting(false);
     }
   };
@@ -171,6 +186,7 @@ export function SubmitModal({
           <Stack spacing={1}>
             <Typography variant="subtitle2">文件</Typography>
             <FilesSelector
+              disabled={submitting}
               allowed_extensions={allowed_extensions}
               value={formData.filePaths}
               onChange={(filePaths) => setFormData((prev) => ({ ...prev, filePaths }))}
@@ -178,6 +194,7 @@ export function SubmitModal({
           </Stack>
           <TextField
             label="评论"
+            disabled={submitting}
             placeholder="输入评论"
             multiline
             minRows={4}
@@ -189,7 +206,7 @@ export function SubmitModal({
         </Stack>
       </DialogContent>
       <DialogActions sx={{ px: 3, py: 2 }}>
-        <Button onClick={onCancel}>取消</Button>
+        <Button onClick={onCancel}>{submitting ? "关闭（仍会继续提交）" : "取消"}</Button>
         <Button variant="contained" onClick={() => void handleSubmit()} disabled={submitting}>
           提交
         </Button>

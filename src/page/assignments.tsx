@@ -125,10 +125,7 @@ export default function AssignmentsPage() {
   const [assignmentToModify, setAssignmentToModify] = useState<
     Assignment | undefined
   >();
-  const [showModal, setShowModal] = useState(false);
-  const [selectedAssignment, setSelectedAssignment] = useState<
-    Assignment | undefined
-  >();
+  const [submissionTarget, setSubmissionTarget] = useState<{ courseId: number; assignment: Assignment }>();
   const [searchParams, setSearchParams] = useSearchParams();
   const location = useLocation();
   const agentDock = useCanvasAgentDock();
@@ -141,6 +138,8 @@ export default function AssignmentsPage() {
   const courses = useCourses();
   const me = useMe();
   const baseURL = useBaseURL();
+
+  useEffect(() => () => { requestedCourse.current = undefined; }, []);
 
   useEffect(() => {
     if (!linkedCourseId) return;
@@ -441,18 +440,21 @@ export default function AssignmentsPage() {
           courseId={selectedCourseId}
         />
       ) : null}
-      {selectedAssignment ? (
+      {submissionTarget ? (
         <SubmitModal
-          open={showModal}
-          allowed_extensions={selectedAssignment.allowed_extensions}
-          courseId={selectedCourseId}
-          assignmentId={selectedAssignment.id}
-          onCancel={() => setShowModal(false)}
+          open
+          allowed_extensions={submissionTarget.assignment.allowed_extensions}
+          courseId={submissionTarget.courseId}
+          assignmentId={submissionTarget.assignment.id}
+          assignmentName={submissionTarget.assignment.name}
+          onCancel={() => setSubmissionTarget(undefined)}
           onSubmit={() => {
-            setShowModal(false);
-            setSelectedAssignment(undefined);
-            messageApi.success("提交成功", 0.5);
-            void loadSubmissionDetails(selectedAssignment.id, true);
+            // Closing the dialog does not cancel an upload. A late receipt
+            // must not close a new draft, even for the same assignment.
+            setSubmissionTarget((current) => current === submissionTarget ? undefined : current);
+            if (requestedCourse.current === submissionTarget.courseId) {
+              void loadSubmissionDetails(submissionTarget.assignment.id, true);
+            }
           }}
         />
       ) : null}
@@ -610,10 +612,7 @@ export default function AssignmentsPage() {
                         size="small"
                         variant="contained"
                         startIcon={<SendRoundedIcon />}
-                        onClick={() => {
-                          setSelectedAssignment(assignment);
-                          setShowModal(true);
-                        }}
+                        onClick={() => setSubmissionTarget({ courseId: selectedCourseId, assignment })}
                       >
                         提交作业
                       </Button>
@@ -736,10 +735,7 @@ export default function AssignmentsPage() {
                               size="small"
                               sx={{ mt: 1 }}
                               startIcon={<SendRoundedIcon />}
-                              onClick={() => {
-                                setSelectedAssignment(assignment);
-                                setShowModal(true);
-                              }}
+                              onClick={() => setSubmissionTarget({ courseId: selectedCourseId, assignment })}
                             >
                               重新提交
                             </Button>
