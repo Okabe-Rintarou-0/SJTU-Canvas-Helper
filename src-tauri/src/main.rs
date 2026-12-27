@@ -1085,6 +1085,11 @@ async fn convert_docx_to_pdf(mut file: File) -> Result<Vec<u8>> {
 }
 
 #[tauri::command]
+async fn get_calendar_feed() -> Option<String> {
+    APP.get_calendar_feed().await
+}
+
+#[tauri::command]
 async fn list_calendar_events(
     context_codes: Vec<String>,
     start_date: String,
@@ -1705,6 +1710,7 @@ async fn main() -> Result<()> {
             list_course_folders,
             list_my_folders,
             list_folder_folders,
+            get_calendar_feed,
             list_calendar_events,
             list_calendar_assignments_with_only_lock_dates,
             get_campus_schedule,

@@ -105,6 +105,18 @@ Claude Code CLI 需安装 ACP 适配器（`npm install -g @agentclientprotocol/c
 + [x] MCP Server：将 Canvas 数据能力通过标准 MCP 协议开放给 AI 客户端
 + [x] 自动更新 
 
+### 订阅 Canvas 日历
+
+在 **日程管理 → 订阅到外部日历** 复制私密订阅链接，在外部日历中粘贴并确认。如果未能获取链接，请在浏览器中确认登录的是同一账号，再到 Canvas 日历侧栏查看「Calendar Feed」。
+
+- **Apple 日历（Mac）** 选择「文件 → 新建日历订阅」，设置自动刷新频率。
+- **Outlook 网页版** 选择「添加日历 → 从 Web 订阅」。
+- **Google 日历网页版** 在「其他日历」旁点击「+ → 通过网址添加」。
+
+订阅后由日历客户端定期读取 [Canvas 官方订阅源](https://community.instructure.com/en/instructure/kb/articles/662804-how-do-i-view-the-calendar-ical-feed-to-import-and-subscribe-to-an-external-calendar)，无需保持小帮手运行。导入下载的 `.ics` 文件只会复制一次。链接可用于查看个人日程，请勿分享、截图或粘贴到公开的 Issue。
+
+订阅范围由 Canvas 决定。仅设关闭时间的作业、只在大纲正文或附件里写明的日期可能不会显示。小帮手不会将额外登录获取的个人课表和考试安排添加到订阅源。部分事项会显示为全天，更新可能延迟一天以上，重要截止时间请核对 Canvas。
+
 ### 文件下载/预览
 
 采用类似 macOS Quick Look 的预览体验：
