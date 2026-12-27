@@ -18,6 +18,7 @@ import { DialogFilter, open } from "@tauri-apps/plugin-dialog";
 import { useEffect, useState } from "react";
 
 import { useAppMessage } from "../lib/message";
+import { configStore } from "../lib/store";
 
 // An upload can outlive its dialog. Do not start a second attempt for the
 // same assignment before Canvas has responded to the first one.
@@ -152,6 +153,11 @@ export function SubmitModal({
       return;
     }
 
+    const { token, account_type: site } = configStore.getState().config.data ?? {};
+    const sameAccount = () => {
+      const current = configStore.getState().config.data;
+      return current?.token === token && current?.account_type === site;
+    };
     pendingSubmissions.add(messageKey);
     try {
       setSubmitting(true);
@@ -159,7 +165,7 @@ export function SubmitModal({
         key: messageKey,
         type: "loading",
         duration: 0,
-        content: `正在提交「${assignmentName}」…`,
+        content: "正在提交作业，请耐心等待…",
       });
       await invoke("submit_assignment", {
         courseId,
@@ -167,10 +173,11 @@ export function SubmitModal({
         filePaths: formData.filePaths,
         comment: formData.comment || undefined,
       });
+      if (!sameAccount()) return;
       messageApi.success(`「${assignmentName}」提交成功`);
       onSubmit?.();
     } catch (e) {
-      messageApi.error(`「${assignmentName}」提交遇到问题：${e}`);
+      if (sameAccount()) messageApi.error(`「${assignmentName}」提交遇到问题：${e}`);
     } finally {
       pendingSubmissions.delete(messageKey);
       messageApi.destroy(messageKey);
@@ -180,7 +187,7 @@ export function SubmitModal({
 
   return (
     <Dialog open={visible} onClose={onCancel} fullWidth maxWidth="md">
-      <DialogTitle>提交作业</DialogTitle>
+      <DialogTitle>提交作业「{assignmentName}」</DialogTitle>
       <DialogContent dividers>
         <Stack spacing={3} sx={{ pt: 1 }}>
           <Stack spacing={1}>

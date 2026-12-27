@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import type { PropsWithChildren } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
+import { configStore } from "../../lib/store";
 import AssignmentsPage from "../../page/assignments";
 
 const mocks = vi.hoisted(() => ({
@@ -26,7 +27,7 @@ vi.mock("../course_select", () => ({ default: () => null }));
 vi.mock("../grade_overview", () => ({ GradeOverviewChart: () => null }));
 vi.mock("../preview_modal", () => ({ default: () => null }));
 
-afterEach(() => { cleanup(); vi.resetAllMocks(); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.resetAllMocks(); });
 
 async function renderAssignments() {
   const submission = { workflow_state: "unsubmitted" };
@@ -100,4 +101,23 @@ it("does not request the previous course's submission after leaving the page", a
   cleanup();
   await act(async () => { finish(); });
   expect(mocks.invoke.mock.calls.some(([cmd]) => cmd === "get_my_single_submission")).toBe(false);
+});
+
+it.each(["success", "error"] as const)("keeps a late %s notice out of a different account", async (result) => {
+  const state = configStore.getState();
+  const getState = vi.spyOn(configStore, "getState");
+  let finish!: () => void;
+  mocks.send.mockReturnValueOnce(new Promise<void>((resolve, reject) => {
+    finish = result === "success" ? resolve : () => reject("private failure");
+  }));
+  await renderAssignments();
+  const dialog = await openUpload(1, "A.pdf");
+  fireEvent.click(dialog.getByText("提交"));
+  cleanup();
+  getState.mockReturnValue({ ...state, config: { data: { token: "other" } } } as typeof state);
+  await act(async () => { finish(); });
+  expect(mocks.messages.success).not.toHaveBeenCalled();
+  expect(mocks.messages.error).not.toHaveBeenCalled();
+  expect(mocks.messages.open.mock.calls[0][0].content).not.toContain("作业 1");
+  expect(mocks.messages.destroy).toHaveBeenCalledOnce();
 });
