@@ -197,12 +197,16 @@ export function assignmentIsNotUnlocked(assignment: Assignment) {
   return locked;
 }
 
-export function assignmentNotNeedSubmit(assignment: Assignment) {
-  return (
-    !assignment.submission ||
-    assignment.submission_types.includes("none") ||
-    assignment.submission_types.includes("not_graded")
-  );
+export function assignmentSubmissionState({ submission, submission_types: types }: Assignment) {
+  const required = !types?.some((type) => type === "none" || type === "not_graded");
+  // Canvas can retain the previous timestamp and grade when asking for a resubmission.
+  const redo = submission?.redo_request === true;
+  const submitted = Boolean(submission?.submitted_at) ||
+    submission?.workflow_state === "submitted" || submission?.workflow_state === "pending_review";
+  const graded = submission?.workflow_state === "graded";
+  const missing = submission?.missing === true || submission?.late_policy_status === "missing";
+  const unfinished = required && !submission?.excused && (redo || missing || (!submitted && !graded));
+  return { required, redo, submitted, graded, missing, unfinished };
 }
 
 type FileIconStyle = { color: string } & ({ MuiIcon: SvgIconComponent } | { Icon: LucideIcon });

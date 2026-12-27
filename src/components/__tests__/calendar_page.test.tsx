@@ -134,6 +134,38 @@ it("shows past lock-only assignments in their month and future lock dates in the
     .toEqual([["list_calendar_assignments_with_only_lock_dates", { contextCodes: ["course_41"], studentCourseIds: [37] }]]);
 });
 
+it.each(["dated", "lock"] as const)("keeps reliable agenda information when the %s lookup fails", async (failure) => {
+  vi.setSystemTime(new Date(2026, 10, 24, 9));
+  const event = {
+    title: "今天关闭的实验", context_code: "course_37",
+    assignment: {
+      id: 1, lock_at: new Date(2026, 10, 24, 18).toISOString(),
+      submission_types: ["online_upload"], submission: { workflow_state: "unsubmitted" },
+    },
+  };
+  mocks.invoke.mockImplementation(async (command: string) => {
+    if (command === "get_academic_calendar") return null;
+    if (command === "get_colors") return { custom_colors: {} };
+    if (command === "list_courses") return [{ id: 37, name: "操作系统", enrollments: [{ type: "student" }] }];
+    if (command === "list_calendar_events") {
+      if (failure === "dated") throw new Error("unavailable");
+      return [];
+    }
+    return failure === "lock" ? { events: [], incomplete: true } : { events: [event], incomplete: false };
+  });
+  await act(async () => { render(<MemoryRouter><CalendarPage /></MemoryRouter>); });
+  for (const name of ["11 月 24 日事项", "未来七天"]) {
+    const agenda = within(screen.getByRole("region", { name }));
+    expect(agenda.queryByText(/没有作业/)).not.toBeInTheDocument();
+    if (failure === "dated") {
+      expect(agenda.getByText(event.title)).toBeVisible();
+      expect(agenda.getByText("关闭 11/24 18:00")).toBeVisible();
+      expect(agenda.getByText("1 项待处理")).toBeVisible();
+    }
+    expect(agenda.getByText(/未能读取|读取失败/)).toBeVisible();
+  }
+});
+
 it("reports actionable items across the month and both agendas using the user's course role", async () => {
   vi.setSystemTime(new Date(2026, 10, 24, 9));
   const events = [

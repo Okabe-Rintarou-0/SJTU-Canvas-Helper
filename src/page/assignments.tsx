@@ -59,7 +59,7 @@ import {
   Submission,
 } from "../lib/model";
 import {
-  assignmentNotNeedSubmit,
+  assignmentSubmissionState,
   attachmentToFile,
   consoleLog,
   formatCompactDate,
@@ -185,10 +185,7 @@ export default function AssignmentsPage() {
   const staff = isTAOrTeacher(selectedCourseId);
   const filterUnfinished = !staff && onlyShowUnfinished;
   const visibleAssignments = filterUnfinished
-    ? assignments.filter((assignment) =>
-        assignment.submission?.workflow_state === "unsubmitted" &&
-        !assignmentNotNeedSubmit(assignment)
-      )
+    ? assignments.filter((assignment) => assignmentSubmissionState(assignment).unfinished)
     : assignments;
 
   const handleGetAssignments = async (courseId: number, focusId?: number) => {
@@ -515,22 +512,26 @@ export default function AssignmentsPage() {
               [overdue ? "已截止" : "截止", formatCompactDate(dates.due_at)],
               [closed ? "已关闭" : "关闭", lock && due?.isSame(lock) ? "" : formatCompactDate(dates.lock_at)],
             ].filter(([, value]) => value);
-            const needsSubmission = !assignment.submission_types.includes("none") &&
-              !assignment.submission_types.includes("not_graded");
-            const submitted = Boolean(submission?.submitted_at) ||
-              submission?.workflow_state === "submitted" ||
-              submission?.workflow_state === "pending_review";
-            const late = submitted && submission?.late;
+            const { required, redo, submitted, graded, missing, unfinished } = assignmentSubmissionState(assignment);
+            const late = submission?.late || submission?.late_policy_status === "late";
             const grade = submission?.grade?.trim();
-            const missed = needsSubmission && !!submission && !submitted && (closed || overdue);
-            const submissionLabel = !needsSubmission ? "无需提交"
+            const missed = unfinished && (missing || (submission?.workflow_state === "unsubmitted" && (closed || overdue)));
+            const submissionLabel = submission?.excused ? "已免除"
+              : !required ? "无需提交"
+              : redo ? "待重新提交"
+              : missing ? (submitted ? "已提交 · 标记缺交" : "标记缺交")
               : submitted ? (late ? "已提交（迟交）" : "已提交")
+              : graded ? "已评分"
               : missed ? (overdue ? "已截止 · 未提交" : "已关闭 · 未提交")
-              : upcoming ? "尚未开放" : "提交状态未知";
+              : upcoming ? "尚未开放"
+              : assignment.locked_for_user ? "已锁定"
+              : submission?.workflow_state !== "unsubmitted" ? "提交状态未知"
+              : assignment.submission_types.includes("on_paper") ? "待线下提交" : "请在 Canvas 提交";
             const stats = assignment.score_statistics;
             const points = assignment.points_possible;
             const pointsGrade = assignment.grading_type === "points";
-            const allowSubmit = !staff && !!submission && needsSubmission && !closed && !overdue && !upcoming;
+            const allowSubmit = !staff && required && !submission?.excused && !assignment.locked_for_user &&
+              assignment.submission_types.includes("online_upload") && !closed && !overdue && !upcoming;
             const reference: AgentReference = { id: `assignment:${selectedCourse.id}:${assignment.id}`, kind: "assignment",
               courseId: selectedCourse.id, assignmentId: assignment.id, label: assignment.name };
 
@@ -605,7 +606,7 @@ export default function AssignmentsPage() {
                       >
                         修改日期
                       </Button>
-                    ) : allowSubmit && !submitted ? (
+                    ) : allowSubmit && (redo || (!submitted && submission?.workflow_state === "unsubmitted")) ? (
                       <Button
                         size="small"
                         variant="contained"
@@ -615,7 +616,7 @@ export default function AssignmentsPage() {
                           setShowModal(true);
                         }}
                       >
-                        提交作业
+                        {redo ? "重新提交" : missing ? "补交作业" : "提交作业"}
                       </Button>
                     ) : (
                       <Button
@@ -731,7 +732,7 @@ export default function AssignmentsPage() {
                             我的提交
                           </Typography>
                           {renderAttachmentsTable(attachments, true)}
-                          {submitted && allowSubmit && (
+                          {submitted && !redo && allowSubmit && (
                             <Button
                               size="small"
                               sx={{ mt: 1 }}
