@@ -39,6 +39,7 @@ import dayjs from "dayjs";
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { useLocation, useSearchParams } from "react-router-dom";
 import { positiveReferenceId, type AgentReference } from "../lib/agent_references";
+import { useReferencedFile } from "../lib/agent_reference_resources";
 import { useCanvasAgentDock } from "../lib/use_canvas_agent_dock";
 
 import CourseSelect from "../components/course_select";
@@ -54,6 +55,7 @@ import { useAppMessage } from "../lib/message";
 import {
   Assignment,
   Attachment,
+  File,
   GradeStatus,
   LOG_LEVEL_ERROR,
   Submission,
@@ -69,6 +71,28 @@ import {
 import { surfaceCardSx } from "../lib/styles";
 
 const scoreNumber = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
+
+type AssignmentFileLink = { courseId: number; fileId: number; label: string };
+type AttachmentEntry = Attachment | AssignmentFileLink;
+
+function renderAttachmentRows(rows: AttachmentEntry[], render: (file: File, attachment?: Attachment) => ReactNode) {
+  return rows.map((entry) => "fileId" in entry
+    ? <LinkedFileRow key={entry.fileId} link={entry} render={render} />
+    : render(attachmentToFile(entry), entry));
+}
+
+// Only expanded assignments mount these rows. The anchor text may not be a
+// filename, and the link itself does not contain the metadata needed by Tauri.
+function LinkedFileRow({ link, render }: { link: AssignmentFileLink; render: (file: File) => ReactNode }) {
+  const result = useReferencedFile(link.fileId, link.courseId);
+  if (result?.data) return render(result.data);
+  return (
+    <TableRow>
+      <TableCell>{link.label}</TableCell>
+      <TableCell align="right">{result?.error ? "无法读取文件，请在 Canvas 查看" : "正在读取文件…"}</TableCell>
+    </TableRow>
+  );
+}
 
 function AssignmentDisclosure({
   secondaryActions,
@@ -119,7 +143,7 @@ export default function AssignmentsPage() {
   const { selectedCourseId, setSelectedCourseId } = useSelectedCourse();
   const { previewer, onHoverEntry, onLeaveEntry, setPreviewEntry } =
     usePreview();
-  const [linksMap, setLinksMap] = useState<Record<number, Attachment[]>>({});
+  const [linksMap, setLinksMap] = useState<Record<number, AssignmentFileLink[]>>({});
   const submissionRequests = useRef(new Map<number, symbol>());
   const [showModifyDDLModal, setShowModifyDDLModal] = useState(false);
   const [assignmentToModify, setAssignmentToModify] = useState<
@@ -201,7 +225,7 @@ export default function AssignmentsPage() {
     const request = ++assignmentRequest.current;
     setOperating(true);
     try {
-      const nextLinksMap: Record<number, Attachment[]> = {};
+      const nextLinksMap: Record<number, AssignmentFileLink[]> = {};
       const nextAssignments = await invoke<Assignment[]>("list_course_assignments", { courseId });
       if (request !== assignmentRequest.current) return;
       nextAssignments.forEach((assignment) =>
@@ -221,8 +245,7 @@ export default function AssignmentsPage() {
     }
   };
 
-  const handleDownloadAttachment = async (attachment: Attachment) => {
-    const file = attachmentToFile(attachment);
+  const handleDownloadAttachment = async (file: File) => {
     const course = courses.data.find((item) => item.id === selectedCourseId);
     try {
       await invoke("download_file", { file, ...(course ? { course: downloadCourseContext(course) } : {}) });
@@ -252,7 +275,7 @@ export default function AssignmentsPage() {
 
   const dealWithDescription = (
     assignment: Assignment,
-    nextLinksMap: Record<number, Attachment[]>
+    nextLinksMap: Record<number, AssignmentFileLink[]>
   ) => {
     if (!assignment.description) {
       return;
@@ -260,27 +283,27 @@ export default function AssignmentsPage() {
     const parser = new DOMParser();
     const document = parser.parseFromString(assignment.description, "text/html");
     const anchorTags = document.querySelectorAll("a");
-    const downloadableRegex =
-      /https:\/\/oc\.sjtu\.edu\.cn\/courses\/(\d+)\/files\/(\d+)/g;
-    const id = assignment.id;
-    if (!nextLinksMap[id]) {
-      nextLinksMap[id] = [];
-    }
-    const links = nextLinksMap[id];
+    const links = new Map<number, AssignmentFileLink>();
     anchorTags.forEach((anchorTag) => {
       anchorTag.setAttribute("target", "_blank");
-      const result = anchorTag.href.match(downloadableRegex);
-      if (result && result.length > 0) {
-        const urlObj = new URL(anchorTag.href);
-        const params = new URLSearchParams(urlObj.search);
-        const url = result[0] + "/download?" + params;
-        links.push({
-          url,
-          display_name: anchorTag.text,
-          key: url,
-        } as Attachment);
+      const href = anchorTag.getAttribute("href");
+      if (!href) return;
+      let url: URL;
+      try {
+        url = new URL(href, baseURL.data);
+      } catch {
+        return;
+      }
+      if (url.origin !== baseURL.data || url.username || url.password) return;
+      const match = url.pathname.match(/^\/courses\/(\d+)\/files(?:\/(\d+)(?:\/(?:download|preview|file_preview))?)?\/?$/);
+      if (!match) return;
+      const courseId = positiveReferenceId(match[1]);
+      const fileId = positiveReferenceId(match[2] ?? url.searchParams.get("preview"));
+      if (courseId && fileId && !links.has(fileId)) {
+        links.set(fileId, { courseId, fileId, label: anchorTag.textContent?.trim() || "课程文件" });
       }
     });
+    nextLinksMap[assignment.id] = [...links.values()];
     assignment.description = document.body.innerHTML;
   };
 
@@ -326,7 +349,7 @@ export default function AssignmentsPage() {
   };
 
   const renderAttachmentsTable = (
-    rows: Attachment[] | undefined,
+    rows: AttachmentEntry[] | undefined,
     showSubmittedAt = false
   ) => {
     if (!rows || rows.length === 0) {
@@ -356,23 +379,23 @@ export default function AssignmentsPage() {
             </TableRow>
           </TableHead>
           <TableBody>
-            {rows.map((attachment) => (
-              <TableRow key={attachment.id ?? attachment.key}>
+            {renderAttachmentRows(rows, (file, attachment) => (
+              <TableRow key={file.id}>
                 <TableCell>
                   <MuiLink
                     component="button"
                     underline="hover"
-                    onMouseEnter={() => onHoverEntry(attachmentToFile(attachment))}
+                    onMouseEnter={() => onHoverEntry(file)}
                     onMouseLeave={onLeaveEntry}
-                    onClick={() => setPreviewEntry(attachmentToFile(attachment))}
+                    onClick={() => setPreviewEntry(file)}
                   >
-                    {attachment.display_name}
+                    {file.display_name}
                   </MuiLink>
                 </TableCell>
-                {showSubmittedAt ? (
+                {showSubmittedAt && attachment ? (
                   <TableCell>{formatCompactDate(attachment.submitted_at) || "—"}</TableCell>
                 ) : null}
-                {showSubmittedAt ? (
+                {showSubmittedAt && attachment ? (
                   <TableCell>
                     <Chip
                       size="small"
@@ -390,12 +413,12 @@ export default function AssignmentsPage() {
                     flexWrap="wrap"
                     useFlexGap
                   >
-                    {attachment.url ? (
+                    {file.url ? (
                       <Button
                         size="small"
                         variant="outlined"
                         startIcon={<FileDownloadRoundedIcon />}
-                        onClick={() => void handleDownloadAttachment(attachment)}
+                        onClick={() => void handleDownloadAttachment(file)}
                       >
                         下载
                       </Button>
@@ -404,7 +427,7 @@ export default function AssignmentsPage() {
                       size="small"
                       variant="text"
                       startIcon={<PreviewRoundedIcon />}
-                      onClick={() => setPreviewEntry(attachmentToFile(attachment))}
+                      onClick={() => setPreviewEntry(file)}
                     >
                       预览
                     </Button>
