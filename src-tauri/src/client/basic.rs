@@ -26,6 +26,17 @@ pub(crate) struct SubmissionTarget {
 pub(crate) const PREVIEW_FILE_LIMIT_MB: usize = 64;
 pub(crate) const PREVIEW_FILE_LIMIT: usize = PREVIEW_FILE_LIMIT_MB * 1024 * 1024;
 
+fn check_download_size(file: &File, received: u64) -> Result<()> {
+    // External module links use zero when the size is unknown.
+    if file.size != 0 && received != file.size {
+        return Err(AppError::FileDownload(format!(
+            "收到的文件大小与 Canvas 记录不符（应为 {} 字节，收到 {received} 字节），请刷新文件列表后重试",
+            file.size
+        )));
+    }
+    Ok(())
+}
+
 // Apis here are for canvas
 impl Client {
     #[allow(dead_code)]
@@ -345,6 +356,9 @@ impl Client {
     }
 
     async fn fetch_file_response(&self, file_url: &str, token: &str) -> Result<reqwest::Response> {
+        if file_url.trim().is_empty() {
+            return Err(AppError::FileDownload("Canvas 未提供下载链接".into()));
+        }
         let base_url = self.base_url.read().await.trim_end_matches('/').to_owned();
         let base = reqwest::Url::parse(&base_url).ok();
         let resolved = match &base {
@@ -364,12 +378,21 @@ impl Client {
         } else {
             self.get_request(target_url, None::<&str>).await?
         };
-        Ok(response.error_for_status()?)
+        let response = response.error_for_status()?;
+        // A full-file GET must not publish a partial or no-content response.
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(AppError::FileDownload(format!(
+                "未收到完整文件（HTTP {}），请刷新后重试", response.status().as_u16()
+            )));
+        }
+        Ok(response)
     }
 
     pub async fn download_file_bytes(&self, file: &File, token: &str) -> Result<Vec<u8>> {
         let response = self.fetch_file_response(&file.url, token).await?;
-        Ok(response.bytes().await?.to_vec())
+        let bytes = response.bytes().await?;
+        check_download_size(file, bytes.len() as u64)?;
+        Ok(bytes.to_vec())
     }
 
     pub async fn download_file_to_path<F: Fn(ProgressPayload) + Send>(
@@ -415,6 +438,7 @@ impl Client {
                 }
                 output.write_all(&chunk)?;
             }
+            check_download_size(file, payload.processed)?;
             output.flush()?;
             drop(output);
             fs::rename(&temp_path, target_path)?;
@@ -1305,6 +1329,55 @@ mod mock_tests {
     }
 
 
+
+    #[tokio::test]
+    async fn absent_download_links_do_not_resolve_to_the_canvas_homepage() {
+        let server = MockServer::start();
+        let home = server.mock(|when, then| {
+            when.method(GET).path("/");
+            then.status(200).body("homepage");
+        });
+        let client = create_test_client(&server.base_url());
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("answer.pdf");
+        std::fs::write(&path, "original").unwrap();
+        for url in ["", "  "] {
+            let file = File { url: url.into(), ..Default::default() };
+            assert!(client.download_file_bytes(&file, "token").await.is_err());
+            assert!(client.download_file_to_path(&file, "token", &path, |_| {}).await.is_err());
+        }
+        home.assert_hits(0);
+        assert_eq!(std::fs::read(path).unwrap(), b"original");
+    }
+
+    #[tokio::test]
+    async fn incomplete_downloads_never_replace_a_file_or_provide_bytes_for_upload() {
+        let server = MockServer::start();
+        let client = create_test_client(&server.base_url());
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("讲义.pdf");
+        std::fs::write(&path, b"original").unwrap();
+        let file = File { url: "/slides".into(), size: 6, ..Default::default() };
+        for (status, body) in [(204, ""), (206, "abcdef"), (200, "ab"), (200, "too long")] {
+            let mut response = server.mock(|when, then| {
+                when.method(GET).path("/slides");
+                then.status(status).body(body);
+            });
+            let result = client.download_file_to_path(&file, "token", &path, |_| {}).await;
+            assert_eq!(std::fs::read(&path).unwrap(), b"original", "HTTP {status}");
+            assert!(result.is_err());
+            assert!(client.download_file_bytes(&file, "token").await.is_err());
+            assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+            response.delete();
+        }
+        server.mock(|when, then| {
+            when.method(GET).path("/slides");
+            then.status(200).body("abcdef");
+        });
+        client.download_file_to_path(&file, "token", &path, |_| {}).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"abcdef");
+        assert_eq!(client.download_file_bytes(&file, "token").await.unwrap(), b"abcdef");
+    }
 
     #[tokio::test]
     async fn canvas_pagination_stops_when_link_has_no_next_relation() {
