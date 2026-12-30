@@ -1488,6 +1488,13 @@ impl App {
         false
     }
 
+    async fn submission_target(&self, course_id: i64, assignment_id: i64) -> crate::client::basic::SubmissionTarget {
+        // Keep the account and Canvas origin together, without blocking account changes during uploads.
+        let _account = crate::external_agent::ACCOUNT_CHANGE.read().await;
+        let token = self.config.read().await.token.clone();
+        self.client.submission_target(course_id, assignment_id, token).await
+    }
+
     pub async fn submit_assignment(
         &self,
         course_id: i64,
@@ -1495,10 +1502,8 @@ impl App {
         file_paths: &[String],
         comment: Option<&str>,
     ) -> Result<()> {
-        let token = self.config.read().await.token.clone();
-        self.client
-            .submit_assignment(course_id, assignment_id, file_paths, comment, &token)
-            .await?;
+        let target = self.submission_target(course_id, assignment_id).await;
+        self.client.submit_assignment(&target, file_paths, comment).await?;
         let lock_key = format!("calendar_lock_student:{course_id}");
         let _ = self.cache.remove_matching(|key| {
             key.starts_with("calendar_events:") || key == lock_key
@@ -1513,12 +1518,8 @@ impl App {
         file_path: &str,
         file_name: &str,
     ) -> Result<File> {
-        let token = self.config.read().await.token.clone();
-        let file = self
-            .client
-            .upload_submission_file(course_id, assignment_id, file_path, file_name, &token)
-            .await?;
-        Ok(file)
+        let target = self.submission_target(course_id, assignment_id).await;
+        self.client.upload_submission_file(&target, file_path, file_name).await
     }
 
     pub async fn collect_relationship(&self) -> Result<RelationshipTopo> {
@@ -2760,7 +2761,7 @@ pub(super) mod live_proxy_tests {
         let submit = server.mock(|when, then| {
             when.method(POST)
                 .path("/api/v1/courses/20/assignments/20/submissions");
-            then.status(200).json_body(json!({}));
+            then.status(201).json_body(json!({"assignment_id": 20, "workflow_state": "submitted"}));
         });
         app.cache.set_recent("calendar_events:sample", 1).unwrap();
         app.submit_assignment(20, 20, &[], Some("sample"))
