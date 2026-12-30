@@ -83,6 +83,7 @@ Claude Code CLI 需安装 ACP 适配器（`npm install -g @agentclientprotocol/c
     </tr>
     <tr>
       <td align="center" valign="top" width="14.28%"><a href="http://arietids.net"><img src="https://avatars.githubusercontent.com/u/69024461?v=4&size=100" width="100px" height="100px" alt="Arietids"/><br /><sub><b>Arietids</b></sub></a><br /><a href="https://github.com/Okabe-Rintarou-0/SJTU-Canvas-Helper/commits?author=arietidsz" title="Code">💻</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/slx202"><img src="https://avatars.githubusercontent.com/u/214492298?v=4&size=100" width="100px" height="100px" alt="Linxiang Su"/><br /><sub><b>Linxiang Su</b></sub></a><br /><a href="https://github.com/Okabe-Rintarou-0/SJTU-Canvas-Helper/commits?author=slx202" title="Code">💻</a></td>
     </tr>
   </tbody>
 </table>
