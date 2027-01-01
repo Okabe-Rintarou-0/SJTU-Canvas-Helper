@@ -3,13 +3,11 @@ import BuildOutlinedIcon from "@mui/icons-material/BuildOutlined";
 import ManageAccountsOutlinedIcon from "@mui/icons-material/ManageAccountsOutlined";
 import PaletteOutlinedIcon from "@mui/icons-material/PaletteOutlined";
 import SaveRoundedIcon from "@mui/icons-material/SaveRounded";
-import SettingsRoundedIcon from "@mui/icons-material/SettingsRounded";
 import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
 import StorageRoundedIcon from "@mui/icons-material/StorageRounded";
-import { Box, Button, Chip, Stack, Tab, Tabs, Typography } from "@mui/material";
+import { Box, Button, Stack, Tab, Tabs, Typography } from "@mui/material";
 import { alpha } from "@mui/material/styles";
 import { useLayoutEffect, useRef, type PropsWithChildren } from "react";
-import { WorkspaceHero } from "./workspace_hero";
 import { surfaceCardSx } from "../lib/styles";
 
 const sections = [
@@ -42,9 +40,10 @@ export function SettingsPanel({ id, active, children }: PropsWithChildren<{ id: 
   );
 }
 
-export default function SettingsShell({ active, onSectionChange, dirty, onSave, children }: PropsWithChildren<{
+export default function SettingsShell({ active, onSectionChange, account, dirty, onSave, children }: PropsWithChildren<{
   active: SettingsSection;
   onSectionChange: (section: SettingsSection) => void;
+  account: string;
   dirty: boolean;
   onSave: () => void;
 }>) {
@@ -61,20 +60,7 @@ export default function SettingsShell({ active, onSectionChange, dirty, onSave, 
 
   return (
     <Stack spacing={2.5} sx={{ minWidth: 0 }}>
-      <WorkspaceHero
-        chipLabel="系统设置"
-        chipIcon={<SettingsRoundedIcon />}
-        title="系统设置"
-        description="管理账号连接、界面偏好与 AI 服务。切换分类会保留当前修改。"
-        aside={
-          <Stack direction="row" spacing={1.5} alignItems="center" useFlexGap flexWrap="wrap">
-            <Chip size="small" variant={dirty ? "filled" : "outlined"} color={dirty ? "warning" : "default"}
-              sx={{ fontWeight: dirty ? 700 : 400 }}
-              label={dirty ? "有未保存的修改" : "已与本地配置同步"} role="status" />
-            <Button variant="contained" startIcon={<SaveRoundedIcon />} onClick={onSave}>保存全部设置</Button>
-          </Stack>
-        }
-      />
+      <Typography component="h1" variant="h4" sx={{ display: { xs: "none", lg: "block" } }}>系统设置</Typography>
       <Box ref={navigationRef} component="nav" aria-label="设置分类"
         sx={{ position: "sticky", top: 0, zIndex: 2, bgcolor: "background.paper", borderBottom: 1, borderColor: "divider", scrollMarginTop: 8 }}>
         <Tabs value={active} onChange={(_, value: SettingsSection) => onSectionChange(value)}
@@ -91,8 +77,13 @@ export default function SettingsShell({ active, onSectionChange, dirty, onSave, 
           bgcolor: "background.paper",
           backgroundImage: (theme) => dirty ? `linear-gradient(${alpha(theme.palette.warning.main, 0.14)}, ${alpha(theme.palette.warning.main, 0.14)})` : "none",
           borderColor: dirty ? "warning.main" : "divider", borderWidth: dirty ? 2 : 1 }}>
-        <Typography variant="body2" color={dirty ? "text.primary" : "text.secondary"} fontWeight={dirty ? 700 : 400} role="status">{dirty ? "修改尚未保存" : "所有设置已同步"}</Typography>
-        <Button variant="contained" color={dirty ? "warning" : "primary"} startIcon={<SaveRoundedIcon />} onClick={onSave}>保存全部设置</Button>
+        <Stack direction={{ xs: "column", sm: "row" }} spacing={{ xs: 0, sm: 2 }} sx={{ minWidth: 0 }}>
+          <Typography variant="body2" fontWeight={600} noWrap title={account}>当前账号：{account}</Typography>
+          <Typography variant="body2" color={dirty ? "text.primary" : "text.secondary"} sx={{ flexShrink: 0 }} role="status">
+            {dirty ? "修改尚未保存" : "所有设置已同步"}
+          </Typography>
+        </Stack>
+        <Button variant={dirty ? "contained" : "outlined"} sx={{ flexShrink: 0 }} startIcon={<SaveRoundedIcon />} onClick={onSave}>保存全部设置</Button>
       </Stack>
     </Stack>
   );

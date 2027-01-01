@@ -52,6 +52,7 @@ import GradeStatisticChart from "../components/grade_statistic";
 import BasicLayout from "../components/layout";
 import { WorkspaceHero } from "../components/workspace_hero";
 import { getConfig, saveConfig } from "../lib/config";
+import { currentAccountSession } from "../lib/account_transition";
 import { SUBMISSION_PAGE_HINT_ALERT_KEY } from "../lib/constants";
 import { useAppMessage } from "../lib/message";
 import {
@@ -142,6 +143,7 @@ import { surfaceCardSx } from "../lib/styles";
 
 export default function SubmissionsPage() {
   const [messageApi, contextHolder] = useAppMessage();
+  const [session] = useState(currentAccountSession);
   const [operating, setOperating] = useState(false);
   const [users, setUsers] = useState<User[]>([]);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
@@ -415,17 +417,19 @@ export default function SubmissionsPage() {
     setExpandedRowKeys([]);
     setAttachmentToComment(-1);
     const assignment = assignments.find((item) => item.id === assignmentId);
-    if (assignment) {
-      setSelectedAssignment(assignment);
-      await handleGetSubmissions(selectedCourseId, assignmentId);
+    try {
+      if (assignment) {
+        setSelectedAssignment(assignment);
+        await handleGetSubmissions(selectedCourseId, assignmentId);
+      }
+      if (session !== currentAccountSession()) return;
+      const config = await getConfig(true);
+      setBoundFiles(config.course_assignment_file_bindings[assignmentId] ?? []);
+    } catch {
+      if (session === currentAccountSession()) messageApi.error("无法读取作业文件绑定，请重试。");
+    } finally {
+      setOperating(false);
     }
-    const config = await getConfig(true);
-    if (assignmentId in config.course_assignment_file_bindings) {
-      setBoundFiles(config.course_assignment_file_bindings[assignmentId]);
-    } else {
-      setBoundFiles([]);
-    }
-    setOperating(false);
   };
 
   const handleDownloadSelectedAttachments = () => {
@@ -465,10 +469,13 @@ export default function SubmissionsPage() {
   };
 
   const bindCourseAssignmentFiles = async (files: File[]) => {
-    const config = await getConfig(true);
-    if (selectedAssignment) {
+    if (!selectedAssignment || session !== currentAccountSession()) return;
+    try {
+      const config = await getConfig(true);
       config.course_assignment_file_bindings[selectedAssignment.id] = files;
       await saveConfig(config);
+    } catch {
+      if (session === currentAccountSession()) messageApi.error("作业文件绑定未能保存，请重试。");
     }
   };
 

@@ -9,7 +9,9 @@ import {
 import { open } from "@tauri-apps/plugin-dialog";
 import React, { useEffect, useState } from "react";
 
+import { currentAccountSession } from "../lib/account_transition";
 import { getConfig } from "../lib/config";
+import { appMessage } from "../lib/message";
 
 interface PathSelectorProps {
   value?: string;
@@ -39,22 +41,23 @@ export const PathSelector = React.forwardRef<HTMLInputElement, PathSelectorProps
     }, [value]);
 
     const handleSelectDirectory = async () => {
-      const config = await getConfig(true);
-      const path = config.save_path.length > 0 ? config.save_path : undefined;
-      const selected = await open({
-        directory,
-        defaultPath: path,
-        filters: extensions ? [{ name: "", extensions }] : undefined,
-      });
-
-      if (!selected) {
-        return;
-      }
-
-      const nextValue = Array.isArray(selected) ? selected[0] : selected;
-      if (nextValue) {
-        setSaveDir(nextValue);
-        onChange?.(nextValue);
+      const session = currentAccountSession();
+      if (session === null) return;
+      try {
+        const config = await getConfig(true);
+        if (session !== currentAccountSession()) return;
+        const selected = await open({
+          directory,
+          defaultPath: config.save_path || undefined,
+          filters: extensions ? [{ name: "", extensions }] : undefined,
+        });
+        const nextValue = Array.isArray(selected) ? selected[0] : selected;
+        if (nextValue && session === currentAccountSession()) {
+          setSaveDir(nextValue);
+          onChange?.(nextValue);
+        }
+      } catch {
+        if (session === currentAccountSession()) appMessage().error("无法选择目录，请重试。");
       }
     };
 
