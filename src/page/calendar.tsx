@@ -42,6 +42,7 @@ import { useCalendarRanges, type CalendarRange } from "../lib/calendar_ranges";
 import { useConfigSelector } from "../lib/hooks";
 import type { Assignment, CalendarEvent, Colors, Course } from "../lib/model";
 import { surfaceCardSx } from "../lib/styles";
+import { assignmentSubmissionState } from "../lib/utils";
 
 const weekdayLabels = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 const weekColumns = "repeat(7, minmax(0, 1fr))";
@@ -74,7 +75,7 @@ type CalendarAssignment = {
   color?: string;
 };
 
-type CalendarResult = { items: CalendarAssignment[]; error?: true };
+type CalendarResult = { items: CalendarAssignment[]; error?: boolean };
 type CampusEvent = { key: string; title: string; start: string; end: string; location: string; kind: "course" | "exam" };
 type CampusRead = { events: CampusEvent[]; error?: string | null };
 type CampusSchedule = { courses: CampusRead; exams: CampusRead };
@@ -200,12 +201,7 @@ function getAssignmentStatus(assignment: Assignment, isStudent: boolean, now: Da
   }
   if (submission?.excused) return { label: "已免除", Icon: RemoveCircleOutlineRoundedIcon, color: "default" };
 
-  // A reassignment can retain the previous submission and grade.
-  const redo = submission?.redo_request === true;
-  const submitted = Boolean(submission?.submitted_at) ||
-    submission?.workflow_state === "submitted" || submission?.workflow_state === "pending_review";
-  const graded = submission?.workflow_state === "graded";
-  const missing = submission?.missing === true || submission?.late_policy_status === "missing";
+  const { required, redo, submitted, graded, missing } = assignmentSubmissionState(assignment);
   if (!redo) {
     if (missing && submitted) {
       return { label: `${graded ? "已评分" : "已提交"} · 标记缺交`, Icon: ErrorOutlineRoundedIcon, color: "warning", needsAction: true };
@@ -220,7 +216,7 @@ function getAssignmentStatus(assignment: Assignment, isStudent: boolean, now: Da
     if (submitted) {
       return { label: `已提交${late}`, Icon: CheckCircleOutlineRoundedIcon, color: "success" };
     }
-    if (submissionTypes?.some((type) => type === "none" || type === "not_graded")) {
+    if (!required) {
       return { label: "无需提交", Icon: RemoveCircleOutlineRoundedIcon, color: "default" };
     }
     // Missing data, or a workflow state we don't understand, cannot establish
@@ -396,7 +392,8 @@ function Agenda({ title, result, empty, now, lockLoading, calendarNotes = [], ca
   title: string; result?: CalendarResult; empty: string; now: Dayjs; lockLoading?: boolean;
   calendarNotes?: string[]; campusItems?: CampusItem[];
 }) {
-  const items = result?.error ? [] : result?.items ?? [];
+  // Dated assignments and lock-only assignments are loaded independently.
+  const items = result?.items ?? [];
   const pendingItems = items.filter((item) => item.status.needsAction);
   const pending = pendingItems.length;
   return (
@@ -423,7 +420,7 @@ function Agenda({ title, result, empty, now, lockLoading, calendarNotes = [], ca
         </Stack>
       )}
       {!result ? <LinearProgress aria-label={`正在加载${title}`} /> : result.error ? (
-        <Typography variant="body2" color="error">读取事项失败。</Typography>
+        <Typography variant="body2" color="warning.main">部分作业未能读取，请在 Canvas 核对。</Typography>
       ) : !items.length && !lockLoading && (
         <Typography variant="body2" color="text.secondary">{empty}</Typography>
       )}
@@ -505,7 +502,8 @@ export default function CalendarPage() {
   const lockContextKey = [...new Set([...monthLockCodes, ...upcomingLockCodes])].sort().join(",");
   const lockContextCodes = useMemo(() => lockContextKey ? lockContextKey.split(",") : [], [lockContextKey]);
   const activeLocks = lockState?.sources === sources ? lockState : undefined;
-  const loadedLockCodes = new Set(activeLocks?.contextKey.split(",") ?? []);
+  const refreshingIncomplete = activeLocks?.incomplete && activeLocks.contextKey !== lockContextKey;
+  const loadedLockCodes = new Set(refreshingIncomplete ? [] : activeLocks?.contextKey.split(",") ?? []);
   const monthLockLoading = monthLockCodes.some((code) => !loadedLockCodes.has(code));
   const upcomingLockLoading = upcomingLockCodes.some((code) => !loadedLockCodes.has(code));
   const lockLoading = monthLockLoading || upcomingLockLoading;
@@ -576,8 +574,8 @@ export default function CalendarPage() {
   const visibleUpcoming = dated.upcoming;
   const upcoming = useMemo(() => sources && visibleUpcoming && ({
     items: collectAssignments(sources, colors, [...(visibleUpcoming.value ?? []), ...upcomingLockEvents], now, now.add(7, "day"), now),
-    error: visibleUpcoming.error,
-  }), [sources, colors, visibleUpcoming, upcomingLockEvents, now]);
+    error: visibleUpcoming.error || (lockDateError && upcomingLockCodes.length > 0),
+  }), [sources, colors, visibleUpcoming, upcomingLockEvents, now, lockDateError, upcomingLockCodes]);
   const monthCampusItems = useMemo(() => collectCampusItems(campus.month?.value,
     currentMonth.startOf("month"), currentMonth.endOf("month")), [campus.month, currentMonth]);
   const upcomingCampusItems = useMemo(() => collectCampusItems(campus.upcoming?.value, now, now.add(7, "day")),
@@ -817,7 +815,10 @@ export default function CalendarPage() {
               <Stack spacing={2} divider={<Box sx={{ borderTop: "1px solid", borderColor: "divider" }} />}>
                 <Agenda
                   title={selectedDate.format("M 月 D 日事项")}
-                  result={sourceError ? { items: [], error: true } : visibleMonth && { items: byDate.get(dateKey(selectedDate)) ?? [], error: visibleMonth.error }}
+                  result={sourceError ? { items: [], error: true } : visibleMonth && {
+                    items: byDate.get(dateKey(selectedDate)) ?? [],
+                    error: visibleMonth.error || (lockDateError && monthLockCodes.length > 0),
+                  }}
                   empty="当天没有作业截止或关闭。"
                   now={now} lockLoading={monthLockLoading}
                   calendarNotes={[...new Set(selectedNotes)]}
