@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { SvgIconComponent } from "@mui/icons-material";
 import CalendarMonthRoundedIcon from "@mui/icons-material/CalendarMonthRounded";
+import EventRepeatRoundedIcon from "@mui/icons-material/EventRepeatRounded";
 import CheckCircleOutlineRoundedIcon from "@mui/icons-material/CheckCircleOutlineRounded";
 import ChevronLeftRoundedIcon from "@mui/icons-material/ChevronLeftRounded";
 import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
@@ -35,6 +36,7 @@ import dayjs, { type Dayjs } from "dayjs";
 import "dayjs/locale/zh-cn";
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { Link as RouterLink } from "react-router-dom";
+import CalendarSubscriptionDialog from "../components/calendar_subscription";
 import BasicLayout from "../components/layout";
 import { WorkspaceHero } from "../components/workspace_hero";
 import { loadAcademicCalendar, type AcademicCalendar } from "../lib/academic_calendar";
@@ -436,6 +438,7 @@ export default function CalendarPage() {
   const config = useConfigSelector((state) => state.config.data);
   const { token, account_type: accountType, experimental_campus_schedule: campusEnabled, ja_auth_cookie: extraLogin } = config ?? {};
   const accountScope = useMemo(() => token === undefined ? undefined : { token, accountType }, [token, accountType]);
+  const [subscriptionScope, setSubscriptionScope] = useState<object>();
   const campusScope = useMemo(() => campusEnabled && accountScope ? { accountScope, extraLogin } : undefined,
     [accountScope, campusEnabled, extraLogin]);
   const [sourceState, setSourceState] = useState<{ scope: object; data: CalendarSources }>();
@@ -658,23 +661,31 @@ export default function CalendarPage() {
           title="课程日历"
           description="查看 Canvas 作业的截止时间、提交进度和交大校历。"
           aside={
-            <LocalizationProvider dateAdapter={AdapterDayjs} adapterLocale="zh-cn"
-              localeText={zhCN.components.MuiLocalizationProvider.defaultProps.localeText}>
-              <DatePicker
-                label="选择月份"
-                views={["year", "month"]}
-                openTo="month"
-                format="YYYY 年 M 月"
-                value={currentMonth}
-                closeOnSelect
-                onChange={(date, context) => {
-                  if (date && !context.validationError) changeMonth(date);
-                }}
-                sx={{ width: 196, maxWidth: "100%" }}
-              />
-            </LocalizationProvider>
+            <Stack direction="row" alignItems="center" gap={1.5} flexWrap="wrap">
+              <Button variant="outlined" startIcon={<EventRepeatRoundedIcon />} disabled={!accountScope}
+                onClick={() => setSubscriptionScope(accountScope)}>订阅到外部日历</Button>
+              <LocalizationProvider dateAdapter={AdapterDayjs} adapterLocale="zh-cn"
+                localeText={zhCN.components.MuiLocalizationProvider.defaultProps.localeText}>
+                <DatePicker
+                  label="选择月份"
+                  views={["year", "month"]}
+                  openTo="month"
+                  format="YYYY 年 M 月"
+                  value={currentMonth}
+                  closeOnSelect
+                  onChange={(date, context) => {
+                    if (date && !context.validationError) changeMonth(date);
+                  }}
+                  sx={{ width: 196, maxWidth: "100%" }}
+                />
+              </LocalizationProvider>
+            </Stack>
           }
         />
+
+        {accountScope && subscriptionScope === accountScope && (
+          <CalendarSubscriptionDialog accountType={accountType} onClose={() => setSubscriptionScope(undefined)} />
+        )}
 
         {lockDateError && <Alert severity="warning">部分仅设关闭日期的作业或提交状态未能读取。</Alert>}
         {(lockLoading || campusLoading) && (

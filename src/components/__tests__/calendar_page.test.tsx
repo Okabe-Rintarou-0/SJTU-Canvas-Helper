@@ -4,9 +4,9 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 import CalendarPage from "../../page/calendar";
 
-const mocks = vi.hoisted(() => ({ invoke: vi.fn(), campusEnabled: false }));
+const mocks = vi.hoisted(() => ({ invoke: vi.fn(), campusEnabled: false, token: "test", accountType: "Default" }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
-vi.mock("../../lib/hooks", () => ({ useConfigSelector: (selector: (state: unknown) => unknown) => selector({ config: { data: { token: "test", account_type: "Default", experimental_campus_schedule: mocks.campusEnabled } } }) }));
+vi.mock("../../lib/hooks", () => ({ useConfigSelector: (selector: (state: unknown) => unknown) => selector({ config: { data: { token: mocks.token, account_type: mocks.accountType, experimental_campus_schedule: mocks.campusEnabled } } }) }));
 vi.mock("../layout", () => ({ default: ({ children }: PropsWithChildren) => <>{children}</> }));
 
 afterEach(() => {
@@ -14,6 +14,63 @@ afterEach(() => {
   vi.useRealTimers();
   vi.clearAllMocks();
   mocks.campusEnabled = false;
+  mocks.token = "test";
+  mocks.accountType = "Default";
+});
+
+it("only requests the private feed on demand and copies it without rendering it", async () => {
+  const feed = "https://canvas.example.invalid/feeds/calendars/user_mock.ics";
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  mocks.invoke.mockImplementation(async (command: string) => {
+    if (command === "get_calendar_feed") return feed;
+    if (command === "get_academic_calendar") return null;
+    return [];
+  });
+  try {
+    render(<MemoryRouter><CalendarPage /></MemoryRouter>);
+    expect(mocks.invoke).not.toHaveBeenCalledWith("get_calendar_feed");
+    fireEvent.click(screen.getByRole("button", { name: "订阅到外部日历" }));
+    const dialog = within(screen.getByRole("dialog"));
+    const copy = await dialog.findByRole("button", { name: "复制私密订阅链接" });
+    expect(writeText).not.toHaveBeenCalled();
+    expect(document.body.innerHTML).not.toContain(feed);
+    fireEvent.click(copy);
+    expect(await dialog.findByText(/已复制/)).toBeVisible();
+    expect(writeText).toHaveBeenCalledWith(feed);
+    writeText.mockRejectedValueOnce(new Error(feed));
+    fireEvent.click(copy);
+    expect(await dialog.findByText(/无法写入剪贴板/)).toBeVisible();
+    expect(document.body.innerHTML).not.toContain(feed);
+  } finally {
+    if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  }
+});
+
+it("discards a late feed on account change and offers the current Canvas calendar as fallback", async () => {
+  let finish!: (url: string) => void;
+  const pending = new Promise<string>((resolve) => { finish = resolve; });
+  mocks.invoke.mockImplementation(async (command: string) => {
+    if (command === "get_calendar_feed") return mocks.accountType === "JI" ? null : pending;
+    if (command === "get_academic_calendar") return null;
+    return [];
+  });
+  const { rerender } = render(<MemoryRouter><CalendarPage /></MemoryRouter>);
+  const open = () => fireEvent.click(screen.getByRole("button", { name: "订阅到外部日历" }));
+  open();
+  expect(screen.getByRole("button", { name: /正在获取链接/ })).toBeDisabled();
+  mocks.token = "another-account";
+  rerender(<MemoryRouter><CalendarPage /></MemoryRouter>);
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  mocks.accountType = "JI";
+  rerender(<MemoryRouter><CalendarPage /></MemoryRouter>);
+  open();
+  expect(await screen.findByText(/未能获取订阅链接/)).toBeVisible();
+  await act(async () => { finish("https://canvas.example.invalid/feeds/calendars/user_old.ics"); });
+  expect(screen.getByRole("button", { name: "复制私密订阅链接" })).toBeDisabled();
+  expect(screen.getByRole("link", { name: "打开 Canvas 日历" })).toHaveAttribute("href", "https://jicanvas.com/calendar");
 });
 
 it("shows a course name and deadline in the selected day's assignment list", async () => {

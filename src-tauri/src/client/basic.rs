@@ -1015,6 +1015,28 @@ impl Client {
         Ok(me)
     }
 
+    // The feed grants access without a login. Keep it out of the cached User
+    // and never request the feed itself with the Canvas bearer token.
+    pub async fn get_calendar_feed(&self, base_url: &str, token: &str) -> Option<String> {
+        #[derive(serde::Deserialize)]
+        struct Profile {
+            calendar: Option<CalendarLink>,
+        }
+        #[derive(serde::Deserialize)]
+        struct CalendarLink {
+            ics: Option<String>,
+        }
+
+        let url = format!("{base_url}/api/v1/users/self/profile");
+        let profile: Profile = self.get_json_with_token(&url, None::<&str>, token).await.ok()?;
+        let feed = profile.calendar?.ics?;
+        let code = feed.strip_prefix(&format!("{base_url}/feeds/calendars/user_"))?.strip_suffix(".ics")?;
+        if code.is_empty() || !code.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+            return None;
+        }
+        Some(feed)
+    }
+
     pub async fn test_credential(&self, token: &str) -> Result<User> {
         let base_url = self.base_url.read().await.clone();
         self.test_credential_at(token, &base_url).await
@@ -1288,6 +1310,32 @@ mod mock_tests {
 
     fn create_test_client(mock_server_url: &str) -> Client {
         Client::new_without_proxy(mock_server_url, "", "", "", None)
+    }
+
+    #[tokio::test]
+    async fn calendar_feed_only_returns_the_personal_link_on_the_selected_canvas_origin() {
+        let server = MockServer::start();
+        let client = create_test_client("https://other.example.invalid");
+        client.set_debug_mode(true);
+        let feed = server.url("/feeds/calendars/user_private-code.ics");
+        for (body, expected) in [
+            (json!({"calendar": {"ics": feed}, "name": "private-name"}), Some(feed.clone())),
+            (json!({"calendar": null}), None),
+            (json!({"calendar": {"ics": "https://other.example.invalid/feeds/calendars/user_test.ics"}}), None),
+            (json!({"calendar": {"ics": server.url("/feeds/calendars/course_not_personal.ics")}}), None),
+            (json!({"calendar": {"ics": format!("{feed}?token=private-query")}}), None),
+        ] {
+            let mut profile = server.mock(|when, then| {
+                when.method(GET).path("/api/v1/users/self/profile").header("authorization", "Bearer private-token");
+                then.json_body(body);
+            });
+            assert_eq!(client.get_calendar_feed(&server.base_url(), "private-token").await, expected);
+            profile.assert_hits(1);
+            profile.delete();
+        }
+        let logs = client.list_network_logs().await;
+        assert_eq!(logs.len(), 5);
+        assert!(!format!("{logs:?}").contains("private-"));
     }
 
 

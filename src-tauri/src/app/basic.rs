@@ -1284,6 +1284,23 @@ impl App {
         Ok(colors)
     }
 
+    pub async fn get_calendar_feed(&self) -> Option<String> {
+        // Take the token and the trusted HTTPS origin from the same configuration.
+        let (base_url, token) = {
+            let config = self.config.read().await;
+            (Self::get_base_url(&config.account_type), config.token.clone())
+        };
+        if token.is_empty() {
+            return None;
+        }
+        let feed = tokio::time::timeout(
+            Duration::from_secs(15),
+            self.client.get_calendar_feed(base_url, &token),
+        ).await.ok()??;
+        let config = self.config.read().await;
+        (config.token == token && Self::get_base_url(&config.account_type) == base_url).then_some(feed)
+    }
+
     pub async fn list_calendar_events(
         &self,
         context_codes: &[String],
