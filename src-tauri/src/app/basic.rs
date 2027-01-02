@@ -1603,10 +1603,12 @@ impl App {
         Ok(())
     }
 
-    pub async fn export_users(&self, users: &[User], save_name: &str, course: Option<&outputs::DownloadCourse>) -> Result<()> {
+    pub async fn export_users(&self, users: &[User], path: &str) -> Result<()> {
+        let path = Path::new(path);
+        if !path.is_absolute() || !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xlsx")) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "请选择 Excel 工作簿 (.xlsx) 保存位置").into());
+        }
         let output = self.download_output().await?;
-        let save_path = self.config.read().await.save_path.clone();
-        let path = outputs::directory(Path::new(&save_path), "export", course)?.join(outputs::safe_name(save_name));
 
         let mut workbook = Workbook::new();
         let sheet = workbook.add_worksheet();
@@ -1630,8 +1632,8 @@ impl App {
             sheet.write_string(row, 5, &user.short_name)?;
             sheet.write_string(row, 6, &user.login_id)?;
         }
-        workbook.save(&path)?;
-        output.register(&path).await?;
+        workbook.save(path)?;
+        output.register(path).await?;
         Ok(())
     }
 

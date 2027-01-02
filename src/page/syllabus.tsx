@@ -1,3 +1,4 @@
+import { usePageContext } from "../lib/page_agent_context";
 import AutoStoriesRoundedIcon from "@mui/icons-material/AutoStoriesRounded";
 import { Box } from "@mui/material";
 import { useEffect, useRef } from "react";
@@ -20,6 +21,9 @@ export default function SyllabusPage() {
   const appliedLink = useRef<string>();
   const syllabusCourseId = referencedCourseId && appliedLink.current !== locationKey
     ? referencedCourseId : selectedCourseId > 0 ? selectedCourseId : undefined;
+  usePageContext(syllabusCourseId ? { courseId: syllabusCourseId, references: [{
+    kind: "syllabus", id: "syllabus:" + syllabusCourseId, label: "课程大纲", courseId: syllabusCourseId,
+  }] } : undefined);
   useEffect(() => {
     if (!referencedCourseId || appliedLink.current === locationKey) return;
     appliedLink.current = locationKey;

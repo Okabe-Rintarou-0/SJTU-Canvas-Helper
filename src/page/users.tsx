@@ -1,16 +1,15 @@
+import { ExportIcon } from "../lib/action_icons";
 import CourseDirectory from "../components/course_directory";
-import { usePreference } from "../lib/workspace_preferences";
+import { save } from "@tauri-apps/plugin-dialog";
 import GroupRoundedIcon from "@mui/icons-material/GroupRounded";
-import { downloadCourseContext } from "../lib/downloads";
+import { defaultDownloadPath, downloadCourseContext } from "../lib/downloads";
 import { invoke } from "@tauri-apps/api/core";
-import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
 import FilterAltOutlinedIcon from "@mui/icons-material/FilterAltOutlined";
 import {
   Alert,
   Box,
   Button,
-  ToggleButton,
-  ToggleButtonGroup,
+
   Checkbox,
   IconButton,
   MenuItem,
@@ -25,7 +24,7 @@ import {
   TableRow,
   TableSortLabel,
   TextField,
-  InputAdornment,
+
   Tooltip,
   Typography,
 } from "@mui/material";
@@ -37,7 +36,7 @@ import BasicLayout from "../components/layout";
 import { TableSkeleton } from "../components/skeleton";
 import { useCurrentTermCourses, useSelectedCourse } from "../lib/hooks";
 import { useAppMessage } from "../lib/message";
-import { CourseMember, ExportUsersConfig, User } from "../lib/model";
+import { CourseMember, User } from "../lib/model";
 import { formatDate } from "../lib/utils";
 
 
@@ -114,7 +113,7 @@ function memberSortValue(row: ReturnType<typeof memberRow>, key: SortColumn) {
 export default function UsersPage() {
   const [messageApi, contextHolder] = useAppMessage();
   const [operating, setOperating] = useState(false);
-  const [view, setView] = usePreference("canvas-members-view", ["directory", "details"] as const);
+
   const [query, setQuery] = useState("");
   const [users, setUsers] = useState<CourseMember[]>([]);
   const [selectedUserIds, setSelectedUserIds] = useState<Set<number>>(new Set());
@@ -122,9 +121,7 @@ export default function UsersPage() {
   const [sort, setSort] = useState<{ key: SortColumn; direction: "asc" | "desc" } | null>(null);
   const [filterMenu, setFilterMenu] = useState<{ column: MemberColumn; anchor: HTMLElement } | null>(null);
   const { selectedCourseId, setSelectedCourseId } = useSelectedCourse();
-  const [exportConfig, setExportConfig] = useState<ExportUsersConfig>({
-    save_name: "用户名单",
-  } as ExportUsersConfig);
+
   const [page, setPage] = useState(0);
   const [rowsPerPage, setRowsPerPage] = useState(20);
   const courses = useCurrentTermCourses();
@@ -205,20 +202,19 @@ export default function UsersPage() {
   };
 
   const handleExport = async (exportAll: boolean) => {
-    if (!exportConfig.save_name?.trim()) {
-      messageApi.error("请输入导出文件名");
-      return;
-    }
+
     const exportUsers = exportAll ? filteredUsers : selectedUsers;
     if (exportUsers.length === 0) return;
 
     try {
-      await invoke("export_users", {
-        users: exportUsers,
-        saveName: `${exportConfig.save_name}.xlsx`,
-        ...(selectedCourse ? { course: downloadCourseContext(selectedCourse) } : {}),
+      const path = await save({
+        title: "导出课程成员",
+        defaultPath: await defaultDownloadPath("课程成员.xlsx", "export", selectedCourse ? downloadCourseContext(selectedCourse) : undefined),
+        filters: [{ name: "Excel 工作簿", extensions: ["xlsx"] }],
       });
-      messageApi.success("导出成功", 0.5);
+      if (!path) return;
+      await invoke("export_users", { users: exportUsers, path });
+      messageApi.success("已保存至 " + path);
     } catch (error) {
       messageApi.error(error as string);
     }
@@ -261,66 +257,28 @@ export default function UsersPage() {
                       <MenuItem value="unknown">未知身份</MenuItem>
                     </TextField>
                     <Typography variant="body2" color="text.secondary" sx={{ mr: "auto" }}>{filteredUsers.length} 人</Typography>
-                    <ToggleButtonGroup exclusive value={view} size="small" aria-label="成员视图"
-                      onChange={(_, value) => { if (value) setView(value); }}>
-                      <ToggleButton value="directory">通讯录</ToggleButton><ToggleButton value="details">完整字段</ToggleButton>
-                    </ToggleButtonGroup>
+
                   </Stack>
                   <Stack direction="row" gap={1} alignItems="center" flexWrap="wrap">
                     {Object.keys(filters).some(key => key !== "role" && filters[key as MemberColumn["key"]]) &&
                       <Button size="small" onClick={() => { setFilters({ role: filters.role }); setPage(0); }}>清除字段筛选</Button>}
                     {!!selectedUsers.length && <Button size="small" onClick={() => setSelectedUserIds(new Set())}>清空选择 · {selectedUsers.length} 人</Button>}
                     <Box sx={{ mr: "auto" }} />
-                    <TextField
-                      size="small"
-                      label="导出文件名"
-                      value={exportConfig.save_name}
-                      onChange={(event) => setExportConfig({ ...exportConfig, save_name: event.target.value })}
-                      InputProps={{ endAdornment: <InputAdornment position="end">.xlsx</InputAdornment> }}
-                      sx={{ width: { xs: "100%", sm: 225 } }}
-                    />
+
                     <Button size="small" variant="outlined" disabled={!filteredUsers.length} onClick={() => void handleExport(true)}>
                       {hasFilters ? "导出筛选结果" : "导出全部"}
                     </Button>
                     <Button
                       size="small"
                       variant="contained"
-                      startIcon={<DownloadRoundedIcon />}
+                      startIcon={<ExportIcon size={16} />}
                       disabled={operating || selectedUsers.length === 0}
                       onClick={() => void handleExport(false)}
                     >
                       导出所选
                     </Button>
                   </Stack>
-                  {view === "directory" ? <Box>
-                    <Stack direction="row" alignItems="center" gap={1}>
-                      <Checkbox size="small" inputProps={{ "aria-label": "选择全部筛选结果" }}
-                        checked={!!filteredUsers.length && visibleSelectedCount === filteredUsers.length}
-                        indeterminate={!!visibleSelectedCount && visibleSelectedCount < filteredUsers.length}
-                        disabled={!filteredUsers.length} onChange={(_, checked) => toggleMembers(filteredUsers, checked)} />
-                      <TableSortLabel active={sort?.key === "name"} direction={sort?.key === "name" ? sort.direction : "asc"}
-                        onClick={() => changeSort("name")}>姓名</TableSortLabel>
-                      <Typography variant="caption" color="text.secondary">选择全部筛选结果</Typography>
-                    </Stack>
-                    <Box component="ul" sx={{ listStyle: "none", m: 0, p: 0, display: "grid", columnGap: 4,
-                      gridTemplateColumns: "repeat(auto-fill,minmax(min(100%, 340px),1fr))" }}>
-                      {paginatedRows.map(({ user, cells }) => <Box component="li" key={user.id} sx={{ borderTop: 1, borderColor: "divider" }}>
-                        <Stack component="label" direction="row" alignItems="center" gap={1.25} sx={{ py: 1.75,
-                          cursor: "pointer", bgcolor: selectedUserIds.has(user.id) ? "action.selected" : undefined,
-                          "&:hover": { bgcolor:"action.hover" } }}>
-                          <Checkbox size="small" checked={selectedUserIds.has(user.id)} inputProps={{ "aria-label": "选择 " + user.name }}
-                            onChange={(_, checked) => toggleMembers([user], checked)} />
-                          <Box sx={{ minWidth: 0, overflowWrap:"anywhere" }}>
-                            <Typography variant="body1" fontWeight={600}>{user.name}
-                              <Typography component="span" sx={{ ml:1 }} variant="caption" color="text.secondary">{cells.role}</Typography>
-                            </Typography>
-                            <Typography variant="body2" color="text.secondary">{[cells.login, cells.email].filter(Boolean).join(" · ")}</Typography>
-                          </Box>
-                        </Stack>
-                      </Box>)}
-                    </Box>
-                    {!filteredUsers.length && <Typography py={5} color="text.secondary" align="center">没有符合条件的成员</Typography>}
-                  </Box> : <Box sx={{ overflow: "auto" }}>
+                  <Box sx={{ overflow: "auto" }}>
                     <Table
                       size="small"
                       aria-label="课程成员"
@@ -408,7 +366,7 @@ export default function UsersPage() {
                         })}
                       </TableBody>
                     </Table>
-                  </Box>}
+                  </Box>
                   {filterMenu && (
                     <Popover
                       open

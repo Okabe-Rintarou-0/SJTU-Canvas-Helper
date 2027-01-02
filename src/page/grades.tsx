@@ -1,11 +1,12 @@
+import { usePageContext } from "../lib/page_agent_context";
+import { PageAgentAction } from "../components/agent_dock_action";
+import { ExportIcon, RefreshIcon } from "../lib/action_icons";
 import CourseDirectory from "../components/course_directory";
 import { downloadCourseContext, downloadDirectory } from "../lib/downloads";
 import { invoke } from "@tauri-apps/api/core";
 import AssignmentRoundedIcon from "@mui/icons-material/AssignmentRounded";
-import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
 import FactCheckRoundedIcon from "@mui/icons-material/FactCheckRounded";
 import GroupRoundedIcon from "@mui/icons-material/GroupRounded";
-import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
 import ScheduleRoundedIcon from "@mui/icons-material/ScheduleRounded";
 import {
   Alert,
@@ -72,8 +73,10 @@ export default function GradePage() {
     ? undefined
     : courses.data.find((course) => course.id === selectedCourseId);
 
+  usePageContext(selectedCourse ? { courseId: selectedCourse.id } : undefined);
   return (
     <BasicLayout>
+      {selectedCourse && <PageAgentAction />}
       <GradeWorkspace
         key={selectedCourse?.id ?? "no-course"}
         courses={courses}
@@ -507,7 +510,7 @@ function GradeWorkspace({
               <Tab value="statistic" label="成绩分布" />
               <Tab value="export" label="导出成绩" />
             </Tabs>
-            <Button size="small" startIcon={<RefreshRoundedIcon />} onClick={refreshGrades} disabled={isLoading || saving.size > 0}>刷新数据</Button>
+            <Button size="small" startIcon={<RefreshIcon size={16} />} onClick={refreshGrades} disabled={isLoading || saving.size > 0}>刷新数据</Button>
           </Stack>
 
             {isLoading ? (
@@ -567,7 +570,7 @@ function GradeWorkspace({
                       <Box>
                         <Button
                           variant="contained"
-                          startIcon={<DownloadRoundedIcon />}
+                          startIcon={<ExportIcon size={16} />}
                           disabled={!rows.length || saving.size > 0} onClick={() => void handleExport()}
                         >
                           导出 Excel

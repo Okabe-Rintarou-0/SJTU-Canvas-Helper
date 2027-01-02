@@ -69,7 +69,7 @@ it("keeps results from the latest course when requests finish out of order", asy
   finishFirst(report("stale-course-one.png"));
   await waitFor(() => expect(screen.queryByText("stale-course-one.png")).not.toBeInTheDocument());
   fireEvent.change(screen.getByRole("combobox", { name: "课程" }), { target: { value: "-1" } });
-  expect(await screen.findByText("请先在上方选择课程。")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "重新扫描" })).not.toBeInTheDocument();
   expect(screen.queryByText("course-two.png")).not.toBeInTheDocument();
 });
 

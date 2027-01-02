@@ -865,8 +865,8 @@ async fn check_balance(base_url: String, api_key: String, provider: String) -> R
 }
 
 #[tauri::command]
-async fn export_users(users: Vec<User>, save_name: String, course: Option<utils::download::DownloadCourse>) -> Result<()> {
-    APP.export_users(&users, &save_name, course.as_ref()).await
+async fn export_users(users: Vec<User>, path: String) -> Result<()> {
+    APP.export_users(&users, &path).await
 }
 
 #[tauri::command]

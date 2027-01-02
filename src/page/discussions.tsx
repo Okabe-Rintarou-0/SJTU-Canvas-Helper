@@ -1,3 +1,5 @@
+import { usePageContext } from "../lib/page_agent_context";
+import { RefreshIcon } from "../lib/action_icons";
 import PageActivity from "../components/page_activity";
 import { usePageState } from "../lib/page_memory";
 import { useWorkspace, splitColumns } from "../lib/workspace_preferences";
@@ -5,7 +7,6 @@ import ForumRoundedIcon from "@mui/icons-material/ForumRounded";
 import { invoke } from "@tauri-apps/api/core";
 import LaunchRoundedIcon from "@mui/icons-material/LaunchRounded";
 import PushPinRoundedIcon from "@mui/icons-material/PushPinRounded";
-import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
 import {
   Avatar,
   Box,
@@ -109,6 +110,13 @@ export default function DiscussionsPage() {
     [selectedTopicId, topics]
   );
 
+  usePageContext(selectedCourseId > 0 ? {
+    courseId: selectedCourseId,
+    references: selectedTopic && topicsCourseId === selectedCourseId ? [{
+      kind: "discussion", id: "discussion:" + selectedTopic.id, label: selectedTopic.title,
+      courseId: selectedCourseId, topicId: selectedTopic.id,
+    }] : [],
+  } : undefined);
   const participantMap = useMemo(() => {
     const map = new Map<number, Participant>();
     fullDiscussion?.participants.forEach((participant) =>
@@ -262,7 +270,7 @@ export default function DiscussionsPage() {
                   <Tooltip title="刷新话题" describeChild>
                     <span>
                       <IconButton size="small" aria-label="刷新话题" disabled={selectedCourseId <= 0 || operating} onClick={() => void refreshTopics()}>
-                        <RefreshRoundedIcon fontSize="small" />
+                        <RefreshIcon size={16} />
                       </IconButton>
                     </span>
                   </Tooltip>
