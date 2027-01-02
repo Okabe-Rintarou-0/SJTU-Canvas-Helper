@@ -124,7 +124,13 @@ describe("logs and feedback", () => {
     fireEvent.click(screen.getByRole("button", { name: "打开日志目录" }));
     await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("open_log_directory"));
     fireEvent.click(screen.getByRole("button", { name: "邮件反馈" }));
-    await waitFor(() => expect(mocks.open).toHaveBeenCalledWith("mailto:923048992@sjtu.edu.cn"));
+    await waitFor(() => expect(mocks.open).toHaveBeenCalledOnce());
+    const [mailUrl] = mocks.open.mock.calls[0];
+    expect(mailUrl).toMatch(/^mailto:[^@\s?#]+@sjtu\.edu\.cn$/);
+
+    mocks.open.mockRejectedValueOnce(new Error("No mail client"));
+    fireEvent.click(screen.getByRole("button", { name: "邮件反馈" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(mailUrl.slice("mailto:".length));
   });
 
   it("recovers from read failure on refresh and lets the user close the dialog", async () => {
