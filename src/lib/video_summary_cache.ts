@@ -4,17 +4,21 @@ import { type VideoSession } from "./video_library";
 import { currentDataAccount, defineDataCollection } from "./app_data";
 import { validSummarySources, type VideoSummarySource } from "./video_summary_sources";
 import { isCourseScope, type AgentReferenceScope } from "./agent_references";
-import { isExternalAgentProvider, type ExternalAgentProvider } from "./external_agents";
+import { isExternalAgentProvider, type ExternalAgentProvider, type NativeWorkspace } from "./external_agents";
 
 export interface VideoPreparedContext { sourceHash: string; text: string }
 
 export interface VideoSummaryCache {
   unread?: boolean;
+  pinned?: boolean;
+  archived?: boolean;
   key: string;
   namespace: string;
   title: string;
   provider?: ExternalAgentProvider;
+  workspaceCourseId?: number;
   nativeSessionId?: string;
+  nativeWorkspace?: NativeWorkspace;
   manualTitle?: boolean;
   titleSyncPending?: boolean;
   nativeTitle?: string;
@@ -52,6 +56,9 @@ export function isSummaryCache(value: unknown): value is VideoSummaryCache {
     const item = value as VideoSummaryCache;
     return typeof item.key === "string" && typeof item.namespace === "string" && typeof item.text === "string" && typeof item.title === "string" && typeof item.coverage === "string" && typeof item.savedAt === "string" && ["combined", "sessions"].includes(item.organization)
       && (item.provider === undefined || (typeof item.provider === "string" && isExternalAgentProvider(item.provider)))
+      && (item.archived === undefined || typeof item.archived === "boolean")
+      && (item.pinned === undefined || typeof item.pinned === "boolean")
+      && (item.workspaceCourseId === undefined || (Number.isSafeInteger(item.workspaceCourseId) && item.workspaceCourseId > 0))
       && (item.nativeSessionId === undefined || typeof item.nativeSessionId === "string")
       && (item.selectionKey === undefined || typeof item.selectionKey === "string")
       && (item.summaryOptions === undefined || (typeof item.summaryOptions?.prompt === "string"

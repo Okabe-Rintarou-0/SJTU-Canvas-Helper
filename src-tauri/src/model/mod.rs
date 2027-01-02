@@ -220,8 +220,10 @@ pub struct AppConfig {
     pub video_workspace_v2: bool,
     #[serde(default)]
     pub agent_send_with_modifier: bool,
-    #[serde(default = "default_agent_auto_title")]
+    #[serde(default = "default_enabled")]
     pub agent_auto_title: bool,
+    #[serde(default, deserialize_with = "crate::external_agent::Provider::deserialize_config_list")]
+    pub(crate) trusted_external_agents: Vec<crate::external_agent::Provider>,
     #[serde(default, deserialize_with = "crate::external_agent::Provider::deserialize_config_list")]
     pub(crate) disabled_external_agents: Vec<crate::external_agent::Provider>,
     #[serde(default, deserialize_with = "crate::external_agent::Provider::deserialize_config_list")]
@@ -248,7 +250,7 @@ fn default_mcp_port() -> u16 {
     3100
 }
 
-fn default_agent_auto_title() -> bool {
+fn default_enabled() -> bool {
     true
 }
 
@@ -276,7 +278,8 @@ impl Default for AppConfig {
             file_preview_mode: Default::default(),
             video_workspace_v2: false,
             agent_send_with_modifier: false,
-            agent_auto_title: default_agent_auto_title(),
+            agent_auto_title: default_enabled(),
+            trusted_external_agents: Vec::new(),
             disabled_external_agents: vec![
                 crate::external_agent::Provider::OpenCode,
                 crate::external_agent::Provider::Codex,

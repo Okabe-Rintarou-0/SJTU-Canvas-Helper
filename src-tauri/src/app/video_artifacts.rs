@@ -154,6 +154,44 @@ impl App {
         }
     }
 
+    pub(super) async fn revision_snapshot(
+        &self,
+        account: &str,
+        key: &str,
+        source: &[CanvasVideoSubTitle],
+    ) -> Result<(Option<ProofreadResult>, Value)> {
+        let record = self.application_data(account.into(), DataRequest::Get {
+            category: Category::History,
+            collection: PROOFREADS.into(),
+            key: proofread_key(key, source),
+        }).await.map_err(failure)?;
+        if record.is_null() {
+            return Ok((None, record));
+        }
+        if record["version"] != VERSION {
+            return Err(failure("本地精校版本不兼容"));
+        }
+        let saved: SavedProofread = serde_json::from_value(record["value"].clone())?;
+        Ok((Some(saved.restore(source)?), record))
+    }
+
+    pub(super) async fn replace_proofread(
+        &self,
+        account: &str,
+        key: &str,
+        source: Vec<CanvasVideoSubTitle>,
+        report: &ProofreadResult,
+        expected: Value,
+    ) -> Result<()> {
+        let key = proofread_key(key, &source);
+        let saved = SavedProofread { source, refined: report.lines.clone(), report: report.clone() };
+        self.application_data(account.into(), DataRequest::CompareAndPut {
+            category: Category::History, collection: PROOFREADS.into(),
+            key, expected, version: VERSION, value: serde_json::to_value(saved)?,
+        }).await.map_err(failure)?;
+        Ok(())
+    }
+
     pub(super) async fn save_video_proofread(
         &self,
         account: &str,

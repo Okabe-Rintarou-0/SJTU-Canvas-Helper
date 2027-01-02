@@ -19,18 +19,19 @@ pub(crate) struct SubagentActivity {
 
 const MAX_OUTPUT: usize = 12_000;
 
-pub(super) const OPENCODE_AGENTS: &[(&str, &str)] = &[
-    ("general", "Investigate a multi-step Canvas question or synthesize evidence across courses, assignments, and deadlines."),
-    ("explore", "Find specific Canvas sources, such as course materials, syllabi, recordings, or discussions."),
-];
-
 fn task_target(tool: &Value) -> Option<(&str, &str)> {
-    let agent = tool["rawInput"]["subagent_type"].as_str()?;
+    let input = &tool["rawInput"];
+    let agent = match (&input["subagent_type"], &input["agent"]) {
+        (Value::String(a), Value::Null) | (Value::Null, Value::String(a)) => a.as_str(),
+        _ => return None,
+    };
     let id = tool["toolCallId"].as_str()?;
-    OPENCODE_AGENTS
-        .iter()
-        .any(|(name, _)| *name == agent)
-        .then_some((id, agent))
+    // The native catalog owns role selection. Match the exact target and call
+    // ID across the progress and permission frames, including custom agents.
+    if id.trim().is_empty() || agent.trim().is_empty() || agent.chars().any(char::is_control) {
+        return None;
+    }
+    Some((id, agent))
 }
 
 pub(super) fn permission_call<'a>(
@@ -41,13 +42,21 @@ pub(super) fn permission_call<'a>(
     let tool = &params["toolCall"];
     (frame["method"] == "session/request_permission"
         && params["sessionId"] == conversation
-        && tool["title"] == "task")
-        .then(|| task_target(tool))
-        .flatten()
+        && matches!(tool["title"].as_str(), Some("task" | "subagent"))
+        && tool["rawInput"]["sessionID"].is_null()
+        && tool["rawInput"]["sessionId"].is_null()
+        && tool["rawInput"]["command"].is_null()
+        && tool["rawInput"]["background"] != true
+        && tool["rawInput"]["task_id"].is_null()
+        && tool["rawInput"]["prompt"]
+            .as_str()
+            .is_none_or(|s| !s.contains('@')))
+    .then(|| task_target(tool))
+    .flatten()
 }
 
 // OpenCode treats @ mentions inside a native task prompt as attachments, before tool permissions.
-// Approve only witnessed foreground calls with plain text and no existing child session.
+// Approve only witnessed calls with plain text and no existing child session.
 pub(super) fn plain_task_call(update: &Value) -> Option<(&str, &str)> {
     let input = &update["rawInput"];
     let plain = input["prompt"]
@@ -57,6 +66,8 @@ pub(super) fn plain_task_call(update: &Value) -> Option<(&str, &str)> {
         && update["status"] == "in_progress"
         && update["kind"] == "think"
         && input["task_id"].is_null()
+        && input["sessionID"].is_null()
+        && input["sessionId"].is_null()
         && input["background"] != true
         && input["command"].is_null()
         && plain)
@@ -79,11 +90,184 @@ impl SubagentActivity {
         }
     }
 
+    // Only route child traffic after a parent event has identified the session.
+    pub(super) fn child(
+        activities: &mut [Activity],
+        session: &str,
+        update: &Value,
+        sanitize: impl Fn(&str) -> String,
+    ) -> Option<Self> {
+        let index = index_for(activities, |a| a.session_id.as_deref() == Some(session))?;
+        let item = at(activities, index);
+        match update["sessionUpdate"].as_str() {
+            Some("agent_message_chunk") => append(
+                &mut item.output,
+                &sanitize(update["content"]["text"].as_str()?),
+            ),
+            Some("tool_call") if item.tools.len() < 30 => {
+                item.tools.push(short(&sanitize(update["title"].as_str()?)))
+            }
+            _ => return None,
+        }
+        Some(item.clone())
+    }
+
+    pub(super) fn codex_child(
+        activities: &mut [Activity],
+        session: &str,
+        params: &Value,
+        sanitize: impl Fn(&str) -> String,
+    ) -> Option<Self> {
+        let index = index_for(activities, |a| a.session_id.as_deref() == Some(session))?;
+        let item = at(activities, index);
+        let event = &params["item"];
+        match event["type"].as_str() {
+            Some("agentMessage") => {
+                if !item.output.is_empty() {
+                    append(&mut item.output, "\n");
+                }
+                append(&mut item.output, &sanitize(event["text"].as_str()?));
+            }
+            Some("mcpToolCall") if item.tools.len() < 30 => {
+                item.tools.push(short(&sanitize(event["tool"].as_str()?)))
+            }
+            None => {
+                item.status = match params["turn"]["status"].as_str()? {
+                    "completed" => "completed",
+                    "interrupted" => "interrupted",
+                    "failed" => "failed",
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+        Some(item.clone())
+    }
+
+    pub(super) fn codex(
+        activities: &mut Vec<Activity>,
+        call: &Value,
+        sanitize: impl Fn(&str) -> String,
+    ) -> Vec<Self> {
+        // Codex multi_agent_v2 uses a separate event ID for each phase.
+        // The child thread ID is stable across spawn, messages, and completion.
+        if call["type"] == "subAgentActivity" {
+            return Self::codex_activity(activities, call, sanitize)
+                .into_iter()
+                .collect();
+        }
+        let mut changed = Vec::new();
+        let Some(id) = call["id"].as_str() else {
+            return changed;
+        };
+        if call["tool"] == "spawnAgent" {
+            let id = format!("subagent-call-{id}");
+            let index = index_for(activities, |a| a.id == id)
+                .unwrap_or_else(|| add(activities, Self::new(id)));
+            let item = at(activities, index);
+            if let Some(prompt) = call["prompt"].as_str() {
+                item.label = short(&sanitize(prompt));
+            }
+            item.agent = Some("Codex".into());
+            item.session_id = call["receiverThreadIds"][0].as_str().map(str::to_owned);
+            item.status = match call["status"].as_str() {
+                Some("failed") => "failed",
+                Some("completed") => "delegated",
+                _ => "running",
+            };
+            changed.push(item.clone());
+        }
+        if let Some(states) = call["agentsStates"].as_object() {
+            for (session, state) in states {
+                let index = index_for(activities, |a| a.session_id.as_ref() == Some(session));
+                let Some(index) = index else { continue };
+                let item = at(activities, index);
+                item.status = match state["status"].as_str() {
+                    Some("completed") => "completed",
+                    Some("errored" | "notFound") => "failed",
+                    Some("shutdown" | "interrupted") if item.status != "completed" => "interrupted",
+                    Some("running" | "pendingInit") => "delegated",
+                    _ => continue,
+                };
+                if let Some(message) = state["message"].as_str() {
+                    item.output.clear();
+                    append(&mut item.output, &sanitize(message));
+                }
+                changed.retain(|a| a.id != item.id);
+                changed.push(item.clone());
+            }
+        }
+        changed
+    }
+
+    fn codex_activity(
+        activities: &mut Vec<Activity>,
+        call: &Value,
+        sanitize: impl Fn(&str) -> String,
+    ) -> Option<Self> {
+        let session = call["agentThreadId"].as_str().filter(|s| !s.is_empty())?;
+        let phase = call["kind"].as_str()?;
+        let status = match phase {
+            "started" => "delegated",
+            "completed" => "completed",
+            "interrupted" => "interrupted",
+            _ => return None,
+        };
+        let index = index_for(activities, |a| a.session_id.as_deref() == Some(session))
+            .unwrap_or_else(|| add(activities, Self::new(format!("subagent-session-{session}"))));
+        let item = at(activities, index);
+        item.session_id = Some(session.to_owned());
+        item.agent = Some("Codex".into());
+        if let Some(name) = call["agentPath"]
+            .as_str()
+            .and_then(|p| p.rsplit('/').next())
+            .filter(|s| !s.is_empty())
+        {
+            item.label = short(&sanitize(name));
+        }
+        if !(status == "completed" && matches!(item.status, "failed" | "interrupted")) {
+            item.status = status;
+        }
+        Some(item.clone())
+    }
+
+    fn acp(
+        activities: &mut Vec<Activity>,
+        update: &Value,
+        sanitize: impl Fn(&str) -> String,
+    ) -> Option<Self> {
+        let session = update["sessionId"].as_str()?;
+        let index = index_for(activities, |a| a.session_id.as_deref() == Some(session))
+            .unwrap_or_else(|| add(activities, Self::new(format!("subagent-session-{session}"))));
+        let item = at(activities, index);
+        item.session_id = Some(session.to_owned());
+        if let Some(label) = update["title"].as_str() {
+            item.label = short(&sanitize(label));
+        }
+        if let Some(agent) = update["description"].as_str() {
+            item.agent = Some(short(&sanitize(agent)));
+        }
+        let state = &update["state"];
+        item.status = match (state["state"].as_str(), state["stopReason"].as_str()) {
+            (_, Some("error")) | (Some("failed"), _) => "failed",
+            (_, Some("cancelled")) | (Some("cancelled"), _) => "interrupted",
+            (Some("idle" | "completed"), _) => "completed",
+            _ => "delegated",
+        };
+        if let Some(error) = state["error"]["message"].as_str() {
+            append(&mut item.output, &sanitize(error));
+        }
+        Some(item.clone())
+    }
+
     pub(super) fn apply(
         activities: &mut Vec<Activity>,
         update: &Value,
         sanitize: impl Fn(&str) -> String,
     ) -> Option<(Self, Option<String>)> {
+        if update["sessionUpdate"] == "subagent_update" {
+            return Self::acp(activities, update, sanitize).map(|activity| (activity, None));
+        }
         if let Some(child) = update.pointer("/_meta/opencode~1child-session") {
             let session_id = child["id"].as_str()?;
             let id = format!("subagent-session-{session_id}");
@@ -140,7 +324,11 @@ impl SubagentActivity {
         let prior = index_for(activities, |item| item.id == id);
         if prior.is_none()
             && agent.is_none()
-            && !matches!(update["title"].as_str(), Some("task" | "subagent"))
+            && !matches!(
+                update["title"].as_str(),
+                Some("task" | "subagent" | "subagent_fork")
+            )
+            && !matches!(update["name"].as_str(), Some("Agent" | "Task" | "subagent"))
         {
             return None;
         }
@@ -148,6 +336,7 @@ impl SubagentActivity {
         let metadata = &result["metadata"];
         let session_id = metadata["sessionId"]
             .as_str()
+            .or_else(|| metadata["sessionID"].as_str())
             .or_else(|| result["sessionID"].as_str())
             .or_else(|| input["task_id"].as_str());
         let child = session_id.and_then(|session| {
@@ -187,7 +376,11 @@ impl SubagentActivity {
             item.session_id = Some(session_id.to_owned());
         }
         item.status = match update["status"].as_str() {
-            Some("completed") if metadata["background"] == true => "delegated",
+            Some("completed")
+                if metadata["background"] == true || metadata["status"] == "running" =>
+            {
+                "delegated"
+            }
             Some("completed") => "completed",
             Some("failed") => "failed",
             _ => "running",
@@ -201,7 +394,10 @@ impl SubagentActivity {
                     .iter()
                     .find_map(|content| content.pointer("/content/text")?.as_str())
             });
-        if let Some(output) = output {
+        if let Some(child) = output.and_then(|s| s.strip_prefix("started subagent ")) {
+            item.session_id = Some(short(&sanitize(child)));
+            item.status = "delegated";
+        } else if let Some(output) = output.filter(|_| item.status != "delegated") {
             let output = output
                 .split_once("<task_result>\n")
                 .and_then(|(_, rest)| rest.split_once("\n</task_result>"))
@@ -253,6 +449,45 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn spawn_completion_is_distinct_from_child_completion() {
+        let mut activities = Vec::new();
+        let spawn = json!({"id":"call","tool":"spawnAgent","receiverThreadIds":["child"],
+            "status":"completed","agentsStates":{"child":{"status":"pendingInit"}}});
+        assert_eq!(
+            SubagentActivity::codex(&mut activities, &spawn, str::to_owned)[0].status,
+            "delegated"
+        );
+        let answer = json!({"item":{"type":"agentMessage","text":"evidence"}});
+        assert!(
+            SubagentActivity::codex_child(&mut activities, "other", &answer, str::to_owned)
+                .is_none()
+        );
+        let child = SubagentActivity::codex_child(&mut activities, "child", &answer, str::to_owned)
+            .unwrap();
+        assert_eq!(child.output, "evidence");
+        let wait = json!({"id":"wait","tool":"wait","agentsStates":{"child":{"status":"completed","message":"result"}}});
+        let done = SubagentActivity::codex(&mut activities, &wait, str::to_owned);
+        assert_eq!(done[0].status, "completed");
+        assert_eq!(done[0].output, "result");
+        assert_eq!(activities.len(), 1);
+    }
+
+    #[test]
+    fn opencode_v2_limits_delegation_to_new_plain_tasks() {
+        let mut update = json!({"sessionUpdate":"tool_call_update","kind":"think","title":"subagent",
+            "status":"in_progress","toolCallId":"test","rawInput":{"agent":"explore","prompt":"check syllabus"}});
+        let request = json!({"method":"session/request_permission","params":{"sessionId":"parent","toolCall":update}});
+        assert_eq!(
+            permission_call(&request, "parent"),
+            plain_task_call(&update)
+        );
+        assert_eq!(plain_task_call(&update), Some(("test", "explore")));
+        assert_eq!(permission_call(&request, "other"), None);
+        update["rawInput"]["sessionID"] = json!("existing");
+        assert_eq!(plain_task_call(&update), None);
+    }
+
+    #[test]
     fn matches_a_plain_task_with_its_child_updates_and_completed_result() {
         let mut activities = Vec::new();
         let mut running = json!({
@@ -263,6 +498,8 @@ mod tests {
         running["rawInput"]["subagent_type"] = json!("explore");
         assert_eq!(plain_task_call(&running), Some(("call", "explore")));
         running["rawInput"]["subagent_type"] = json!("canvas-research");
+        assert_eq!(plain_task_call(&running), Some(("call", "canvas-research")));
+        running["rawInput"]["subagent_type"] = json!(" ");
         assert_eq!(plain_task_call(&running), None);
         running["rawInput"]["subagent_type"] = json!("general");
         running["rawInput"]["prompt"] = json!("含 @ 引用");

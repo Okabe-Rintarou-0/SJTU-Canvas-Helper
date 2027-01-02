@@ -1,6 +1,7 @@
 export type ConversationUpdate = { title?: string; courseId?: number; unbindCourse?: boolean };
 export type InitialMetadata = { title: boolean; course: boolean };
-export type AgentArtifacts = { update?: ConversationUpdate; recordingTopics?: Record<string, string> };
+export type LearningView = { date?: string; refId?: string; timeMs?: number; page?: number };
+export type AgentArtifacts = { views?: LearningView[]; update?: ConversationUpdate; recordingTopics?: Record<string, string> };
 
 function plainText(value: unknown, limit: number): value is string {
   return typeof value === "string" && value.length <= limit * 2 && Array.from(value).length <= limit

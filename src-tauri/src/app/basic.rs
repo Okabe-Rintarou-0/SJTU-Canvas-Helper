@@ -571,9 +571,11 @@ impl App {
         App::save_account_info(&account_info)?;
         *self.current_account.write().await = account.clone();
         super::video_media::clear_media_grants().await;
-        // Restart MCP server if enabled (token may have changed)
+        self.stop_mcp().await;
         if self.config.read().await.mcp_enabled {
-            self.restart_mcp().await?;
+            if let Err(error) = self.start_mcp().await {
+                tracing::error!(%error, "MCP unavailable after account switch");
+            }
         }
         Ok(())
     }
@@ -724,29 +726,42 @@ impl App {
         *handle = None;
     }
 
+    async fn bind_local_port(service: &str, port: u16) -> Result<tokio::net::TcpListener> {
+        if port == 0 {
+            return Err(AppError::PortUnavailable(format!("{service}端口必须为 1–65535 之间的整数")));
+        }
+        tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await.map_err(|error| {
+            tracing::warn!(service, port, %error, "Local port unavailable");
+            let reason = match error.kind() {
+                std::io::ErrorKind::AddrInUse => "已被占用",
+                std::io::ErrorKind::PermissionDenied => "被系统限制或已被其他程序占用",
+                _ => "无法使用",
+            };
+            AppError::PortUnavailable(format!("{service}端口 {port} {reason}，请更换端口后重试。"))
+        })
+    }
+
+    pub async fn mcp_running(&self) -> bool {
+        self.mcp_handle.read().await.as_ref().is_some_and(|task| !task.is_finished())
+    }
+
     pub async fn start_mcp(&self) -> Result<bool> {
-        if self.mcp_handle.read().await.is_some() {
+        let mut handle = self.mcp_handle.write().await;
+        if handle.as_ref().is_some_and(|task| !task.is_finished()) {
             return Ok(true);
         }
         let port = self.config.read().await.mcp_port;
-        let handle = crate::mcp::start_mcp_server(port);
-        *self.mcp_handle.write().await = Some(handle);
-        tracing::info!("MCP server started on port {port}");
+        let listener = Self::bind_local_port("MCP ", port).await?;
+        *handle = Some(crate::mcp::start_mcp_server(listener));
         Ok(true)
     }
 
     pub async fn stop_mcp(&self) {
         let mut handle = self.mcp_handle.write().await;
-        if let Some(handle) = handle.as_ref() {
-            tracing::info!("Stopping MCP server");
-            handle.abort();
+        if let Some(task) = handle.take() {
+            task.abort();
+            let _ = task.await;
         }
-        *handle = None;
-    }
-
-    pub async fn restart_mcp(&self) -> Result<bool> {
-        self.stop_mcp().await;
-        self.start_mcp().await
     }
 
     fn read_config_from_file(config_path: &str) -> Result<AppConfig> {
@@ -1419,9 +1434,22 @@ impl App {
             return Err(AppError::VideoDownloadError("播放代理端口必须为 1–65535 之间的整数，请前往「设置 → 高级与实验 → 播放代理端口」修改".into()));
         }
         let _agent_account = crate::external_agent::ACCOUNT_CHANGE.write().await;
-        let agent_account_changed = {
-            let previous = self.config.read().await;
-            previous.account_type != config.account_type || previous.token != config.token
+        let previous = self.get_config().await;
+        let agent_account_changed = previous.account_type != config.account_type || previous.token != config.token;
+        if config.mcp_enabled && config.mcp_port == config.proxy_port {
+            return Err(AppError::PortUnavailable("MCP 端口不能与播放代理端口相同。".into()));
+        }
+        // Validate changed ports before writing preferences or disturbing a working server.
+        if config.proxy_port != previous.proxy_port {
+            drop(Self::bind_local_port("播放代理", config.proxy_port).await?);
+        }
+        let mut mcp = self.mcp_handle.write().await;
+        let replace = config.mcp_enabled && (previous.mcp_port != config.mcp_port
+            || !mcp.as_ref().is_some_and(|task| !task.is_finished()));
+        let listener = if replace {
+            Some(Self::bind_local_port("MCP ", config.mcp_port).await?)
+        } else {
+            None
         };
         if agent_account_changed || self.config.read().await.ja_auth_cookie != config.ja_auth_cookie {
             self.agent_transcriptions.cancel_all().await;
@@ -1434,21 +1462,25 @@ impl App {
         let account = self.current_account.read().await.clone();
         let config_path = App::get_config_path(&account);
         fs::write(&config_path, serde_json::to_vec(&config).unwrap())?;
-        let base_url = Self::get_base_url(&config.account_type);
-        let base_changed = self.client.set_base_url(base_url).await;
+        let base_changed = previous.account_type != config.account_type;
         Self::apply_llm_config(&config, &self.client).await?;
         self.client.set_debug_mode(config.debug_mode);
         self.client.configure_video_auth(&config.token, &config.ja_auth_cookie, base_changed).await;
-        let was_enabled = self.update_runtime_config(config).await?.mcp_enabled;
-        let is_enabled = self.config.read().await.mcp_enabled;
-        if was_enabled != is_enabled {
-            if is_enabled {
-                self.start_mcp().await?;
-            } else {
-                self.stop_mcp().await;
+        let enabled = config.mcp_enabled;
+        self.update_runtime_config(config).await?;
+        if !enabled || replace || agent_account_changed {
+            if let Some(task) = mcp.take() {
+                task.abort();
+                let _ = task.await;
             }
-        } else if is_enabled {
-            self.restart_mcp().await?;
+            if let Some(listener) = listener {
+                *mcp = Some(crate::mcp::start_mcp_server(listener));
+            } else if enabled {
+                drop(mcp);
+                if let Err(error) = self.start_mcp().await {
+                    tracing::error!(%error, "MCP unavailable after credential change");
+                }
+            }
         }
         Ok(())
     }
@@ -2842,6 +2874,23 @@ pub(super) mod live_proxy_tests {
         drop(conflict);
         assert!(app.prepare_proxy().await.unwrap());
         app.stop_proxy().await;
+    }
+
+    #[tokio::test]
+    async fn mcp_conflict_keeps_existing_config_and_allows_retry() {
+        let app = proxy_app(3030);
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        let config = AppConfig { mcp_enabled: true, mcp_port: port, ..app.get_config().await };
+        assert!(matches!(app.save_config(config.clone()).await, Err(AppError::PortUnavailable(_))));
+        assert!(!app.get_config().await.mcp_enabled);
+        app.update_runtime_config(config).await.unwrap();
+        assert!(app.start_mcp().await.is_err());
+        assert!(!app.mcp_running().await);
+        drop(held);
+        assert!(app.start_mcp().await.unwrap());
+        app.stop_mcp().await;
+        assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
     }
 
     #[tokio::test]

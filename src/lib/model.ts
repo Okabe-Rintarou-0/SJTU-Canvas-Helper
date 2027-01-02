@@ -137,13 +137,18 @@ export interface CanvasAgentChatMessage {
     proofread?: boolean;
     proofreadSteps?: string[]; // Legacy status-only runs
     interactions?: AgentInteractionRecord[];
+    workspaceChanges?: import("./workspace_files").TurnFile[];
     references?: AgentReference[];
     generateRecordingTopics?: boolean;
     stopped?: boolean;
     stopSource?: "app" | "agent";
+    learningViews?: import("./agent_presentation").LearningView[];
     conversationUpdate?: import("./agent_presentation").ConversationUpdate;
     error?: boolean;
     nativeTurnId?: string;
+    imageCount?: number;
+    quoteSources?: { messageId: string; paragraph: number; preceding: string; offset: number; quoteStart: string }[];
+    linkedFileNames?: string[];
 }
 
 type TitledChoice = { const: string; title: string };
@@ -152,13 +157,14 @@ export type AgentInteractionField = { type: "string" | "boolean" | "number" | "i
     enum?: string[]; oneOf?: TitledChoice[]; items?: { enum?: string[]; anyOf?: TitledChoice[] };
     default?: AgentInteractionValue; minLength?: number; maxLength?: number; minimum?: number; maximum?: number;
     minItems?: number; maxItems?: number; format?: "email" | "uri" | "date" | "date-time" };
-export type AgentInteraction = { id: string; message: string; approval: boolean; schema: null | {
+export type AgentInteraction = { id: string; afterActivityId?: string; message: string; approval: boolean; schema: null | {
     properties: Record<string, AgentInteractionField>; required?: string[];
 } };
 export type AgentInteractionResponse = { action: "accept" | "decline" | "cancel"; content?: Record<string, AgentInteractionValue>; reason?: "request_ended" };
 export type AgentInteractionRecord = AgentInteraction & { response: AgentInteractionResponse };
 
 export interface CanvasAgentToolCall {
+    detail?: string | null;
     id: string;
     name: string;
     label: string;
@@ -376,6 +382,7 @@ export interface AppConfig {
     video_workspace_v2?: boolean;
     agent_send_with_modifier?: boolean;
     agent_auto_title?: boolean;
+    trusted_external_agents?: import("./external_agents").ExternalAgentProvider[];
     disabled_external_agents?: import("./external_agents").ExternalAgentProvider[];
     enabled_additional_external_agents?: import("./external_agents").ExternalAgentProvider[];
     experimental_task_center_only?: boolean;

@@ -1,3 +1,5 @@
+pub(crate) mod external;
+
 use crate::{agent_reference::Scope, external_agent::Event, APP};
 use rig::{
     completion::ToolDefinition,

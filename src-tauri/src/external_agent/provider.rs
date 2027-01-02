@@ -131,6 +131,9 @@ impl Provider {
 
     pub(super) fn command(self, executable: &Path) -> Command {
         let mut command = Command::new(executable);
+        for key in ["SJTU_CANVAS_AGENT_MCP_TOKEN", "CANVAS_TOKEN", "CANVAS_API_TOKEN", "SJTU_CANVAS_TOKEN"] {
+            command.env_remove(key);
+        }
         match self {
             Self::OpenCode => {
                 // The --log-level values have different casing in OpenCode 1 and 2.
@@ -146,17 +149,7 @@ impl Provider {
                 command.arg("acp");
             }
             Self::Codex => {
-                command.args([
-                    "app-server",
-                    "--disable",
-                    "plugins",
-                    "--disable",
-                    "hooks",
-                    "--disable",
-                    "apps",
-                    "-c",
-                    "web_search=\"disabled\"",
-                ]);
+                command.args(["app-server", "--disable", "hooks"]);
             }
         }
         command

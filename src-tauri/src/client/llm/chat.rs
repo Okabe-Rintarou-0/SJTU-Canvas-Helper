@@ -30,7 +30,7 @@ impl EffectiveLlmConfig {
         Self::from_config_entry(config, active_entry)
     }
 
-    fn from_config_entry(config: &AppConfig, active_entry: Option<&LlmApiKeyEntry>) -> Self {
+    pub(crate) fn from_config_entry(config: &AppConfig, active_entry: Option<&LlmApiKeyEntry>) -> Self {
         let api_key = active_entry
             .map(|entry| entry.key.trim())
             .filter(|value| !value.is_empty())

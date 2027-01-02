@@ -39,9 +39,9 @@ pub(super) struct FileTextArgs {
 #[schemars(crate = "rmcp::schemars")]
 pub(super) struct VideoListArgs {
     /// Canvas course ID from list_courses. Supply exactly one of course_id or teaching_class_id.
-    course_id: Option<i64>,
+    pub(super) course_id: Option<i64>,
     /// Video Space teaching class ID from list_video_space_courses.
-    teaching_class_id: Option<i64>,
+    pub(super) teaching_class_id: Option<i64>,
 }
 
 impl VideoListArgs {
@@ -128,36 +128,116 @@ pub(super) async fn subtitles(
     .map_err(internal)
 }
 
-pub(super) async fn transcription(args: VideoMaterialArgs, interactions: &crate::canvas_agent::interaction::Interactions)
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub(super) struct TranscriptionArgs {
+    #[serde(flatten)]
+    pub(super) first: VideoMaterialArgs,
+    /// Other recording keys in the same course requiring transcription. Submit together for one approval (12 total).
+    #[serde(default)]
+    pub(super) additional_recording_keys: Vec<String>,
+}
+
+impl TranscriptionArgs {
+    fn keys(&self) -> Result<Vec<&str>, ErrorData> {
+        let mut keys = Vec::new();
+        for key in std::iter::once(&self.first.recording_key).chain(&self.additional_recording_keys) {
+            let key = key.trim();
+            if key.is_empty() { return Err(invalid("Expected a nonempty recording key")); }
+            if !keys.contains(&key) { keys.push(key); }
+            if keys.len() > 12 { return Err(invalid("At most 12 recordings per approval")); }
+        }
+        Ok(keys)
+    }
+}
+
+#[test]
+fn transcription_scope_is_bounded_and_deduplicated() {
+    let mut args: TranscriptionArgs = serde_json::from_value(serde_json::json!({
+        "course_id": 1, "recording_key": "a", "additional_recording_keys": ["b","a"," b "]
+    })).unwrap();
+    assert_eq!(args.keys().unwrap(), ["a", "b"]);
+    args.additional_recording_keys = (0..12).map(|n| n.to_string()).collect();
+    assert!(args.keys().is_err());
+}
+
+pub(super) async fn transcription(args: TranscriptionArgs, interactions: &crate::canvas_agent::interaction::Interactions)
     -> Result<CallToolResult, ErrorData> {
+    request_transcription(args, || interactions.is_cancelled(), |message| async move {
+        let response = interactions.approve(&message).await.map_err(invalid)?;
+        Ok(match response["action"].as_str() {
+            Some("accept") => "accept",
+            Some("decline") => "decline",
+            _ => "cancel",
+        })
+    }).await
+}
+
+// Both MCP elicitation and in-app approvals authorize exactly the displayed, resolved keys.
+pub(super) async fn request_transcription<F: std::future::Future<Output = Result<&'static str, ErrorData>>>(
+    request: TranscriptionArgs,
+    cancelled: impl Fn() -> bool,
+    approve: impl FnOnce(String) -> F,
+) -> Result<CallToolResult, ErrorData> {
+    let args = &request.first;
     let scope = args.course.scope()?;
-    let (title, account, config, authorization) = {
+    let keys = request.keys()?;
+    let batch = keys.len() > 1;
+    let mut results = Vec::new();
+    let mut pending = Vec::new();
+    let (account, config) = {
         let _account = crate::external_agent::ACCOUNT_CHANGE.read().await;
-        if interactions.is_cancelled() { return Err(invalid("Agent turn cancelled")); }
         let account = crate::app::App::read_account_info().map_err(internal)?.current_account;
         let config = APP.get_config().await;
-        let existing = APP.agent_recording_subtitles(scope, &args.recording_key, args.offset, false, args.time_window()?).await.map_err(internal)?;
-        if existing["transcription_available"] != true { return Ok(tool_json(existing)); }
-        let authorization = APP.begin_transcription_authorization(scope, &args.recording_key).await
-            .ok_or_else(|| invalid("Transcription authorization or processing is already in progress. Check get_course_video_subtitles."))?;
-        let title = existing["title"].as_str().unwrap_or("课堂录像").to_owned();
-        (title, account, config, authorization)
+        for key in keys {
+            if cancelled() { return Err(invalid("Transcription request cancelled")); }
+            let mut existing = APP.agent_recording_subtitles(scope, key, args.offset, false, args.time_window()?).await.map_err(internal)?;
+            if existing["transcription_available"] != true {
+                if !batch { return Ok(tool_json(existing)); }
+                // Never return multiple full pages of captions in a batch status response.
+                if let Some(object) = existing.as_object_mut() { object.remove("cues"); }
+                results.push(existing);
+                continue;
+            }
+            let authorization = APP.begin_transcription_authorization(scope, key).await
+                .ok_or_else(|| invalid("Transcription authorization or processing is already in progress. Check get_course_video_subtitles."))?;
+            let title = existing["title"].as_str().unwrap_or("课堂录像").replace(['\r', '\n'], " ");
+            pending.push((key, title, authorization));
+        }
+        (account, config)
     };
-    let response = interactions.approve(&format!("是否将「{title}」的录像音频上传至 SJTU AI 校内转录服务？")).await.map_err(invalid)?;
-    let action = response["action"].as_str().unwrap_or_default();
-    authorization.resolve(action);
-    match action {
-        "accept" => {},
-        "decline" => return Err(invalid("User declined transcription authorization. No transcription was started.")),
-        _ => return Err(invalid("Transcription authorization was cancelled. No transcription was started.")),
+    if pending.is_empty() { return Ok(tool_json(serde_json::json!({ "recordings": results }))); }
+    let message = if pending.len() == 1 {
+        format!("是否将「{}」的录像音频上传至 SJTU AI 校内转录服务？", pending[0].1)
+    } else {
+        let titles = pending.iter().map(|(_, title, _)| format!("· {title}")).collect::<Vec<_>>();
+        format!("是否将以下 {} 节录像的音频上传至 SJTU AI 校内转录服务？\n{}", pending.len(), titles.join("\n"))
+    };
+    let action = approve(message).await?;
+    if action != "accept" {
+        for (_, _, authorization) in pending { authorization.resolve(action); }
+        return Err(invalid(if action == "decline" {
+            "User declined transcription authorization. No transcription was started."
+        } else { "Transcription authorization was cancelled. No transcription was started." }));
     }
     let _account = crate::external_agent::ACCOUNT_CHANGE.read().await;
     let current = APP.get_config().await;
-    if interactions.is_cancelled() || crate::app::App::read_account_info().map_err(internal)?.current_account != account
+    if cancelled() || crate::app::App::read_account_info().map_err(internal)?.current_account != account
         || current.token != config.token || current.ja_auth_cookie != config.ja_auth_cookie || current.account_type != config.account_type {
         return Err(invalid("Transcription request expired after an account change or cancellation"));
     }
-    APP.start_agent_transcription(scope, &args.recording_key, args.offset).await.map(tool_json).map_err(internal)
+    for (key, _, authorization) in pending {
+        if cancelled() { return Err(invalid("Transcription request cancelled")); }
+        authorization.resolve("accept");
+        match APP.start_agent_transcription(scope, key, args.offset).await {
+            Ok(result) if !batch => return Ok(tool_json(result)),
+            Ok(result) => results.push(result),
+            Err(error) if !batch => return Err(internal(error)),
+            Err(error) => results.push(serde_json::json!({ "recording_key": key,
+                "transcription_status": "failed", "transcription_error": error.to_string() })),
+        }
+    }
+    Ok(tool_json(serde_json::json!({ "recordings": results })))
 }
 
 pub(crate) struct TranscriptionTool(pub(crate) crate::canvas_agent::interaction::Interactions);
@@ -247,6 +327,7 @@ register_learning_tools!(
     read_course_file,
     list_video_space_courses,
     list_course_videos,
+    list_course_live_sessions,
     get_course_video_subtitles,
     get_course_video_ocr,
     get_course_video_timeline,

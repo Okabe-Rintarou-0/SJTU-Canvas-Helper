@@ -30,6 +30,7 @@ mod agent_reference;
 mod mcp;
 mod model;
 mod preview;
+mod conversation_files;
 mod utils;
 
 #[macro_use]
@@ -824,16 +825,19 @@ async fn chat(prompt: String) -> Result<String> {
 }
 
 #[tauri::command]
+#[expect(clippy::too_many_arguments, reason = "Keep the named Tauri chat arguments compatible with existing clients")]
 async fn canvas_agent_chat(
+    workspace: Option<conversation_files::Scope>,
     request_id: String,
     messages: Vec<LLMChatMessage>,
     model_profile: Option<String>,
     history_access: Option<canvas_agent::conversation_history::HistoryAccess>,
     recording_topic_keys: Option<Vec<String>>,
+    live: Option<crate::mcp::live::Snapshot>,
     proofread_target: Option<app::video_library::revision::Target>,
     on_event: tauri::ipc::Channel<external_agent::Event>,
 ) -> Result<canvas_agent::ChatReply> {
-    canvas_agent::chat(&request_id, &messages, model_profile.as_deref(), history_access, recording_topic_keys, proofread_target, on_event).await
+    canvas_agent::chat(workspace.map(|s| s.resolve()).transpose().map_err(crate::error::AppError::AgentReference)?, &request_id, &messages, live, model_profile.as_deref(), history_access, recording_topic_keys, proofread_target, on_event).await
 }
 
 #[tauri::command]
@@ -1641,6 +1645,11 @@ async fn list_external_module_items(course_id: i64) -> Result<Vec<ModuleItem>> {
 }
 
 #[tauri::command]
+async fn mcp_running() -> bool {
+    APP.mcp_running().await
+}
+
+#[tauri::command]
 async fn start_mcp_server() -> Result<bool> {
     APP.start_mcp().await
 }
@@ -1648,6 +1657,42 @@ async fn start_mcp_server() -> Result<bool> {
 #[tauri::command]
 async fn stop_mcp_server() {
     APP.stop_mcp().await
+}
+
+#[tauri::command]
+fn native_unread_badge(count: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::UI::Notifications::{BadgeNotification, BadgeUpdateManager};
+        use windows::Data::Xml::Dom::XmlDocument;
+        // Windows can decline native badges for an unpackaged desktop app.
+        let update = || -> windows::core::Result<()> {
+            let updater = BadgeUpdateManager::CreateBadgeUpdaterForApplication()?;
+            if count == 0 {
+                return updater.Clear();
+            }
+            let doc = XmlDocument::new()?;
+            doc.LoadXml(&windows::core::HSTRING::from(format!(r#"<badge value="{}"/>"#, count.min(99))))?;
+            updater.Update(&BadgeNotification::CreateBadgeNotification(&doc)?)
+        };
+        update().is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = count;
+        false
+    }
+}
+
+#[tauri::command]
+fn notify_live_attendance(app: tauri::AppHandle) -> std::result::Result<(), String> {
+    use tauri_plugin_notification::NotificationExt;
+    app.notification()
+        .builder()
+        .title("课堂签到")
+        .body("直播中出现了签到二维码，请回到课堂扫码。")
+        .show()
+        .map_err(|e| e.to_string())
 }
 
 #[tokio::main]
@@ -1666,8 +1711,15 @@ async fn main() -> Result<()> {
     });
     if APP.get_config().await.mcp_enabled {
         if let Err(error) = APP.start_mcp().await {
+            // The workspace offers a direct link to repair the port.
             tracing::error!(error = %error, "MCP initialization failed");
-            return Err(error);
+        }
+    }
+    let mut context = tauri::generate_context!();
+    // Choose the frame before the HWND is created, including during onboarding.
+    if cfg!(windows) {
+        if let Some(main) = context.config_mut().app.windows.iter_mut().find(|w| w.label == "main") {
+            main.decorations = false;
         }
     }
     tauri::Builder::default()
@@ -1676,10 +1728,13 @@ async fn main() -> Result<()> {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_notification::init())
         .invoke_handler(tauri::generate_handler![
             #[cfg(windows)]
             system_drag::start_canvas_drag,
             app_data,
+            conversation_files::conversation_files,
+            conversation_files::conversation_file_bytes,
             read_log_content,
             read_diagnostic_report,
             save_diagnostic_report,
@@ -1791,6 +1846,9 @@ async fn main() -> Result<()> {
             get_academic_calendar,
             get_video_live_sessions,
             get_video_live_info,
+            app::class_audio::read_class_audio,
+            notify_live_attendance,
+            native_unread_badge,
             list_video_space_courses,
             get_video_space_videos,
             get_legacy_videos,
@@ -1848,16 +1906,20 @@ async fn main() -> Result<()> {
             external_agent::start_external_agent,
             external_agent::prepare_external_agent,
             external_agent::set_external_agent_option,
+            external_agent::configure_external_agent,
+            external_agent::compact_external_agent,
             external_agent::set_external_agent_title,
+            external_agent::mark_codex_turn_read,
             external_agent::prompt_external_agent,
             external_agent::stop_external_agent,
             external_agent::close_external_agent,
             check_balance,
             // MCP server
+            mcp_running,
             start_mcp_server,
             stop_mcp_server
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application")
         .run(|_app_handle, event| {
             if let tauri::RunEvent::Exit = event {

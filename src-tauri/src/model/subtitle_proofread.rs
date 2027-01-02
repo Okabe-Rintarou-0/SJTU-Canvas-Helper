@@ -37,13 +37,13 @@ impl From<&AppConfig> for VideoProofreadOptions {
 mod tests {
     use super::*;
     #[test]
-    fn recording_topics_default_off_and_roundtrip() {
+    fn recording_topics_default_on_and_respect_explicit_opt_out() {
         let mut config: AppConfig = serde_json::from_str("{}").unwrap();
-        assert!(!config.experimental_video_topics);
-        assert!(!VideoProofreadOptions::from(&config).generate_topics);
-        config.experimental_video_topics = true;
+        assert!(config.experimental_video_topics);
+        assert!(VideoProofreadOptions::from(&config).generate_topics);
+        config.experimental_video_topics = false;
         let restored: AppConfig =
             serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
-        assert!(VideoProofreadOptions::from(&restored).generate_topics);
+        assert!(!VideoProofreadOptions::from(&restored).generate_topics);
     }
 }

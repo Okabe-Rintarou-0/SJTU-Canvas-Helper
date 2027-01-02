@@ -52,7 +52,7 @@ impl ProofreadRuntime {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProofreadResult {
     #[serde(skip)]
@@ -207,7 +207,7 @@ fn prompt(
     .to_string()
 }
 
-fn apply_edits(
+pub(crate) fn apply_edits(
     text: &str,
     lines: &mut [CanvasVideoSubTitle],
     range: &std::ops::Range<usize>,
@@ -567,6 +567,7 @@ async fn complete_json(
     })
 }
 
+#[expect(clippy::too_many_arguments, reason = "Keep borrowed lecture inputs separate from task tools and the status callback")]
 async fn lecture_plan(
     snapshot: &LlmSnapshot,
     title: &str,

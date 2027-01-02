@@ -532,6 +532,18 @@ pub fn sanitize_url(value: &str) -> String {
     )
 }
 
+/// Unlike log messages, a permission card needs the exact command and
+/// paths. Reject an unsafe or oversized prompt instead of masking its scope.
+pub(crate) fn safe_approval(value: &str) -> bool {
+    value.len() <= MAX_INPUT_BYTES
+        && !value.chars().any(|c| (c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
+            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        && !CREDENTIAL.is_match(value)
+        && !BEARER.is_match(value)
+        && !API_KEY.is_match(value)
+        && SECRETS.lock().is_ok_and(|secrets| !secrets.iter().any(|s| value.contains(s)))
+}
+
 pub fn sanitize_text(value: &str) -> String {
     if value.len() > MAX_INPUT_BYTES {
         return "[oversized diagnostic omitted]".into();

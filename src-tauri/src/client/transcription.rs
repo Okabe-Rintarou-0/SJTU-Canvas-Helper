@@ -412,13 +412,30 @@ fn audio_progress(line: &str) -> Option<String> {
 }
 
 impl Client {
+    pub(crate) async fn transcribe_clip(&self, pcm: &[u8], account: tokio::sync::RwLockReadGuard<'_, ()>) -> Result<String> {
+        self.transcribe_audio(&format!("clip-v1-{:x}", Md5::digest(pcm)), "", Some(pcm), Some(account), &|_| {}).await
+    }
+
     pub async fn transcribe_recording_audio(
         &self,
         key: &str,
         url: &str,
         on_status: &(dyn Fn(String) + Send + Sync),
     ) -> Result<String> {
+        self.transcribe_audio(key, url, None, None, on_status).await
+    }
+
+    async fn transcribe_audio(
+        &self,
+        key: &str,
+        url: &str,
+        pcm: Option<&[u8]>,
+        account: Option<tokio::sync::RwLockReadGuard<'_, ()>>,
+        on_status: &(dyn Fn(String) + Send + Sync),
+    ) -> Result<String> {
         let session = self.transcription.session().await?;
+        // The account-bound session handles cancellation during upload and polling.
+        drop(account);
         on_status("正在准备转录，其他转录任务完成后继续".into());
         let mut jobs = tokio::select! {
             jobs = session.work.lock() => jobs,
@@ -455,7 +472,23 @@ impl Client {
             let audio = TemporaryAudio::new()?;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10 * 60);
             on_status("正在提取音轨（仅一个机位，正在连接录像）".into());
-            extract_audio(&session, url, &audio.path(), deadline, on_status).await?;
+            if let Some(samples) = pcm {
+                use tokio::io::AsyncWriteExt;
+                let mut child = crate::app::basic::ffmpeg_command()
+                    .ok_or_else(|| failure("校内转写片段需要安装 FFmpeg"))?
+                    .args(["-v", "error", "-f", "s16le", "-ar", "16000", "-ac", "1", "-i", "pipe:0", "-b:a", "64k"])
+                    .arg(audio.path()).stdin(std::process::Stdio::piped()).kill_on_drop(true).spawn()?;
+                tokio::time::timeout(Duration::from_secs(25), async {
+                    let mut stdin = child.stdin.take().ok_or_else(|| failure("无法写入音频"))?;
+                    stdin.write_all(samples).await?;
+                    drop(stdin);
+                    if !child.wait().await?.success() { return Err(failure("音频转换失败")); }
+                    Ok(())
+                }).await.map_err(|_| failure("音频转换超时"))??;
+                session.check()?;
+            } else {
+                extract_audio(&session, url, &audio.path(), deadline, on_status).await?;
+            }
             let size_mb = tokio::fs::metadata(audio.path()).await?.len() as f64 / 1_048_576.0;
             on_status(format!("正在上传音轨至校内 AI 转录服务（{size_mb:.1} MB）"));
             session.upload(SERVICE, &audio.path(), &name).await?

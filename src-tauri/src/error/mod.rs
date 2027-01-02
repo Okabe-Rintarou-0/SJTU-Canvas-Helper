@@ -74,6 +74,8 @@ pub enum AppError {
     PDFOutputError(#[from] pdf_extract::OutputError),
     #[error("Docx reader error: {0}")]
     DocxReaderError(#[from] docx_rs::ReaderError),
+    #[error("{0}")]
+    PortUnavailable(String),
     #[error("LLM error: {0}")]
     LLMError(String),
 }

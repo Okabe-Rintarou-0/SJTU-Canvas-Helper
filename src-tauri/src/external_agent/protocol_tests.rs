@@ -134,10 +134,10 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         );
         self.send(json!({"method": "session/request_permission", "id": "allow-once", "params": {
             "sessionId": CONVERSATION, "toolCall": {"toolCallId": "sample-task", "title": "task",
-                "rawInput": {"subagent_type": "explore"}}
+                "rawInput": {"subagent_type": "reviewer"}}
         }}));
         self.acp_update(json!({"sessionUpdate": "tool_call_update", "kind": "think", "status": "in_progress",
-            "toolCallId": "sample-task", "rawInput": {"subagent_type": "explore", "prompt": "Locate the sample handout"}}));
+            "toolCallId": "sample-task", "rawInput": {"subagent_type": "reviewer", "prompt": "Locate the sample handout"}}));
         let permission = self.receive();
         assert_eq!(permission["id"], "allow-once");
         assert_eq!(permission["result"]["outcome"]["optionId"], "once");
@@ -192,7 +192,14 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         self.acp_initialization();
         let session = self.expect("session/new");
         let options = &session["params"]["_meta"]["claudeCode"]["options"];
-        assert_eq!(options["allowedTools"], json!(["mcp__sjtu_canvas__*"]));
+        let allowed = options["allowedTools"].as_array().unwrap();
+        for rule in ["mcp__sjtu_canvas__*", "Agent(canvas-research)", "Write(./files/*.md)"] {
+            assert!(allowed.contains(&json!(rule)));
+        }
+        assert!(options["tools"].as_array().unwrap().contains(&json!("Bash")));
+        assert!(!allowed.contains(&json!("Bash")));
+        assert!(options["agents"]["canvas-research"]["tools"].as_array().unwrap().iter().all(|tool|
+            tool.as_str().unwrap().starts_with("mcp__sjtu_canvas__") && !tool.as_str().unwrap().ends_with("workspace_files")));
         assert_eq!(options["allowDangerouslySkipPermissions"], false);
         assert_eq!(options["settingSources"], json!([]));
         assert_eq!(session["params"]["configOptions"][0]["value"], "default");
@@ -206,6 +213,9 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             "agentCapabilities": {"mcpCapabilities": {"http": true}, "sessionCapabilities": {"resume": {}}}
         }));
         let resume = self.expect("session/resume");
+        let cwd = std::env::current_dir().unwrap();
+        assert!(cwd.ends_with("workspace/DeepSeek Harness"));
+        assert_eq!(resume["params"]["cwd"], json!(cwd));
         assert_eq!(resume["params"]["sessionId"], CONVERSATION);
         assert_eq!(resume["params"]["mcpServers"][0]["name"], MCP_NAME);
         self.result(&resume, json!({"configOptions": acp_options("low")}));
@@ -278,14 +288,16 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             assert_eq!(params["threadId"], CONVERSATION);
             assert_eq!(params["excludeTurns"], true);
         }
-        assert_eq!(params["approvalPolicy"], "never");
-        assert_eq!(params["sandbox"], "read-only");
+        assert_eq!(params["approvalPolicy"], "on-request");
+        assert_eq!(params["sandbox"], "workspace-write");
         let servers = params["config"]["mcp_servers"].as_object().unwrap();
         assert_eq!(servers["sjtu_canvas"]["enabled"], false);
         assert_eq!(servers["local"]["enabled"], false);
         assert!(servers
             .iter()
-            .any(|(key, val)| key.starts_with("sjtu_canvas_") && val["required"] == true));
+            .any(|(key, val)| key.starts_with("sjtu_canvas_") && val["required"] == true
+                && val["tools"]["workspace_files"]["approval_mode"] == "approve"
+                && val["tools"]["apply_subtitle_edits"]["approval_mode"] == "approve"));
         self.result(&session, json!({
             "thread": {"id": CONVERSATION}, "model": "demo", "reasoningEffort": "low", "modelProvider": "fixture"
         }));
@@ -298,6 +310,8 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         let models = self.expect("model/list");
         assert_eq!(models["params"]["cursor"], "more");
         self.result(&models, json!({"data": [codex_model("other")]}));
+        let skills = self.expect("skills/list");
+        self.result(&skills, json!({"data":[]}));
         if resume {
             return;
         }
@@ -517,19 +531,37 @@ async fn connection(
     scenario: &str,
     resumable: bool,
 ) -> (Workspace, Arc<Session>, Result<Connection, String>) {
+    connection_in(provider, scenario, resumable, Some(Home::Project)).await
+}
+
+async fn connection_in(
+    provider: Provider,
+    scenario: &str,
+    resumable: bool,
+    home: Option<Home>,
+) -> (Workspace, Arc<Session>, Result<Connection, String>) {
     let workspace = Workspace::new();
     let executable = std::env::current_exe().unwrap();
     let session = Arc::new(Session {
         provider,
         executable: executable.clone(),
         workspace: workspace.0.clone(),
+        trusted: false,
+        home,
+        cwd: project_dir(&workspace.0, CONVERSATION, home.map(|_| 42)),
         native_session_id: resumable.then(|| CONVERSATION.to_owned()),
         closed: CancellationToken::new(),
         connection: Mutex::new(None),
         turn: Mutex::new(()),
         stop: Mutex::new(None),
     });
-    let cwd = session.cwd();
+    if home.is_none() {
+        // A previous failed reopen may have created an empty project directory.
+        std::fs::create_dir_all(session.cwd.join("files")).unwrap();
+        std::fs::create_dir_all(session.directory(Home::Classic)).unwrap();
+    }
+    let resolved = session.first_home();
+    let cwd = session.directory(resolved);
     tokio::fs::create_dir_all(&cwd).await.unwrap();
     let mut command = Command::new(executable);
     command
@@ -549,7 +581,7 @@ async fn connection(
     let peer = SpawnedAgent::spawn(command, provider, &cwd).unwrap();
     let connection = time::timeout(
         Duration::from_secs(10),
-        Connection::initialize(&session, peer, mcp),
+        Connection::initialize(&session, peer, mcp, resolved),
     )
     .await
     .expect("CLI handshake timed out");
@@ -582,8 +614,13 @@ async fn prompt(session: &Session, events: Channel<Event>) -> Result<TurnResult,
     time::timeout(
         Duration::from_secs(10),
         prompt_session(
+            None,
+            Vec::new(),
+            None,
+            None,
             session,
             "Read the example".to_owned(),
+            None,
             None,
             None,
             None,
@@ -652,7 +689,16 @@ async fn acp_turns_keep_stream_sections_and_reject_unsolicited_permissions() {
 #[tokio::test]
 async fn opencode_resume_retries_migration_and_loads_models() {
     let (_directory, session, connection) =
-        connection(Provider::OpenCode, "acp-resume", true).await;
+        connection_in(Provider::OpenCode, "acp-resume", true, None).await;
+    assert_eq!(session.first_home(), Home::Classic);
+    assert_eq!(session.retry_home(Home::Classic, compat::WRONG_DIR), Some(Home::Project));
+    assert_eq!(session.retry_home(Home::Classic, compat::NOT_FOUND), None);
+    let profile = session.workspace.join("opencode");
+    std::fs::create_dir(&profile).unwrap();
+    std::fs::write(profile.join("opencode.db"), []).unwrap();
+    assert_eq!(session.retry_home(Home::Classic, compat::NOT_FOUND), Some(Home::ClassicOpenCode));
+    assert_eq!(session.retry_home(Home::Project, compat::NOT_FOUND), None);
+    assert_eq!(session.retry_home(Home::Classic, "Invalid params"), None);
     let id = register(&session, connection.unwrap()).await;
     let opened = prepare_session(&session).await.unwrap();
     assert_eq!(opened.native_session_id, CONVERSATION);
@@ -672,8 +718,10 @@ async fn opencode_resume_retries_migration_and_loads_models() {
 
 #[tokio::test]
 async fn acp_resumes_when_only_resume_is_advertised() {
-    let (_directory, _session, resumed) = connection(Provider::Dsh, "dsh-resume", true).await;
+    let (_directory, _session, resumed) =
+        connection_in(Provider::Dsh, "dsh-resume", true, None).await;
     let opened = resumed.unwrap().details();
+    assert_eq!(opened.native_workspace, Home::Classic);
     assert_eq!(opened.native_session_id, CONVERSATION);
     assert_eq!(opened.catalog.effort.as_deref(), Some("low"));
 }
@@ -737,10 +785,10 @@ async fn codex_resumes_only_in_the_original_workspace() {
 async fn opencode_profile_blocks_other_tools_and_uses_a_separate_config_directory() {
     let workspace = Workspace::new();
     let mut command = Provider::OpenCode.command(Path::new("fixture"));
-    configure_opencode(&mut command, &workspace.0)
+    configure_opencode(&mut command, &workspace.0, false, Home::Project)
         .await
         .unwrap();
-    configure_opencode(&mut command, &workspace.0)
+    configure_opencode(&mut command, &workspace.0, false, Home::Project)
         .await
         .unwrap();
     let env = |name: &str| {
@@ -759,10 +807,10 @@ async fn opencode_profile_blocks_other_tools_and_uses_a_separate_config_director
         serde_json::from_str(env("OPENCODE_CONFIG_CONTENT").unwrap().to_str().unwrap()).unwrap();
     assert_eq!(config["permission"]["*"], "deny");
     assert_eq!(config["permission"]["sjtu_canvas_*"], "allow");
-    assert_eq!(
-        config["agent"]["explore"]["permission"]["sjtu_canvas_transcribe_course_video"],
-        "deny"
-    );
+    for action in ["sjtu_canvas_transcribe_course_video", "sjtu_canvas_workspace_files", "task"] {
+        assert_eq!(config["permission"][action], "deny");
+    }
+    assert_eq!(config["agent"]["build"]["permission"]["task"], "ask");
     let instruction_path = Path::new(config["instructions"][0].as_str().unwrap());
     assert!(instruction_path.starts_with(&workspace.0));
     assert!(tokio::fs::read_to_string(instruction_path)

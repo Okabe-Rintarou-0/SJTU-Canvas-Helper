@@ -667,6 +667,26 @@ impl App {
         Ok((text, warnings.into_iter().collect()))
     }
 
+    fn proofread_track(
+        &self,
+        report: &crate::client::subtitle_proofread::ProofreadResult,
+    ) -> Result<VideoSubtitleTrack> {
+        Ok(VideoSubtitleTrack {
+            source: "local",
+            srt: self.client.convert_to_srt(
+                &crate::client::subtitle_proofread::playback_subtitles(report, false),
+            )?,
+            full_srt: self.client.convert_to_srt(
+                &crate::client::subtitle_proofread::display_subtitles(
+                    &report.lines,
+                    &report.join_next,
+                ),
+            )?,
+            chatter_count: report.exclude_from_summary.len(),
+            edges: SubtitleEdges::from_lines(&report.lines, &report.exclude_from_summary),
+        })
+    }
+
     pub async fn proofread_video_subtitles(
         &'static self,
         request: RecordingRequest,
@@ -743,20 +763,7 @@ impl App {
             &report.exclude_from_summary,
         );
         let (timeline, _, _) = super::ppt::material_timeline(&request.key, &summary, &[]);
-        let track = VideoSubtitleTrack {
-            source: "local",
-            srt: self.client.convert_to_srt(
-                &crate::client::subtitle_proofread::playback_subtitles(&report, false),
-            )?,
-            full_srt: self.client.convert_to_srt(
-                &crate::client::subtitle_proofread::display_subtitles(
-                    &report.lines,
-                    &report.join_next,
-                ),
-            )?,
-            chatter_count: report.exclude_from_summary.len(),
-            edges: SubtitleEdges::from_lines(&report.lines, &report.exclude_from_summary),
-        };
+        let track = self.proofread_track(&report)?;
         let material = VideoMaterial {
             key: request.key,
             title: request.title.clone(),

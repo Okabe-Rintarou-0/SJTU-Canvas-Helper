@@ -1,7 +1,7 @@
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::{catalog::AcpTextBoundary, CANVAS_INSTRUCTIONS, USER_MESSAGE_SEPARATOR};
+use super::{catalog::AcpTextBoundary, progress::{self, Activity}, subagent::SubagentActivity, CANVAS_INSTRUCTIONS, USER_MESSAGE_SEPARATOR};
 
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -147,6 +147,7 @@ pub(super) fn codex_turns(thread: &Value) -> Option<Vec<NativeTurn>> {
     let turns = thread["turns"].as_array()?;
     Some(turns.iter().filter_map(|turn| {
         let mut result = NativeTurn { id: turn["id"].as_str().map(str::to_owned), ..Default::default() };
+        let mut children = Vec::new();
         for item in turn["items"].as_array()? {
             match item["type"].as_str() {
                 Some("userMessage") => {
@@ -162,7 +163,21 @@ pub(super) fn codex_turns(thread: &Value) -> Option<Vec<NativeTurn>> {
                     let text = item["summary"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n\n");
                     if !text.is_empty() { result.activities.push(json!({"kind":"reasoning", "id":uuid::Uuid::new_v4().to_string(), "text":text})); }
                 }
+                Some("collabAgentToolCall" | "subAgentActivity") => {
+                    for child in SubagentActivity::codex(&mut children, item, crate::diagnostics::sanitize_text) {
+                        let entry = json!(Activity::Subagent(child));
+                        if let Some(old) = result.activities.iter_mut().find(|a| a["id"] == entry["id"]) {
+                            *old = entry;
+                        } else {
+                            result.activities.push(entry);
+                        }
+                    }
+                }
                 Some("mcpToolCall" | "commandExecution" | "fileChange" | "webSearch") => {
+                    if let Some(tool) = progress::codex_refusal(item) {
+                        result.activities.push(json!(Activity::Tool(tool)));
+                        continue;
+                    }
                     let label = item["tool"].as_str().unwrap_or_else(|| item["type"].as_str().unwrap_or("工具调用"));
                     let status = match item["status"].as_str() { Some("failed" | "declined") => "failed", Some("inProgress") => "interrupted", _ => "completed" };
                     result.activities.push(json!({"kind":"tool", "id":uuid::Uuid::new_v4().to_string(), "label":label, "name":label,
@@ -226,6 +241,25 @@ mod tests {
         assert_eq!(turns[1].prompt, "Follow up");
         assert_eq!(turns[1].reply, "Second answer");
         assert!(turns[1].activities.is_empty());
+    }
+
+    #[test]
+    fn codex_v2_correlates_children_by_thread_and_retains_preflight_failures() {
+        let thread = json!({"turns":[{"items":[
+            {"type":"userMessage","content":[{"type":"text","text":"check"}]},
+            {"type":"subAgentActivity","id":"spawn","kind":"started","agentThreadId":"child","agentPath":"/root/verify"},
+            {"type":"mcpToolCall","id":"denied","status":"failed","tool":"list_courses",
+                "error":{"message":"MCP tool call requires approval, but approval policy is never"}},
+            {"type":"subAgentActivity","id":"finish","kind":"completed","agentThreadId":"child","agentPath":"/root/verify"}
+        ]}]});
+        let turns = codex_turns(&thread).unwrap();
+        let entries = &turns[0].activities;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["kind"], "subagent");
+        assert_eq!(entries[0]["status"], "completed");
+        assert_eq!(entries[0]["sessionId"], "child");
+        assert_eq!(entries[1]["id"], "codex-refusal-denied");
+        assert_eq!(entries[1]["status"], "failed");
     }
 
     #[test]

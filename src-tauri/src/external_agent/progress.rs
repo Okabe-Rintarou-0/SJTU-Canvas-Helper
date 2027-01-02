@@ -27,6 +27,19 @@ pub(crate) struct PlanStep {
     status: &'static str,
 }
 
+// A preflight refusal never reaches the private MCP server, so no ordinary
+// tool event will be emitted. Keep the same identity in live and replayed turns.
+pub(super) fn codex_refusal(item: &Value) -> Option<ToolActivity> {
+    if item["type"] != "mcpToolCall" || item["status"] != "failed"
+        || !item["error"]["message"].as_str()?.contains("MCP tool call requires approval") {
+        return None;
+    }
+    let mut tool = ToolActivity::start(item["tool"].as_str()?, item["arguments"].as_object())
+        .finish(None, Some("Codex 在调用前拦截了这项操作，未发送请求。"));
+    tool.id = format!("codex-refusal-{}", item["id"].as_str()?);
+    Some(tool)
+}
+
 pub(super) struct TurnProgress<'a> {
     events: &'a Channel<Event>,
     activities: &'a mut Vec<Activity>,
@@ -92,7 +105,25 @@ impl<'a> TurnProgress<'a> {
         self.show("正在生成回复…");
     }
 
-    pub(super) fn opencode_subagent(&mut self, update: &Value, sanitize: impl Fn(&str) -> String) -> bool {
+    pub(super) fn child_update(&mut self, session: &str, update: &Value, sanitize: impl Fn(&str) -> String) {
+        if let Some(subagent) = SubagentActivity::child(self.activities, session, update, sanitize) {
+            let _ = self.events.send(Event::Subagent { subagent, replaces: None });
+        }
+    }
+
+    pub(super) fn codex_child(&mut self, session: &str, params: &Value, sanitize: impl Fn(&str) -> String) {
+        if let Some(subagent) = SubagentActivity::codex_child(self.activities, session, params, sanitize) {
+            let _ = self.events.send(Event::Subagent { subagent, replaces: None });
+        }
+    }
+
+    pub(super) fn codex_subagents(&mut self, call: &Value, sanitize: impl Fn(&str) -> String) {
+        for subagent in SubagentActivity::codex(self.activities, call, sanitize) {
+            let _ = self.events.send(Event::Subagent { subagent, replaces: None });
+        }
+    }
+
+    pub(super) fn acp_subagent(&mut self, update: &Value, sanitize: impl Fn(&str) -> String) -> bool {
         let Some((subagent, replaces)) = SubagentActivity::apply(self.activities, update, sanitize) else {
             return false;
         };
@@ -128,6 +159,17 @@ impl<'a> TurnProgress<'a> {
                 }
             }
         }
+        self.record_tool(tool);
+    }
+
+    pub(super) fn lookup(&self, id: &str) -> Option<ToolActivity> {
+        self.activities.iter().find_map(|item| match item {
+            Activity::Tool(tool) if tool.id == id => Some(tool.clone()),
+            _ => None,
+        })
+    }
+
+    pub(super) fn record_tool(&mut self, tool: ToolActivity) {
         if let Some(Activity::Tool(previous)) = self
             .activities
             .iter_mut()

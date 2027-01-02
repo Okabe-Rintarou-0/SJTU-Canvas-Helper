@@ -6,6 +6,7 @@ export interface DataRecord<T> { key: string; version: number; updatedAt: string
 export interface DataOverview {
   directory: string;
   totalBytes: number;
+  historyBytes?: Record<string, number>;
   categories: { category: DataCategory; bytes: number; files: number }[];
 }
 export interface DataChange { account: string; category?: DataCategory; collection?: string }

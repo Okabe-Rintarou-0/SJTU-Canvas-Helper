@@ -26,10 +26,12 @@ use uuid::Uuid;
 
 use crate::{canvas_agent::activity::ToolActivity, APP};
 use crate::canvas_agent::conversation_history::{self, HistoryAccess};
+use crate::app::video_library::revision::external as subtitles;
 use crate::canvas_agent::presentation::{self, TurnTools};
 use crate::canvas_agent::interaction;
 
 mod learning;
+pub(crate) mod live;
 pub(crate) use learning::built_in_tools;
 pub(crate) fn transcription_tool(interactions: crate::canvas_agent::interaction::Interactions) -> Box<dyn rig::tool::ToolDyn> {
     Box::new(learning::TranscriptionTool(interactions))
@@ -127,7 +129,7 @@ fn tool_json(data: impl Serialize) -> CallToolResult {
 
 #[tool_router]
 impl McpServer {
-    #[tool(description = "List all courses for the current Canvas user")]
+    #[tool(description = "List all courses for the current Canvas user", annotations(read_only_hint = true))]
     async fn list_courses(&self) -> Result<CallToolResult, ErrorData> {
         APP.list_courses().await.map(tool_json).map_err(internal)
     }
@@ -175,6 +177,23 @@ impl McpServer {
     }
 
     #[tool(
+        description = "Check current and upcoming live classes using server time. Use this instead of recording tools for live questions. A schedule does not reveal what the lecturer said. For actual content use only live context attached to this turn.",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_course_live_sessions(&self, Parameters(args): Parameters<VideoListArgs>) -> Result<CallToolResult, ErrorData> {
+        args.scope()?;
+        let list = APP.get_video_live_sessions(args.course_id, args.teaching_class_id).await.map_err(internal)?;
+        let now = list.server_time;
+        let sessions = list.sessions.into_iter().filter(|s| s.enabled && s.finish_time > now)
+            .map(|s| json!({
+                "id": s.id, "teaching_class_id": s.teaching_class_id, "title": s.title,
+                "begin": s.begin_time, "end": s.end_time, "classroom": s.classroom_name,
+                "status": if s.start_time <= now { "live" } else { "upcoming" },
+            })).collect::<Vec<_>>();
+        Ok(tool_json(json!({"server_time_ms": now, "sessions": sessions})))
+    }
+
+    #[tool(
         description = "List classroom recordings for a Canvas course or Video Space teaching class. Each result includes a recording_key to use with the timeline, subtitle, and OCR tools.",
         annotations(read_only_hint = true)
     )]
@@ -209,11 +228,12 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Start SJTU AI transcription in the background if no captions or saved transcript exist. The application asks the user for approval before uploading audio to the campus transcription service. Returns transcription_status=running while the task continues independently. Use get_course_video_subtitles with the same course and recording key to check progress and read results or further pages. If this request times out, check transcription and authorization status with get_course_video_subtitles before reporting or retrying. Do not start the same transcription repeatedly.",
+        description = "Start SJTU AI transcription when captions are missing. For multiple recordings in one course use one call with recording_key and additional_recording_keys (12 total) for one approval. Batch results list per-key statuses under recordings. Call directly without asking for consent in chat or via ask_user. The application requests explicit approval for the specified recording before uploading audio to the campus transcription service. Returns transcription_status=running while the task continues independently. Use get_course_video_subtitles with the same course and recording key to check progress and read results or further pages. If this request times out, check transcription and authorization status with get_course_video_subtitles before reporting or retrying. Do not start the same transcription repeatedly.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
-    async fn transcribe_course_video(&self, Parameters(args): Parameters<VideoMaterialArgs>) -> Result<CallToolResult, ErrorData> {
-        let reply = learning::subtitles(args, false).await?;
+    async fn transcribe_course_video(&self, Parameters(args): Parameters<learning::TranscriptionArgs>) -> Result<CallToolResult, ErrorData> {
+        if !args.additional_recording_keys.is_empty() { return Err(invalid("Batch transcription requires user approval")); }
+        let reply = learning::subtitles(args.first, false).await?;
         if reply.content.first().and_then(|content| content.as_text()).and_then(|text| serde_json::from_str::<Value>(&text.text).ok()).is_some_and(|result| result["transcription_available"] == true) {
             return Err(invalid("Starting transcription requires an active Agents conversation to obtain user approval"));
         }
@@ -225,7 +245,7 @@ impl McpServer {
         APP.get_me().await.map(tool_json).map_err(internal)
     }
 
-    #[tool(description = "List all assignments for a specific course")]
+    #[tool(description = "List all assignments for a specific course", annotations(read_only_hint = true))]
     async fn list_course_assignments(
         &self,
         Parameters(CourseArgs { course_id }): Parameters<CourseArgs>,
@@ -236,7 +256,7 @@ impl McpServer {
             .map_err(internal)
     }
 
-    #[tool(description = "List all files in a course")]
+    #[tool(description = "List all files in a course", annotations(read_only_hint = true))]
     async fn list_course_files(
         &self,
         Parameters(CourseArgs { course_id }): Parameters<CourseArgs>,
@@ -247,7 +267,7 @@ impl McpServer {
             .map_err(internal)
     }
 
-    #[tool(description = "List all folders in a course")]
+    #[tool(description = "List all folders in a course", annotations(read_only_hint = true))]
     async fn list_course_folders(
         &self,
         Parameters(CourseArgs { course_id }): Parameters<CourseArgs>,
@@ -282,7 +302,7 @@ impl McpServer {
             .map_err(internal)
     }
 
-    #[tool(description = "List all files in a specific folder by folder ID")]
+    #[tool(description = "List all files in a specific folder by folder ID", annotations(read_only_hint = true))]
     async fn list_folder_files(
         &self,
         Parameters(FolderArgs { folder_id }): Parameters<FolderArgs>,
@@ -293,7 +313,7 @@ impl McpServer {
             .map_err(internal)
     }
 
-    #[tool(description = "List all subfolders in a specific folder")]
+    #[tool(description = "List all subfolders in a specific folder", annotations(read_only_hint = true))]
     async fn list_folder_folders(
         &self,
         Parameters(FolderArgs { folder_id }): Parameters<FolderArgs>,
@@ -329,7 +349,7 @@ impl McpServer {
         APP.get_colors().await.map(tool_json).map_err(internal)
     }
 
-    #[tool(description = "List calendar events for specified courses within a date range")]
+    #[tool(description = "List calendar events for specified courses within a date range", annotations(read_only_hint = true))]
     async fn list_calendar_events(
         &self,
         Parameters(args): Parameters<CalendarArgs>,
@@ -340,7 +360,7 @@ impl McpServer {
             .map_err(internal)
     }
 
-    #[tool(description = "List all discussion topics for a course")]
+    #[tool(description = "List all discussion topics for a course", annotations(read_only_hint = true))]
     async fn list_discussion_topics(
         &self,
         Parameters(CourseArgs { course_id }): Parameters<CourseArgs>,
@@ -351,7 +371,7 @@ impl McpServer {
             .map_err(internal)
     }
 
-    #[tool(description = "Get the full discussion including all replies for a topic")]
+    #[tool(description = "Get the full discussion including all replies for a topic", annotations(read_only_hint = true))]
     async fn get_full_discussion(
         &self,
         Parameters(args): Parameters<DiscussionArgs>,
@@ -374,7 +394,7 @@ impl McpServer {
             .map_err(internal)
     }
 
-    #[tool(description = "Get the current user's submission for a specific assignment")]
+    #[tool(description = "Get the current user's submission for a specific assignment", annotations(read_only_hint = true))]
     async fn get_my_single_submission(
         &self,
         Parameters(args): Parameters<AssignmentArgs>,
@@ -385,7 +405,7 @@ impl McpServer {
             .map_err(internal)
     }
 
-    #[tool(description = "List all submissions for a specific assignment in a course")]
+    #[tool(description = "List all submissions for a specific assignment in a course", annotations(read_only_hint = true))]
     async fn list_course_assignment_submissions(
         &self,
         Parameters(args): Parameters<AssignmentArgs>,
@@ -396,7 +416,7 @@ impl McpServer {
             .map_err(internal)
     }
 
-    #[tool(description = "Get a specific student's submission for an assignment")]
+    #[tool(description = "Get a specific student's submission for an assignment", annotations(read_only_hint = true))]
     async fn get_single_course_assignment_submission(
         &self,
         Parameters(args): Parameters<SubmissionArgs>,
@@ -486,51 +506,29 @@ impl ServerHandler for PublicTools {
             let _account = crate::external_agent::ACCOUNT_CHANGE.read().await;
             return McpServer.call_tool(request, context).await;
         }
-        let args: VideoMaterialArgs = serde_json::from_value(Value::Object(request.arguments.unwrap_or_default())).map_err(invalid)?;
-        let scope = args.course.scope()?;
-        let (title, account, config, authorization) = {
-            let _account = crate::external_agent::ACCOUNT_CHANGE.read().await;
-            let account = crate::app::App::read_account_info().map_err(internal)?.current_account;
-            let config = APP.get_config().await;
-            let existing = APP.agent_recording_subtitles(scope, &args.recording_key, args.offset, false, args.time_window()?).await.map_err(internal)?;
-            if existing["transcription_available"] != true { return Ok(tool_json(existing)); }
+        let args = serde_json::from_value(Value::Object(request.arguments.unwrap_or_default())).map_err(invalid)?;
+        let ct = context.ct.clone();
+        learning::request_transcription(args, || ct.is_cancelled(), |message| async move {
             if !context.peer.supported_elicitation_modes().contains(&rmcp::service::ElicitationMode::Form) {
                 return Err(invalid("This MCP client cannot request user authorization. Start transcription from Agents in the app."));
             }
-            let authorization = APP.begin_transcription_authorization(scope, &args.recording_key).await
-                .ok_or_else(|| invalid("Transcription authorization or processing is already in progress. Check get_course_video_subtitles."))?;
-            let title = existing["title"].as_str().unwrap_or("课堂录像").to_owned();
-            (title, account, config, authorization)
-        };
-        let schema = ElicitationSchema::builder().required_bool("confirm").build().map_err(invalid)?;
-        let approval = context.peer.create_elicitation(CreateElicitationRequestParams::FormElicitationParams {
-            meta: None, message: format!("是否将「{title}」的录像音频上传至 SJTU AI 校内转录服务？"), requested_schema: schema,
-        });
-        let reply = tokio::select! {
-            biased;
-            _ = context.ct.cancelled() => return Err(invalid("Transcription request cancelled")),
-            reply = approval => reply.map_err(internal)?,
-        };
-        if reply.action == ElicitationAction::Cancel {
-            authorization.resolve("cancel");
-            return Err(invalid("Transcription authorization was cancelled. No transcription was started."));
-        }
-        if reply.action != ElicitationAction::Accept || !reply.content.is_some_and(|content| content["confirm"] == true) {
-            authorization.resolve("decline");
-            return Err(invalid("User declined transcription authorization. No transcription was started."));
-        }
-        authorization.resolve("accept");
-        let _account = crate::external_agent::ACCOUNT_CHANGE.read().await;
-        let current = APP.get_config().await;
-        if context.ct.is_cancelled() || crate::app::App::read_account_info().map_err(internal)?.current_account != account
-            || current.token != config.token || current.ja_auth_cookie != config.ja_auth_cookie || current.account_type != config.account_type {
-            return Err(invalid("Transcription request expired after an account change or cancellation"));
-        }
-        APP.start_agent_transcription(scope, &args.recording_key, args.offset).await.map(tool_json).map_err(internal)
+            let schema = ElicitationSchema::builder().required_bool("confirm").build().map_err(invalid)?;
+            let approval = context.peer.create_elicitation(CreateElicitationRequestParams::FormElicitationParams {
+                meta: None, message, requested_schema: schema,
+            });
+            let reply = tokio::select! {
+                biased;
+                _ = context.ct.cancelled() => return Err(invalid("Transcription request cancelled")),
+                reply = approval => reply.map_err(internal)?,
+            };
+            Ok(if reply.action == ElicitationAction::Cancel { "cancel" }
+                else if reply.action == ElicitationAction::Accept && reply.content.is_some_and(|content| content["confirm"] == true) { "accept" }
+                else { "decline" })
+        }).await
     }
 }
 
-pub fn start_mcp_server(port: u16) -> tokio::task::JoinHandle<()> {
+pub fn start_mcp_server(listener: tokio::net::TcpListener) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let ct = CancellationToken::new();
 
@@ -550,17 +548,12 @@ pub fn start_mcp_server(port: u16) -> tokio::task::JoinHandle<()> {
             )
             .fallback_service(service);
 
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let listener = tokio::net::TcpListener::bind(addr)
-            .await
-            .expect("Failed to bind MCP server address");
-
-        tracing::info!("MCP SSE server started on port {port}");
-
-        axum::serve(listener, router)
+        if let Err(error) = axum::serve(listener, router)
             .with_graceful_shutdown(async move { ct.cancelled().await; })
             .await
-            .expect("MCP server failed");
+        {
+            tracing::error!(%error, "MCP server stopped");
+        }
     })
 }
 
@@ -585,14 +578,17 @@ impl ServerHandler for AgentTools {
         McpServer.get_info()
             .with_protocol_version(ProtocolVersion::LATEST)
             .with_instructions(format!(
-                "Canvas course, assignment, file, discussion, calendar, submission, syllabus and recording queries. When missing subtitles are important, transcribe_course_video obtains the user's authorization before sending audio to the SJTU AI transcription service. Use ask_user for necessary task clarifications. {} {}",
+                "Canvas course, assignment, file, discussion, calendar, submission, syllabus and recording queries. When missing subtitles are important, transcribe_course_video obtains the user's authorization before sending audio to the SJTU AI transcription service. Call transcribe_course_video directly, without a separate consent question. Group all needed recordings of one course using additional_recording_keys in the same call. Use ask_user only for task clarifications. {} {}",
                 crate::agent_reference::INSTRUCTIONS,
                 presentation::INSTRUCTIONS,
             ))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
+        if let Some(tool) = subtitles::definition(name) { return Some(tool); }
+        if name == crate::conversation_files::NAME { return Some(crate::conversation_files::definition()); }
         if name == interaction::TOOL_NAME { return Some(interaction::definition()); }
+        if name == presentation::VIEW_TOOL { return Some(presentation::view_definition()); }
         if name == presentation::METADATA_TOOL {
             return Some(presentation::definition());
         }
@@ -617,9 +613,15 @@ impl ServerHandler for AgentTools {
         let mut result = McpServer.list_tools(request, context).await?;
         result.tools.retain(|tool| agent_tool_allowed(&tool.name));
         result.tools.push(presentation::definition());
+        result.tools.push(presentation::view_definition());
         result.tools.push(presentation::recording_topics_definition());
         result.tools.push(conversation_history::definition());
         result.tools.push(interaction::definition());
+        result.tools.extend([live::CONTEXT, live::AUDIO, live::FRAME].map(live::definition));
+        result.tools.push(crate::conversation_files::definition());
+        // CLIs cache the catalog at startup, before a turn exists. Access
+        // is checked against the current turn again on every invocation.
+        result.tools.extend([subtitles::READ, subtitles::APPLY].into_iter().filter_map(subtitles::definition));
         Ok(result)
     }
 
@@ -628,11 +630,14 @@ impl ServerHandler for AgentTools {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let is_presentation = request.name == presentation::METADATA_TOOL;
+        let is_presentation = request.name == presentation::METADATA_TOOL || request.name == presentation::VIEW_TOOL;
         let is_recording_topics = request.name == presentation::RECORDING_TOPICS_TOOL;
         let is_history = request.name == conversation_history::NAME;
         let is_question = request.name == interaction::TOOL_NAME;
-        if !is_presentation && !is_recording_topics && !is_history && !is_question && !agent_tool_allowed(&request.name) {
+        let workspace = request.name == crate::conversation_files::NAME;
+        let is_revision = matches!(request.name.as_ref(), subtitles::READ | subtitles::APPLY);
+        let is_live = matches!(request.name.as_ref(), live::CONTEXT | live::FRAME | live::AUDIO);
+        if !is_live && !is_revision && !workspace && !is_presentation && !is_recording_topics && !is_history && !is_question && !agent_tool_allowed(&request.name) {
             return Err(invalid("This tool is unavailable in an external Agent session"));
         }
         let cancelled = context.ct.clone();
@@ -642,6 +647,31 @@ impl ServerHandler for AgentTools {
         let _ = self.activity.send(activity.clone());
         let turn = self.turn.lock().expect("active Agent turn").clone();
         let query = async {
+            if is_live {
+                let turn = turn.ok_or_else(|| invalid("No active conversation"))?;
+                let interactions = turn.interactions.ok_or_else(|| invalid("No active player"))?;
+                return tokio::select! {
+                    biased;
+                    _ = turn.closed.cancelled() => Err(invalid("Agent turn ended")),
+                    result = live::call(&name, &interactions) => result.map_err(invalid),
+                };
+            }
+            if is_revision {
+                let turn = turn.ok_or_else(|| invalid("No active conversation"))?;
+                let editor = turn.presentation.subtitles.ok_or_else(|| invalid("No recording authorized for proofreading on this turn"))?;
+                let interactions = turn.interactions.ok_or_else(|| invalid("Interaction is unavailable"))?;
+                return tokio::select! {
+                    biased;
+                    _ = turn.closed.cancelled() => Err(invalid("Agent turn ended")),
+                    result = editor.call(&name, input.clone(), &interactions) => result.map(tool_json).map_err(invalid),
+                };
+            }
+            if workspace {
+                let turn = turn.ok_or_else(|| invalid("No active conversation"))?;
+                let files = turn.presentation.workspace.ok_or_else(|| invalid("Workspace unavailable"))?;
+                let result = files.call(input.clone()).await.map_err(invalid)?;
+                return Ok(CallToolResult::success(vec![Content::text(result)]));
+            }
             if is_recording_topics {
                 let turn = turn.ok_or_else(|| invalid("This tool requires an active app reply"))?;
                 let text = turn.presentation.propose_recording_topics(&input.to_string()).map_err(invalid)?;
@@ -649,7 +679,11 @@ impl ServerHandler for AgentTools {
             }
             if is_presentation {
                 let turn = turn.ok_or_else(|| invalid("This tool requires an active app reply"))?;
-                let text = turn.presentation.call(&input.to_string()).await.map_err(invalid)?;
+                let text = if name == presentation::VIEW_TOOL {
+                    turn.presentation.propose_view(&input.to_string())
+                } else {
+                    turn.presentation.call(&input.to_string()).await
+                }.map_err(invalid)?;
                 return Ok(CallToolResult::success(vec![Content::text(text)]));
             }
             if is_history {
@@ -701,6 +735,8 @@ impl ServerHandler for AgentTools {
                     .map(|text| text.text.as_str()),
                 None,
             ),
+            Err(_) if is_live => (None, Some("本轮直播材料不可用或未获授权。")),
+            Err(_) if name == "list_course_live_sessions" => (None, Some("无法查询直播，请检查视频登录状态。")),
             Err(error) if error.code == ErrorCode::INVALID_PARAMS => {
                 (None, Some("工具参数无效。"))
             }
@@ -863,6 +899,17 @@ mod tests {
             tools.iter().find(|tool| tool["name"] == name)
                 .map(|tool| &tool["inputSchema"])
         };
+        // Codex with approvalPolicy=never rejects unannotated MCP tools before
+        // sending a request. Only query tools may use the read-only hint.
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            if agent_tool_allowed(name) && name != "transcribe_course_video" {
+                assert_eq!(tool["annotations"]["readOnlyHint"], true, "{name}");
+            }
+            if matches!(name, "transcribe_course_video" | crate::conversation_files::NAME | subtitles::APPLY) {
+                assert_ne!(tool["annotations"]["readOnlyHint"], true, "{name}");
+            }
+        }
         let assignments = schema("list_course_assignments").unwrap();
         assert_eq!(assignments["required"], json!(["course_id"]));
         assert_eq!(assignments["properties"]["course_id"]["type"], "integer");
@@ -872,6 +919,8 @@ mod tests {
             calendar["properties"]["context_codes"]["items"]["type"],
             "string"
         );
+        assert!(schema(subtitles::READ).is_some());
+        assert!(schema(subtitles::APPLY).is_some());
         assert!(schema("test_token").is_none());
         assert!(schema("explain_file").is_none());
         assert!(schema("read_course_file").is_some());

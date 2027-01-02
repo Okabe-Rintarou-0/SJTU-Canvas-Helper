@@ -1863,6 +1863,35 @@ impl Client {
     }
 
     async fn canvas_video_info_response(&self, video_id: &str, token: &str) -> Result<Value> {
+        // A batch and the player share this endpoint. Pace request starts, not the whole transfer.
+        static NEXT: Mutex<Option<tokio::time::Instant>> = Mutex::const_new(None);
+        let mut retried = false;
+        loop {
+            {
+                let mut next = NEXT.lock().await;
+                if let Some(deadline) = *next {
+                    tokio::time::sleep_until(deadline).await;
+                }
+                *next = Some(tokio::time::Instant::now() + Duration::from_millis(350));
+            }
+            let result = self.request_canvas_video_info(video_id, token).await;
+            let limited = match &result {
+                Ok(value) => value_as_i64(value.get("status")) == Some(429)
+                    || value_as_i64(value.get("code")) == Some(429)
+                    || first_string(value, &["message", "msg"]).contains("请求过于频繁"),
+                Err(AppError::Network(error)) => error.status() == Some(reqwest::StatusCode::TOO_MANY_REQUESTS),
+                _ => false,
+            };
+            if !limited { return result; }
+            *NEXT.lock().await = Some(tokio::time::Instant::now() + Duration::from_secs(2));
+            if retried {
+                return Err(AppError::VideoDownloadError("平台请求过于频繁，请稍后重试".into()));
+            }
+            retried = true;
+        }
+    }
+
+    async fn request_canvas_video_info(&self, video_id: &str, token: &str) -> Result<Value> {
         let url = format!("{RESOURCE_MANAGE_BASE_URL}/v1/course_vod_urls_new");
         let resp = self
             .cli

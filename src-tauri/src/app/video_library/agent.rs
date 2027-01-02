@@ -240,7 +240,19 @@ impl App {
         key: &str,
     ) -> Result<CanvasVideo> {
         let source = key.split_once(':').map(|(source, _)| source);
-        // Resolve against the caller's course catalog so tools never accept arbitrary media URLs.
+        // Each timestamp refers to one item of the same course catalog. This
+        // in-memory cache is cleared on account change. Playback URLs are
+        // still requested separately, and a miss always checks the live list.
+        let course = match scope {
+            VideoCourseScope::Canvas(id) => format!("canvas:{id}"),
+            VideoCourseScope::VideoSpace(id) => format!("space:{id}"),
+        };
+        let cache_key = format!("agent-videos:{course}:{}", source.unwrap_or_default());
+        if let Some(video) = self.cache.get_recent::<Vec<CanvasVideo>>(&cache_key, 120)?
+            .and_then(|items| items.into_iter().find(|video| recording_key(video) == key))
+        {
+            return Ok(video);
+        }
         let videos = match (scope, source) {
             (VideoCourseScope::Canvas(id), Some("canvas")) => self.get_canvas_videos(id).await?,
             (VideoCourseScope::Canvas(id), Some("legacy")) => {
@@ -255,6 +267,7 @@ impl App {
                 ))
             }
         };
+        self.cache.set_recent(&cache_key, &videos)?;
         videos
             .into_iter()
             .find(|video| recording_key(video) == key)
@@ -351,13 +364,22 @@ impl App {
             }
         }
         let title = request.title.clone();
-        let initial = TranscriptionState::Running("正在准备转录".into());
+        let initial = TranscriptionState::Running("等待转录".into());
         let result = transcription_result(key, &title, offset, &initial);
         let (sender, state) = watch::channel(initial);
         let completed_key = job_key.clone();
         let cancellation = CancellationToken::new();
         let task_cancellation = cancellation.clone();
         let task = tokio::spawn(async move {
+            // A single approval can enqueue a whole class. Bound simultaneous audio
+            // extraction and uploads, including across concurrent Agent turns.
+            static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+            let _permit = tokio::select! {
+                biased;
+                _ = task_cancellation.cancelled() => return,
+                permit = SLOTS.acquire() => permit.expect("static transcription semaphore never closes"),
+            };
+            sender.send_replace(TranscriptionState::Running("正在准备转录".into()));
             let result = self.recording_transcript(&request, &task_cancellation, &|progress| {
                 sender.send_replace(TranscriptionState::Running(progress));
             }).await;

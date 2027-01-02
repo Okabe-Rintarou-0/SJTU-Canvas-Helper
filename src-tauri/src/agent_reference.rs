@@ -98,6 +98,11 @@ fn register(node: &mut Value, target: Target, label: &str, refs: &mut Vec<AgentR
 }
 
 pub(crate) fn annotate(name: &str, input: &Value, output: &mut Value) -> Vec<AgentReference> {
+    if name == "transcribe_course_video" {
+        if let Some(items) = output.get_mut("recordings").and_then(Value::as_array_mut) {
+            return items.iter_mut().flat_map(|item| annotate(name, input, item)).collect();
+        }
+    }
     let mut refs = Vec::new();
     let course_id = positive(&input["course_id"]);
     if let Some(items) = output.as_array_mut() {

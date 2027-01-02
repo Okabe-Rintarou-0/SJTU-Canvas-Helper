@@ -55,6 +55,17 @@ pub enum DataRequest {
         #[serde(default)]
         if_absent: bool,
     },
+    // Only callable by the backend. Match and replace while holding the
+    // same storage lock as reset, data clearing, and other proofread saves.
+    #[serde(skip)]
+    CompareAndPut {
+        category: Category,
+        collection: String,
+        key: String,
+        expected: Value,
+        version: u32,
+        value: Value,
+    },
     Delete {
         category: Category,
         collection: String,
@@ -249,18 +260,32 @@ impl Store {
 
     fn overview(&self, account: &str) -> io::Result<Value> {
         let mut categories = Vec::new();
+        let mut history = serde_json::Map::new();
         for category in [Category::Cache, Category::History, Category::State] {
             let path = self
                 .root
                 .join("accounts")
                 .join(hash(account))
                 .join(category.name());
-            let (bytes, files) = usage(&path)?;
+            let (bytes, files) = if matches!(category, Category::History) && path.is_dir() {
+                plain(&path)?;
+                let mut total = (0, 0);
+                for entry in fs::read_dir(&path)? {
+                    let entry = entry?;
+                    let (bytes, files) = usage(&entry.path())?;
+                    total.0 += bytes;
+                    total.1 += files;
+                    history.insert(entry.file_name().to_string_lossy().into_owned(), json!(bytes));
+                }
+                total
+            } else {
+                usage(&path)?
+            };
             categories.push(json!({ "category": category, "bytes": bytes, "files": files }));
         }
         let (total_bytes, _) = usage(&self.root)?;
         Ok(
-            json!({ "directory": display_path(&self.root), "totalBytes": total_bytes, "categories": categories }),
+            json!({ "directory": display_path(&self.root), "totalBytes": total_bytes, "categories": categories, "historyBytes": history }),
         )
     }
 
@@ -311,6 +336,17 @@ impl Store {
                 }
                 records.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
                 Ok(json!(records))
+            }
+            DataRequest::CompareAndPut { category, collection, key, expected, version, value } => {
+                let record = self.execute(account, DataRequest::Get {
+                    category, collection: collection.clone(), key: key.clone(),
+                })?;
+                if record != expected {
+                    return Err(invalid("保存期间记录已变化，请重新读取后再试"));
+                }
+                self.execute(account, DataRequest::Put {
+                    category, collection, key, version, value, if_absent: false,
+                })
             }
             DataRequest::Put {
                 category,
@@ -559,6 +595,23 @@ mod tests {
                 },
             )
             .unwrap()
+    }
+
+    #[test]
+    fn stale_edit_cannot_replace_a_newer_record_or_recreate_a_removed_one() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store();
+        let key = "recording";
+        let replace = |expected| DataRequest::CompareAndPut {
+            category: Category::History, collection: "proofread".into(), key: key.into(),
+            version: 1, value: json!("corrected"), expected,
+        };
+        let old = store.execute("a", replace(Value::Null)).unwrap();
+        assert!(store.execute("a", replace(Value::Null)).is_err());
+        store.execute("a", DataRequest::Delete {
+            category: Category::History, collection: "proofread".into(), key: key.into(),
+        }).unwrap();
+        assert!(store.execute("a", replace(old)).is_err());
     }
 
     #[test]

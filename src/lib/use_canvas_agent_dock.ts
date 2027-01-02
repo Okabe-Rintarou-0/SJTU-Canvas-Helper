@@ -1,3 +1,5 @@
+import { PageSources } from "./page_agent_context";
+import type { ClassClip } from "./class_audio";
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { appMessage } from "./message";
 import { BASE_URL } from "./constants";
@@ -5,7 +7,7 @@ import { SplitDock } from "./split_context";
 import { useCallback, useContext, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { useAccountTransitioning } from "./account_transition";
 import { useReferenceLocation } from "./agent_reference_location";
-import type { AgentReference, PdfExcerptReference } from "./agent_references";
+import { canvasReferenceCourseId, type AgentReference, type PdfExcerptReference } from "./agent_references";
 import { canvasAgentSession, type VideoSummaryChoices, type VideoSummaryDraftOptions } from "./canvas_agent_session";
 import type { VideoSummaryCache } from "./video_summary_cache";
 
@@ -32,6 +34,9 @@ function positionReferenceDragPreview(element: HTMLDivElement, { x, y }: { x: nu
 }
 
 export function useCanvasAgentDock(active = true) {
+  const source = useContext(PageSources)?.self;
+  const opening = useRef(0);
+  useEffect(() => () => { opening.current++; }, []);
   const inAgent = !!useContext(SplitDock)?.inAgent;
   const [open, setOpen] = useState(false);
   const [showList, setShowList] = useState(false);
@@ -175,6 +180,35 @@ export function useCanvasAgentDock(active = true) {
     window.addEventListener("blur", close);
   }
 
+  async function openContext(reference?: AgentReference, clip?: ClassClip) {
+    if (!available || canvasAgentSession.getSnapshot().managingData) return false;
+    const page = source && (source.read() ?? {});
+    const attachment = reference?.kind === "file" || reference?.kind === "pdfExcerpt";
+    const reader = reference?.kind === "file" && page?.references?.find(item =>
+      item.kind === "file" && item.fileId === reference.fileId && !!item.moduleItem === !!reference.moduleItem && item.courseId === reference.courseId);
+    const context = reader && page ? page : reference ? {
+      courseId: canvasReferenceCourseId(reference) ?? page?.courseId,
+      references: [reference, ...(attachment ? page?.references?.filter(item => item.kind === "assignment") ?? [] : [])],
+    } : page;
+    if (!context) {
+      canvasAgentSession.openSidebar();
+      setOpen(true);
+      return true;
+    }
+    if (inAgent || (open && !showList && canvasAgentSession.sidebarIsActive())) {
+      if (reference && !(reader && canvasAgentSession.getSnapshot().pageFollow === "live")) canvasAgentSession.addPageContext(context, clip);
+    } else {
+      const request = ++opening.current;
+      const opened = await canvasAgentSession.openPageContext(context, reader ? "reader" : !!reference, () => request === opening.current, clip);
+      if (!opened) return false;
+    }
+    setSummaryChoices(undefined);
+    setShowList(false);
+    setOpen(true);
+    setComposerFocus(value => value + 1);
+    return true;
+  }
+
   return {
     active: available,
     open: available && open,
@@ -194,49 +228,20 @@ export function useCanvasAgentDock(active = true) {
     },
     // Pointer capture can dispatch a click to the source even after a drop.
     isReferenceDragClick: (element: HTMLElement) => dragOrigin.current === element,
-    show(reference?: AgentReference) {
-      if (!available) return;
-      if (reference) setSummaryChoices(undefined);
-      if (reference && inAgent) {
-        canvasAgentSession.addDraftReference(reference);
-        setShowList(false);
-        setOpen(true);
-        return;
-      }
-      if (reference && !open) {
-        void canvasAgentSession.openReferenceDraft(reference, true).then((opened) => {
-          if (!opened) return;
-          setShowList(false);
-          setOpen(true);
-          setComposerFocus((value) => value + 1);
-        });
-        return;
-      }
-      canvasAgentSession.openSidebar(reference);
-      if (reference) setShowList(false);
-      setOpen(true);
-    },
-    askAboutVideo(reference: Extract<AgentReference, { kind: "video" }>) {
+    show: (reference?: AgentReference) => { void openContext(reference); },
+    askAboutVideo(reference: Extract<AgentReference, { kind: "video" }>, clip?: ClassClip) {
       if (!available || canvasAgentSession.getSnapshot().managingData) return false;
-      setSummaryChoices(undefined);
-      void canvasAgentSession.openSidebarQuestion(reference, inAgent ? "visible" : "matchingCourse").then((destination) => {
-        if (destination === "unavailable") return;
-        setOpen(true);
-        setShowList(destination === "list");
-        if (destination === "composer") setComposerFocus((value) => value + 1);
-      });
+      void openContext(reference, clip);
       return true;
     },
-    async askAboutPdf(reference: PdfExcerptReference) {
-      if (!available) return false;
-      const destination = await canvasAgentSession.openSidebarQuestion(reference, inAgent ? "visible" : open && !showList ? "active" : "draft");
-      if (destination === "unavailable") return false;
+    async askAboutLive(sessionId: string, courseId: number | undefined, label: string, clip?: ClassClip) {
+      if (!available || !await canvasAgentSession.openLiveQuestion(sessionId, courseId, label, clip)) return;
       setSummaryChoices(undefined);
-      setShowList(destination === "list");
+      setShowList(false);
       setOpen(true);
-      if (destination === "composer") setComposerFocus((value) => value + 1);
-      return true;
+      setComposerFocus(value => value + 1);
     },
+    askAboutPdf: (reference: PdfExcerptReference) => openContext(reference),
     showVideoSummaryForRecordings(references: AgentReference[], courseId: number | undefined, options: VideoSummaryDraftOptions) {
       if (!available || canvasAgentSession.getSnapshot().managingData) return;
       void canvasAgentSession.openVideoSummaryForRecordings(references, courseId, options).then((destination) => {
@@ -268,7 +273,7 @@ export function useCanvasAgentDock(active = true) {
         setSummaryChoices(undefined);
         setComposerFocus((value) => value + 1);
       } else {
-        canvasAgentSession.newConversation(undefined, { sidebar: true });
+        canvasAgentSession.newConversation(undefined, { sidebar: true }, source && (source.read() ?? {}));
       }
       setShowList(false);
       setOpen(true);

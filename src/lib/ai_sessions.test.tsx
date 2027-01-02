@@ -8,8 +8,16 @@ import { createDataMock } from "../test/app_data_mock";
 import { conversationReference } from "./agent_references";
 import type { AgentReference } from "./agent_references";
 
-const mocks = vi.hoisted(() => ({ invoke: vi.fn() }));
-vi.mock("@tauri-apps/api/core", () => ({ invoke: (command: string, args: Parameters<typeof dataMock.invoke>[0]) => command === "app_data" ? dataMock.invoke(args) : command === "read_account_info" ? Promise.resolve({ current_account: "Default" }) : mocks.invoke(command, args), Channel: class { onmessage = () => {}; } }));
+const mocks = vi.hoisted(() => ({ invoke: vi.fn(), files: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (command: string, args: Parameters<typeof dataMock.invoke>[0]) => {
+    if (command === "app_data") return dataMock.invoke(args);
+    if (command === "read_account_info") return Promise.resolve({ current_account: "Default" });
+    if (command === "conversation_files") return mocks.files(args);
+    return mocks.invoke(command, args);
+  },
+  Channel: class { onmessage = () => {}; },
+}));
 const dataMock = createDataMock();
 
 function deferred<T>() {
@@ -23,6 +31,209 @@ beforeEach(() => { vi.resetAllMocks(); dataMock.reset(); localStorage.clear(); }
 afterEach(cleanup);
 
 describe("Canvas Agent lifetime", () => {
+  it("isolates course drafts and leaves an existing chat untouched until an explicit question", async () => {
+    const session = new CanvasAgentSession();
+    const file: AgentReference = { id: "doc", kind: "file", fileId: 21, courseId: 10, page: 12, label: "讲义.pdf" };
+    const first = { courseId: 10, references: [file] };
+    await session.openPageContext(first);
+    expect(session.getSnapshot()).toMatchObject({ draftCourseId: 10, draftReferences: [file] });
+    session.update({ input: "原稿" });
+    const second = { courseId: 22, note: "当前文件夹 课堂资料" };
+    await session.openPageContext(second);
+    expect(session.getSnapshot()).toMatchObject({ draftCourseId: 22, input: "", draftReferences: [], pageNote: second.note });
+    session.update({ input: "另一个问题" });
+    await session.openPageContext(first);
+    expect(session.getSnapshot()).toMatchObject({ draftCourseId: 10, input: "原稿", draftReferences: [file], pageNote: undefined });
+    mocks.invoke.mockResolvedValue({ text: "回答", references: [] });
+    await session.send("原稿");
+    const call = mocks.invoke.mock.calls.find(([command]) => command === "canvas_agent_chat")![1];
+    expect(call.messages[0].content).toContain('"page":12');
+    const id = session.getSnapshot().currentId;
+    expect(id).toBeTruthy();
+    await session.openPageContext(first);
+    expect(session.getSnapshot()).toMatchObject({ currentId: id, draftReferences: [] });
+    await session.openPageContext(first, true);
+    expect(session.getSnapshot().draftReferences).toEqual([file]);
+    await session.openPageContext(second);
+    expect(session.getSnapshot()).toMatchObject({ draftCourseId: 22, input: "另一个问题", pageNote: second.note });
+    await session.send("另一个问题");
+    expect(session.getSnapshot().messages[0].content).toContain(second.note);
+    expect(session.getSnapshot().pageNote).toBeUndefined();
+    session.reset();
+  });
+
+  it("captures the playhead on first input and follows again after a successful reply", async () => {
+    const session = new CanvasAgentSession();
+    const recording = { id: "r", kind: "video", label: "课堂录像", scope: { source: "canvas", id: 10 }, recordingKey: "canvas:1" } as const;
+    let timeMs = 1000;
+    const read = () => ({ courseId: 10, references: [{ ...recording, timeMs }] });
+    await session.openPageContext(read());
+    const disconnect = session.connectPage(read);
+    timeMs = 125125;
+    session.update({ input: "这里" });
+    timeMs = 132000;
+    session.update({ input: "这里为什么" });
+    session.refreshPage();
+    expect(session.getSnapshot().draftReferences[0]).toMatchObject({ timeMs: 125125 });
+    mocks.invoke.mockResolvedValue({ text: "回答", references: [] });
+    await session.send("这里为什么");
+    const chat = session.getSnapshot();
+    expect(chat.messages[0].references?.[0]).toMatchObject({ timeMs: 125125 });
+    expect(chat.draftReferences[0]).toMatchObject({ timeMs: 132000 });
+    disconnect();
+    session.connectPage(() => ({ courseId: 11, note: "另一门课" }));
+    session.refreshPage();
+    expect(session.getSnapshot()).toMatchObject({ draftReferences: [], pageNote: undefined });
+    await session.selectConversation(chat.currentId!);
+    session.connectPage(read);
+    session.refreshPage();
+    expect(session.getSnapshot().draftReferences).toHaveLength(0);
+    session.reset();
+  });
+
+  it("follows an empty draft across courses, but respects pins and removals", async () => {
+    const session = new CanvasAgentSession();
+    let courseId = 10;
+    let page = 1;
+    const read = () => ({ courseId, references: [{ id: "doc", kind: "file" as const, fileId: courseId, courseId, page, label: "讲义" }] });
+    await session.openPageContext(read());
+    session.connectPage(read);
+    session.update({ input: "问题" });
+    page = 12;
+    courseId = 11;
+    session.refreshPage();
+    expect(session.getSnapshot()).toMatchObject({ draftCourseId: 10, draftReferences: [{ page: 1 }] });
+    session.update({ input: "" });
+    expect(session.getSnapshot()).toMatchObject({ draftCourseId: 11, draftReferences: [{ page: 12 }] });
+    page = 15;
+    session.pinPage();
+    page = 16;
+    session.refreshPage();
+    expect(session.getSnapshot().draftReferences[0]).toMatchObject({ page: 15 });
+    session.removeDraftReference("doc");
+    session.update({ input: "新问题" });
+    session.update({ input: "" });
+    session.refreshPage();
+    expect(session.getSnapshot().draftReferences).toHaveLength(0);
+    session.reset();
+  });
+
+  it("honors an explicitly unbound draft when a page supplies a course", async () => {
+    const session = new CanvasAgentSession();
+    await session.loadHistory();
+    session.setDraftCourse(null);
+    await session.openPageContext({ courseId: 10 });
+    expect(session.getSnapshot().draftCourseId).toBeNull();
+    session.reset();
+  });
+
+  it("keeps per-reply workspace paths without saving file contents or attaching them to later requests", async () => {
+    const session = new CanvasAgentSession();
+    await session.loadHistory();
+    const file = { name: "a.md", revision: "before", sample: "private text", directory: false };
+    const edited = { ...file, revision: "after" };
+    const created = { ...file, name: "week/a.md" };
+    mocks.files.mockResolvedValueOnce([file]).mockResolvedValue([edited, created]);
+    mocks.invoke.mockResolvedValue({ text: "完成", references: [] });
+    await session.send("整理笔记");
+    await session.send("继续");
+    const messages = session.getSnapshot().messages;
+    expect(messages[1].workspaceChanges).toEqual([
+      { kind: "修改", name: "a.md" }, { kind: "新增", name: "week/a.md" },
+    ]);
+    expect(messages[3].workspaceChanges).toBeUndefined();
+    expect(JSON.stringify(mocks.invoke.mock.calls)).not.toMatch(/private text|week\/a.md/);
+  });
+
+  it("runs queued messages on their source session and branches only through the chosen reply", async () => {
+    const session = new CanvasAgentSession();
+    await session.loadHistory();
+    const first = deferred<{ text: string; references: [] }>();
+    mocks.invoke.mockResolvedValue({ text: "第二答", references: [] }).mockReturnValueOnce(first.promise);
+    const turn = session.send("第一问");
+    const id = session.getSnapshot().currentId!;
+    session.update({ input: "第二问" });
+    session.enqueue();
+    session.newConversation();
+    session.update({ input: "独立草稿" });
+    expect(session.getSnapshot().jobs[0]).toMatchObject({ id, queued: 1 });
+    first.resolve({ text: "第一答", references: [] });
+    await turn;
+    await vi.waitFor(() => expect(session.getSnapshot().jobs).toHaveLength(0));
+    expect(session.getSnapshot().input).toBe("独立草稿");
+    await session.selectConversation(id);
+    expect(session.getSnapshot().messages.map(m => m.content)).toEqual(["第一问", "第一答", "第二问", "第二答"]);
+    const through = session.getSnapshot().messages[1].id;
+    session.branch(through, false);
+    expect(session.getSnapshot().draftReferences[0]).toMatchObject({ conversationId: id, throughMessageId: through });
+    await session.send("换个思路");
+    expect(mocks.invoke.mock.calls[mocks.invoke.mock.calls.length - 1][1].historyAccess).toEqual(expect.objectContaining({
+      references: [expect.objectContaining({ throughMessageId: through })],
+    }));
+  });
+
+  it("holds queued follow-ups on error and clears the waiting indicator", async () => {
+    const session = new CanvasAgentSession();
+    await session.loadHistory();
+    const first = deferred<never>();
+    mocks.invoke.mockReturnValue(first.promise);
+    const turn = session.send("运行");
+    await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledOnce());
+    mocks.invoke.mock.calls[0][1].onEvent.onmessage({ type: "interaction", id: "approval", approval: true });
+    expect(session.getSnapshot().jobs[0].waiting).toBe("等待授权");
+    session.update({ input: "继续" });
+    session.enqueue();
+    first.reject(new Error("断线"));
+    await turn;
+    expect(session.getSnapshot()).toMatchObject({ input: "继续", jobs: [], queue: [] });
+    expect(mocks.invoke).toHaveBeenCalledOnce();
+  });
+
+  it("binds external corrections to the selected recording, including follow-up messages", async () => {
+    const session = new CanvasAgentSession();
+    await session.loadHistory();
+    session.update({ input: "无关草稿" });
+    mocks.invoke.mockImplementation(async command => {
+      if (command === "start_external_agent") return "test";
+      if (command === "prepare_external_agent") return { nativeSessionId: "test", models: [], efforts: [] };
+      if (command === "prompt_external_agent") return { text: "已处理", references: [], activities: [], stopped: false };
+    });
+    const ref = { kind: "video", id: "v", label: "第一讲", recordingKey: "canvas:1", scope: { source: "canvas", id: 42 } } as const;
+    const id = await session.proofreadWithAgent("codex", ref, "精校", "Default");
+    await vi.waitFor(() => expect(session.getSnapshot().jobs).toHaveLength(0));
+    expect(session.getSnapshot().input).toBe("无关草稿");
+    await session.selectConversation(id);
+    await session.send("请核对术语");
+    const prompts = mocks.invoke.mock.calls.filter(([name]) => name === "prompt_external_agent");
+    expect(prompts).toHaveLength(2);
+    for (const [, args] of prompts) {
+      expect(args.proofreadTarget).toMatchObject({ scope: ref.scope, recordingKey: ref.recordingKey });
+      expect(args.workspace.workspaceCourseId).toBe(42);
+    }
+  });
+
+  it("retains archived conversations across reloads until a new turn is sent", async () => {
+    const session = new CanvasAgentSession();
+    await session.loadHistory();
+    mocks.invoke.mockResolvedValue({ text: "回答", references: [] });
+    await session.send("第一问");
+    const original = session.getSnapshot().conversations[0];
+    expect(await session.setArchived(original.id, true)).toBe(true);
+    const reopened = new CanvasAgentSession();
+    await reopened.loadHistory();
+    await reopened.selectConversation(original.id, { sidebar: true });
+    await reopened.markRead(original.id);
+    await reopened.send(" ");
+    expect(reopened.getSnapshot().conversations[0]).toMatchObject({
+      archived: true, updatedAt: original.updatedAt, messages: original.messages,
+    });
+    await reopened.send("继续");
+    const restored = new CanvasAgentSession();
+    await restored.loadHistory();
+    expect(restored.getSnapshot().conversations).toMatchObject([{ id: original.id, archived: false }]);
+    expect(restored.getSnapshot().conversations[0].messages.map(m => m.content)).toEqual(["第一问", "回答", "继续", "回答"]);
+  });
+
   it("keeps proofreading in the background and restores the recording for follow-ups", async () => {
     const session = new CanvasAgentSession();
     await session.loadHistory();
@@ -35,6 +246,7 @@ describe("Canvas Agent lifetime", () => {
     task.event({ type: "status", text: "正在分析字幕" });
     task.event({ type: "tool", tool: { ...tool, status: "running" } });
     expect(session.getSnapshot()).toMatchObject({ runningIds: ["turn"], input: "待发送的草稿" });
+    expect(await session.setArchived("turn", true)).toBe(false);
     await session.selectConversation("turn", { sidebar: true });
     expect(session.getSnapshot()).toMatchObject({ loading: true, canStop: true });
     expect(session.getSnapshot().messages[1].activities).toMatchObject([{ kind: "tool", status: "running" }]);
@@ -339,6 +551,36 @@ describe("Canvas Agent lifetime", () => {
     expect(session.getSnapshot().messages[1].conversationUpdate).toBeUndefined();
   });
 
+  it("switches a preconnected CLI to the selected course at first send and resumes its original project after reclassification", async () => {
+    const session = new CanvasAgentSession();
+    mocks.invoke.mockImplementation(async (command, args) => {
+      if (command === "start_external_agent") return args.workspaceCourseId ? "course" : "draft";
+      if (command === "prepare_external_agent") return {
+        nativeSessionId: "ses_" + args.id, terminalCommand: "", models: [], model: null, efforts: [], effort: null,
+      };
+      if (command === "prompt_external_agent") return {
+        text: "回答", references: [], activities: [], stopped: false, sessionEnded: false,
+      };
+    });
+    await session.loadHistory();
+    session.newConversation("opencode");
+    const preparing = session.prepare();
+    session.setDraftCourse(42);
+    await Promise.all([preparing, session.send("问题")]);
+    const id = session.getSnapshot().currentId!;
+    expect(mocks.invoke).toHaveBeenCalledWith("close_external_agent", { id: "draft" });
+    expect(mocks.invoke).toHaveBeenCalledWith("prompt_external_agent", expect.objectContaining({
+      id: "course", workspace: expect.objectContaining({ conversationId: id, workspaceCourseId: 42 }),
+    }));
+    await session.setConversationCourse(id, 73);
+    const reopened = new CanvasAgentSession();
+    await reopened.loadHistory();
+    await reopened.selectConversation(id);
+    expect(mocks.invoke).toHaveBeenCalledWith("start_external_agent", {
+      provider: "opencode", nativeSessionId: "ses_course", conversationId: id, workspaceCourseId: 42,
+    });
+  });
+
   it("keeps errors after leaving and ignores old-account results", async () => {
     const session = new CanvasAgentSession();
     const failed = deferred<string>(); mocks.invoke.mockReturnValue(failed.promise);
@@ -390,12 +632,32 @@ describe("Canvas Agent lifetime", () => {
     expect(session.getSnapshot().messages[1]).toEqual(failed);
   });
 
+  it("recovers omitted native activity only for matching turns and preserves local details on replay", async () => {
+    const { mergeNativeHistory } = await import("./native_agent_history");
+    const local = [
+      { id: "u", role: "user" as const, content: "question", createdAt: "2026-12-27", nativeTurnId: "t" },
+      { id: "a", role: "assistant" as const, content: "local reply", createdAt: "2026-12-27",
+        activities: [{ kind: "reasoning" as const, id: "r", text: "summary" }] },
+    ];
+    const turn = { id: "t", prompt: "question", reply: "native reply", activities: [
+      { kind: "subagent" as const, id: "child", sessionId: "s", label: "verify", agent: "Codex",
+        parentId: null, status: "completed" as const, output: "", reasoning: "", tools: [] },
+      { kind: "tool" as const, id: "codex-refusal-c", label: "读取课程列表", name: "list_courses",
+        status: "failed" as const, input: {}, durationMs: null, resultCount: null, failure: "blocked" },
+    ] };
+    expect(mergeNativeHistory(local, [{ ...turn, id: "other" }]).messages).toBe(local);
+    const merged = mergeNativeHistory(local, [turn]).messages;
+    expect(merged[1].content).toBe("local reply");
+    expect(merged[1].activities?.map(a => a.id)).toEqual(["r", "child", "codex-refusal-c"]);
+    expect(mergeNativeHistory(merged, [turn]).messages[1]).toBe(merged[1]);
+  });
+
   it("sends a prompt submitted while reopening a native session", async () => {
     const session = new CanvasAgentSession();
     const id = "restoring-session";
     await dataMock.invoke({ account: "Default", request: {
       op: "put", category: "history", collection: "canvas-agent", key: id, version: 1,
-      value: { id, title: "已有会话", provider: "opencode", nativeSessionId: "ses_restore", updatedAt: "2026-11-20", messages: [
+      value: { id, title: "已有会话", provider: "opencode", courseId: 42, nativeSessionId: "ses_restore", updatedAt: "2026-11-20", messages: [
         { id: "first-question", role: "user", content: "上一轮提问", createdAt: "2026-11-20" },
         { id: "first-reply", role: "assistant", content: "上一轮回复", createdAt: "2026-11-20" },
       ] },
@@ -411,7 +673,7 @@ describe("Canvas Agent lifetime", () => {
       if (command === "prepare_external_agent") {
         await connecting.promise;
         return {
-          nativeSessionId: "ses_restore", terminalCommand: "", models: [], model: null, efforts: [], effort: null,
+          nativeSessionId: "ses_restore", nativeWorkspace: "classicOpenCode", terminalCommand: "", models: [], model: null, efforts: [], effort: null,
           history: [...nativeHistory],
         };
       }
@@ -432,7 +694,15 @@ describe("Canvas Agent lifetime", () => {
     expect(session.getSnapshot().conversations[0].messages.map(({ content }) => content)).toEqual(expected);
     await session.refreshNativeHistory();
     expect(session.getSnapshot().messages.map(({ content }) => content)).toEqual(expected);
+    expect(mocks.invoke).toHaveBeenCalledWith("prompt_external_agent", expect.objectContaining({
+      workspace: expect.objectContaining({ workspaceCourseId: 42 }),
+    }));
     expect(session.getSnapshot().messages[0].id).toBe("first-question");
+    const reopened = new CanvasAgentSession();
+    await reopened.loadHistory();
+    expect(reopened.getSnapshot().conversations[0]).toMatchObject({
+      id, nativeSessionId: "ses_restore", nativeWorkspace: "classicOpenCode",
+    });
   });
 
   it("uses a single course in the first reply's sources when the model omits its binding proposal", async () => {

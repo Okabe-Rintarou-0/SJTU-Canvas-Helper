@@ -8,6 +8,9 @@ export const EXTERNAL_AGENT_NAMES = {
   dsh: "DeepSeek Harness",
 } as const;
 
+// Opaque, backend-selected locations. Never persist or accept arbitrary CLI paths.
+export type NativeWorkspace = "project" | "classic" | "classicOpenCode";
+
 export type ExternalAgentProvider = keyof typeof EXTERNAL_AGENT_NAMES;
 export const externalAgentProviders = Object.keys(EXTERNAL_AGENT_NAMES) as ExternalAgentProvider[];
 

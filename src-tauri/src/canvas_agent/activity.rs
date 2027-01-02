@@ -7,7 +7,9 @@ use serde_json::{Map, Value};
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ToolActivity {
     pub(crate) id: String,
-    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) detail: Option<String>,
+    pub(crate) name: String,
     pub(crate) label: &'static str,
     pub(crate) status: ToolStatus,
     input: Map<String, Value>,
@@ -32,6 +34,11 @@ impl ToolActivity {
     pub(crate) fn start(name: &str, arguments: Option<&Map<String, Value>>) -> Self {
         let mut input = Map::new();
         if let Some(arguments) = arguments {
+            if name == "workspace_files" && arguments.get("action").and_then(Value::as_str) == Some("write") {
+                if let Some(path) = arguments.get("name").and_then(Value::as_str).filter(|p| p.len() <= 4096) {
+                    input.insert("workspace_path".to_owned(), Value::from(path));
+                }
+            }
             for key in ["course_id", "assignment_id", "file_id", "folder_id", "topic_id", "teaching_class_id"] {
                 if let Some(value) = arguments.get(key).and_then(Value::as_i64) {
                     input.insert(key.to_owned(), Value::from(value));
@@ -51,7 +58,18 @@ impl ToolActivity {
             }
         }
         let label = match name {
+            "native_command" => "执行命令",
+            "native_search" => "搜索文件",
+            "native_web_search" => "搜索网页",
+            "native_read" => "读取本地文件",
+            "native_edit" => "编辑本地文件",
+            "workspace_files" => match arguments.and_then(|a| a.get("action")).and_then(Value::as_str) {
+                Some("write") => "生成工作区文件",
+                Some("read") => "读取工作区文件",
+                _ => "查看工作区文件",
+            },
             "list_courses" => "读取课程列表",
+            "propose_learning_view" => "准备学习资料入口",
             "propose_conversation_update" => "准备会话信息",
             super::presentation::RECORDING_TOPICS_TOOL => "生成课堂主题",
             super::conversation_history::NAME => "读取引用会话",
@@ -60,10 +78,16 @@ impl ToolActivity {
             "list_course_videos" => "列出课堂录像",
             "get_course_video_subtitles" => "读取课堂录像字幕",
             crate::app::video_library::revision::NAME => "重新精校字幕",
+            crate::app::video_library::revision::external::READ => "读取待精校字幕",
+            crate::app::video_library::revision::external::APPLY => "确认并保存精校字幕",
             "read_slides" => "查阅本节幻灯片",
             "list_handouts" => "查找本课讲义",
             "read_handout" => "核对讲义术语",
             "get_course_video_ocr" => "读取课堂录像 OCR",
+            "list_course_live_sessions" => "查询课程直播",
+            "get_live_context" => "查看直播现场",
+            "read_live_audio" => "听取直播片段",
+            "read_live_frame" => "查看直播画面",
             "get_course_video_timeline" => "读取课堂字幕与 OCR 时间线",
             "transcribe_course_video" => "发起课堂录像转录",
             "get_me" => "读取个人资料",
@@ -88,6 +112,7 @@ impl ToolActivity {
         };
         Self {
             id: uuid::Uuid::new_v4().to_string(),
+            detail: None,
             name: name.to_owned(),
             label,
             status: ToolStatus::Running,

@@ -24,12 +24,13 @@ pub(crate) struct Interactions {
     events: Channel<Event>,
     cancelled: CancellationToken,
     slots: Arc<Semaphore>,
+    pub(crate) live: Option<Arc<crate::mcp::live::Snapshot>>,
 }
 
 pub(crate) const TOOL_NAME: &str = "ask_user";
 pub(crate) fn definition() -> rmcp::model::Tool {
     let schema = json!({"type":"object", "properties":{"message":{"type":"string"}, "requestedSchema":{"type":"object"}}, "required":["message","requestedSchema"]});
-    rmcp::model::Tool::new(TOOL_NAME, "Ask the user a structured follow-up question and wait for their response. Use only for non-sensitive task preferences, never for credentials or authorization. Prefer native elicitation if supported. If a question times out, do not reissue the same clarification as an interactive question in the current turn. Supports flat JSON Schema forms with strings, booleans, numbers, integers and single- or multi-select string enums.", schema.as_object().unwrap().clone())
+    rmcp::model::Tool::new(TOOL_NAME, "Ask the user a structured follow-up question and wait for their response. Use only for non-sensitive task preferences, never for credentials or authorization. For missing captions call transcribe_course_video directly; its own approval dialog is required. Prefer native elicitation if supported. If a question times out, do not reissue the same clarification as an interactive question in the current turn. Supports flat JSON Schema forms with strings, booleans, numbers, integers and single- or multi-select string enums.", schema.as_object().unwrap().clone())
 }
 
 struct RequestGuard {
@@ -258,7 +259,12 @@ impl Interactions {
             events,
             cancelled,
             slots: Arc::new(Semaphore::new(4)),
+            live: None,
         }
+    }
+    pub(crate) fn with_live(mut self, live: Option<crate::mcp::live::Snapshot>) -> Self {
+        self.live = live.map(Arc::new);
+        self
     }
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancelled.is_cancelled()
@@ -272,6 +278,21 @@ impl Interactions {
         {
             return Err("Unsupported question schema".into());
         }
+        // An answer to a model-written form is never permission to send audio.
+        // Redirect redundant consent questions to the scoped approval flow.
+        let question = message.to_lowercase();
+        let transcription = ["转写", "转录", "transcrib", "transcription"]
+            .iter()
+            .any(|word| question.contains(word));
+        let permission = [
+            "是否授权", "是否允许", "是否同意", "请求授权", "授权转写", "授权转录",
+            "permission to", "authorize", "consent to", "may i upload",
+        ]
+        .iter()
+        .any(|word| question.contains(word));
+        if transcription && permission {
+            return Err("No permission was requested or granted. Call transcribe_course_video once with additional_recording_keys for other recordings in the same course. The app asks for consent before upload. Do not ask again via ask_user.".into());
+        }
         self.request(message, schema, false).await
     }
 
@@ -281,6 +302,18 @@ impl Interactions {
             return Err("Authorization request interrupted".into());
         }
         Ok(result)
+    }
+
+    // Permission prompts originate at a provider's RPC boundary, never
+    // from model-supplied ask_user schemas. Validate the selected option again.
+    pub(crate) async fn approve_native(&self, message: &str, choices: Value) -> Result<Value, String> {
+        let schema = json!({"type":"object","properties":{
+            "decision":{"type":"string","title":"授权范围","oneOf":choices}
+        },"required":["decision"],"additionalProperties":false});
+        if !supported_schema(&schema) || !crate::diagnostics::safe_approval(message) {
+            return Err("无法安全展示权限请求".into());
+        }
+        self.request(message, schema, true).await
     }
 
     async fn request(&self, message: &str, schema: Value, approval: bool) -> Result<Value, String> {

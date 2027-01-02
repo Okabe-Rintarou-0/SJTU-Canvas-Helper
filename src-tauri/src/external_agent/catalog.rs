@@ -26,8 +26,170 @@ pub(crate) enum OptionKind {
     Effort,
 }
 
+#[derive(Clone, Serialize)]
+pub(super) struct ConfigOption {
+    pub(super) id: String,
+    label: String,
+    value: String,
+    choices: Vec<Choice>,
+    #[serde(skip)]
+    boolean: bool,
+    #[serde(skip)]
+    mode: bool,
+    #[serde(skip)]
+    legacy: bool,
+}
+
+impl ConfigOption {
+    pub(super) fn selection(&self, value: &str) -> Option<(bool, Value)> {
+        self.choices
+            .iter()
+            .any(|choice| choice.value == value)
+            .then(|| {
+                (
+                    self.legacy,
+                    if self.boolean {
+                        Value::Bool(value == "true")
+                    } else {
+                        Value::String(value.to_owned())
+                    },
+                )
+            })
+    }
+
+    fn acp(option: &Value) -> Option<Self> {
+        let id = option["id"].as_str()?;
+        let category = option["category"].as_str().unwrap_or(id);
+        let label = option["name"].as_str().unwrap_or(id);
+        let boolean = option["type"] == "boolean";
+        let mode = matches!(category, "mode" | "agent" | "session_mode");
+        // Unknown options can change a CLI's trust or execution policy. Limit
+        // discovery to model tuning and known interactive working modes.
+        if !mode && category != "model_config" {
+            return None;
+        }
+        if [
+            "permission",
+            "sandbox",
+            "approval",
+            "bypass",
+            "unsafe",
+            "trust",
+            "yolo",
+            "network",
+            "权限",
+            "沙箱",
+        ]
+        .iter()
+        .any(|key| format!("{id} {label}").to_lowercase().contains(key))
+        {
+            return None;
+        }
+        let (value, choices) = if boolean && !mode {
+            (
+                option["currentValue"].as_bool()?.to_string(),
+                vec![
+                    Choice {
+                        value: "false".into(),
+                        label: "关闭".into(),
+                        group: None,
+                    },
+                    Choice {
+                        value: "true".into(),
+                        label: "开启".into(),
+                        group: None,
+                    },
+                ],
+            )
+        } else if option["type"] == "select" {
+            (
+                option["currentValue"].as_str()?.to_owned(),
+                acp_choices(&option["options"], OptionKind::Effort, None),
+            )
+        } else {
+            return None;
+        };
+        Self {
+            id: id.into(),
+            label: label.into(),
+            value,
+            choices,
+            boolean,
+            mode,
+            legacy: false,
+        }
+        .checked()
+    }
+
+    fn checked(mut self) -> Option<Self> {
+        self.choices.retain(|choice| {
+            if self.mode {
+                return matches!(
+                    choice.value.to_ascii_lowercase().as_str(),
+                    "default"
+                        | "normal"
+                        | "plan"
+                        | "build"
+                        | "ask"
+                        | "agent"
+                        | "chat"
+                        | "code"
+                        | "architect"
+                        | "read-only"
+                        | "readonly"
+                );
+            }
+            let v = format!("{} {}", choice.value, choice.label).to_lowercase();
+            ![
+                "danger",
+                "bypass",
+                "yolo",
+                "skippermissions",
+                "unrestricted",
+                "full-access",
+                "allowall",
+                "无限制",
+                "绕过",
+            ]
+            .iter()
+            .any(|k| v.contains(k))
+        });
+        (self.choices.len() > 1 && self.choices.iter().any(|choice| choice.value == self.value))
+            .then_some(self)
+    }
+
+    fn legacy(modes: &Value) -> Option<Self> {
+        let choices = modes["availableModes"]
+            .as_array()?
+            .iter()
+            .filter_map(|entry| {
+                let id = entry["id"].as_str()?;
+                Some(Choice {
+                    value: id.into(),
+                    label: entry["name"].as_str().unwrap_or(id).into(),
+                    group: None,
+                })
+            })
+            .collect();
+        Self {
+            id: "mode".into(),
+            label: "模式".into(),
+            value: modes["currentModeId"].as_str()?.into(),
+            choices,
+            boolean: false,
+            mode: true,
+            legacy: true,
+        }
+        .checked()
+    }
+}
+
 #[derive(Clone, Default, Serialize)]
 pub(super) struct Catalog {
+    #[serde(rename = "configOptions")]
+    pub(super) config_options: Vec<ConfigOption>,
+    #[serde(skip)]
+    codex_images: HashMap<String, bool>,
     models: Vec<Choice>,
     efforts: Vec<Choice>,
     pub(super) model: Option<String>,
@@ -41,7 +203,23 @@ pub(super) struct Catalog {
 }
 
 impl Catalog {
+    pub(super) fn model_images(&self) -> Option<bool> {
+        self.codex_images.get(self.model.as_ref()?).copied()
+    }
+
+    pub(super) fn mode_selected(&mut self, mode: &str) {
+        for option in self.config_options.iter_mut().filter(|option| option.mode) {
+            if option.selection(mode).is_some() {
+                option.value = mode.to_owned();
+            }
+        }
+    }
+
     pub(super) fn read_acp(&mut self, response: &Value) {
+        if let Some(legacy) = ConfigOption::legacy(&response["modes"]) {
+            self.config_options.retain(|option| !option.legacy);
+            self.config_options.push(legacy);
+        }
         let Some(options) = response["configOptions"].as_array() else {
             if self.acp_model_id.is_none() {
                 self.read_acp_models(&response["models"]);
@@ -81,6 +259,20 @@ impl Catalog {
             (self.models, self.model, self.acp_model_id) = model;
         }
         (self.efforts, self.effort, self.acp_effort_id) = read(OptionKind::Effort);
+        let has_mode = options
+            .iter()
+            .any(|option| option["category"] == "mode" || option["id"] == "mode");
+        self.config_options
+            .retain(|option| option.legacy && !has_mode);
+        self.config_options.extend(
+            options
+                .iter()
+                .filter_map(ConfigOption::acp)
+                .filter(|option| {
+                    self.acp_model_id.as_ref() != Some(&option.id)
+                        && self.acp_effort_id.as_ref() != Some(&option.id)
+                }),
+        );
         if self.acp_model_id.is_none() {
             self.read_acp_models(&response["models"]);
         }
@@ -115,9 +307,15 @@ impl Catalog {
             let Some(model) = item["model"].as_str().or_else(|| item["id"].as_str()) else {
                 continue;
             };
-            if model.trim().is_empty() || (item["hidden"] == true && current != Some(model))
-                || self.codex_efforts.contains_key(model) {
+            if model.trim().is_empty()
+                || (item["hidden"] == true && current != Some(model))
+                || self.codex_efforts.contains_key(model)
+            {
                 continue;
+            }
+            if let Some(modalities) = item["inputModalities"].as_array() {
+                self.codex_images
+                    .insert(model.into(), modalities.iter().any(|v| v == "image"));
             }
             self.models.push(Choice {
                 value: model.to_owned(),
@@ -153,15 +351,24 @@ impl Catalog {
             // A custom provider may omit the active thread model from every page.
             // Keep this server-confirmed ID selectable after the user switches away.
             if !self.contains(OptionKind::Model, model) {
-                self.models.insert(0, Choice {
-                    value: model.to_owned(),
-                    label: model.to_owned(),
-                    group: None,
-                });
-                let choices = effort.into_iter().map(|value| Choice {
-                    value: value.to_owned(), label: value.to_owned(), group: None,
-                }).collect();
-                self.codex_efforts.insert(model.to_owned(), (choices, effort.map(str::to_owned)));
+                self.models.insert(
+                    0,
+                    Choice {
+                        value: model.to_owned(),
+                        label: model.to_owned(),
+                        group: None,
+                    },
+                );
+                let choices = effort
+                    .into_iter()
+                    .map(|value| Choice {
+                        value: value.to_owned(),
+                        label: value.to_owned(),
+                        group: None,
+                    })
+                    .collect();
+                self.codex_efforts
+                    .insert(model.to_owned(), (choices, effort.map(str::to_owned)));
             }
             self.model = Some(model.to_owned());
         }
@@ -227,6 +434,29 @@ fn acp_choices(options: &Value, kind: OptionKind, group: Option<&ChoiceGroup>) -
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn native_config_never_accepts_hidden_permission_overrides() {
+        let mut catalog = Catalog::default();
+        catalog.read_acp(&json!({"configOptions":[
+            {"category":"mode","id":"mode","type":"select","currentValue":"default",
+                "options":[{"value":"default"},{"value":"plan"},{"value":"bypassPermissions"}]},
+            {"category":"model_config","id":"disable_sandbox","type":"boolean","currentValue":false},
+            {"category":"model_config","id":"thinking","type":"boolean","currentValue":true}
+        ]}));
+        assert_eq!(catalog.config_options.len(), 2);
+        assert!(catalog.config_options[0]
+            .selection("bypassPermissions")
+            .is_none());
+        assert_eq!(
+            catalog.config_options[0].selection("plan"),
+            Some((false, json!("plan")))
+        );
+        assert_eq!(
+            catalog.config_options[1].selection("false"),
+            Some((false, json!(false)))
+        );
+    }
 
     #[test]
     fn codex_keeps_the_active_model_when_catalogs_are_partial() {
@@ -295,9 +525,12 @@ mod tests {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AgentDetails {
+    pub(super) native_workspace: super::Home,
+    #[serde(flatten)]
+    pub(super) features: super::native::Features,
     pub(super) native_session_id: String,
     pub(super) terminal_command: String,
     #[serde(flatten)]

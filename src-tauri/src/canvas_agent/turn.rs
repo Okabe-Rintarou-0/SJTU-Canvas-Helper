@@ -53,7 +53,7 @@ pub(crate) async fn task(
     execute(
         snapshot,
         &system,
-        prompt,
+        Message::user(prompt),
         capabilities.tools.into_iter().map(|tool| Box::new(TrackedTool {
             tool,
             events: capabilities.events.clone(),
@@ -70,7 +70,7 @@ pub(crate) async fn task(
 pub(super) async fn execute(
     snapshot: &LlmSnapshot,
     instructions: &str,
-    prompt: &str,
+    prompt: Message,
     tools: Vec<Box<dyn ToolDyn>>,
     sink: Sink<'_>,
 ) -> Result<Reply> {
@@ -230,7 +230,7 @@ mod tests {
         execute(
             &snapshot,
             "chat",
-            "follow-up",
+            Message::user("follow-up"),
             vec![],
             Sink::Conversation {
                 events: &events,

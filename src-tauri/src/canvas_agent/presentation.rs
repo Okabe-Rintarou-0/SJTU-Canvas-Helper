@@ -14,9 +14,11 @@ use serde_json::{json, Value};
 
 pub(crate) const METADATA_TOOL: &str = "propose_conversation_update";
 pub(crate) const RECORDING_TOPICS_TOOL: &str = "propose_recording_topics";
+pub(crate) const VIEW_TOOL: &str = "propose_learning_view";
 const INVALID: &str = "Invalid app presentation tool arguments.";
 
 pub(crate) const INSTRUCTIONS: &str = concat!(
+    "Use propose_learning_view for explicit requests to open an attached or discovered resource, compare resources or show a calendar date. The user chooses whether to open it. ",
     "When a diagram clarifies the answer, use a standard fenced Markdown code block tagged mermaid. ",
     "Keep diagrams compact and omit frontmatter, configuration directives, links, images, and click actions. ",
     "For later messages, use propose_conversation_update only if the latest user message directly asks ",
@@ -95,10 +97,14 @@ pub(crate) struct TurnArtifacts {
     update: Option<ConversationUpdate>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     recording_topics: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    views: Vec<LearningView>,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct TurnTools {
+    pub(crate) subtitles: Option<Arc<crate::app::video_library::revision::external::Editor>>,
+    pub(crate) workspace: Option<crate::conversation_files::Workspace>,
     artifacts: Arc<Mutex<TurnArtifacts>>,
     recording_keys: Arc<HashSet<String>>,
 }
@@ -114,6 +120,31 @@ struct RecordingTopicsArgs {
 struct RecordingTopic {
     recording_key: String,
     topic: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LearningView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ref_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    time_ms: Option<u32>,
+}
+
+pub(crate) fn view_definition() -> Tool {
+    let schema = json!({"type":"object","additionalProperties":false,"properties":{
+        "date":{"type":"string","description":"Calendar day YYYY-MM-DD, instead of refId"},
+        "refId":{"type":"string","description":"Exact ref_id from a Canvas attachment or tool"},
+        "page":{"type":"integer","minimum":1,"description":"Optional document page"},
+        "timeMs":{"type":"integer","minimum":0,"description":"Optional video timestamp in milliseconds"}
+    }});
+    Tool::new(VIEW_TOOL,
+        "Offer a local navigation button for a Canvas resource or calendar date. For a comparison, propose two different pages in order. This never opens a URL or navigates automatically.",
+        schema.as_object().expect("tool schema").clone())
 }
 
 pub(crate) fn recording_topics_definition() -> Tool {
@@ -162,6 +193,22 @@ impl TurnTools {
             }
         }
         turn
+    }
+
+    pub(crate) fn propose_view(&self, args: &str) -> Result<&'static str, &'static str> {
+        if args.len() > 1024 { return Err(INVALID); }
+        let view: LearningView = serde_json::from_str(args).map_err(|_| INVALID)?;
+        match (&view.date, &view.ref_id, view.page, view.time_ms) {
+            (Some(date), None, None, None) if date.len() == 10
+                && chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok() => {}
+            (None, Some(id), page, time) if !id.is_empty() && id.len() <= 256
+                && page != Some(0) && (page.is_none() || time.is_none()) => {}
+            _ => return Err(INVALID),
+        }
+        let mut artifacts = self.artifacts.lock().expect("presentation state");
+        if artifacts.views.len() >= 2 { return Err("At most two destinations per reply."); }
+        artifacts.views.push(view);
+        Ok("Proposal received. The app will only show known references.")
     }
 
     pub(crate) fn propose_recording_topics(
@@ -244,7 +291,8 @@ impl TurnTools {
     }
 
     pub(super) fn built_in_tools(&self) -> impl Iterator<Item = Box<dyn ToolDyn>> + '_ {
-        std::iter::once(definition())
+        [definition(), view_definition()].into_iter()
+            .chain(self.workspace.as_ref().map(|_| crate::conversation_files::definition()))
             .chain((!self.recording_keys.is_empty()).then(recording_topics_definition))
             .map(|schema| {
                 Box::new(PresentationTool {
@@ -282,7 +330,14 @@ impl ToolDyn for PresentationTool {
 
     fn call(&self, args: String) -> WasmBoxedFuture<'_, Result<String, ToolError>> {
         Box::pin(async move {
-            let result = if self.schema.name == RECORDING_TOPICS_TOOL {
+            if self.schema.name == crate::conversation_files::NAME {
+                let args = serde_json::from_str(&args).map_err(|e| ToolError::ToolCallError(Box::new(e)))?;
+                return self.turn.workspace.as_ref().expect("registered workspace").call(args).await
+                    .map_err(|e| ToolError::ToolCallError(Box::new(std::io::Error::other(e))));
+            }
+            let result = if self.schema.name == VIEW_TOOL {
+                self.turn.propose_view(&args)
+            } else if self.schema.name == RECORDING_TOPICS_TOOL {
                 self.turn.propose_recording_topics(&args)
             } else {
                 self.turn.call(&args).await
