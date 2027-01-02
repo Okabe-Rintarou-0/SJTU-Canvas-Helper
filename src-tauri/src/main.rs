@@ -33,6 +33,44 @@ mod preview;
 mod conversation_files;
 mod utils;
 
+// On Windows tao 0.34 limits a maximized frameless client to the work area
+// even in fullscreen. Keep the maximized placement (no restore animation),
+// but let WebView2 cover the entire window while tao removes the frame.
+#[cfg(windows)]
+fn install_fullscreen_fix(handle: *mut std::ffi::c_void) {
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        UI::{
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::{
+                GetWindowLongW, GWL_STYLE, WM_NCCALCSIZE, WM_NCDESTROY, WS_MAXIMIZE,
+                WS_OVERLAPPEDWINDOW,
+            },
+        },
+    };
+
+    unsafe extern "system" fn frame(
+        hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id: usize, _: usize,
+    ) -> LRESULT {
+        if msg == WM_NCCALCSIZE && wp.0 != 0 {
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            // A normal maximized window keeps WS_SYSMENU and the resize frame.
+            if style & WS_MAXIMIZE.0 != 0 && style & WS_OVERLAPPEDWINDOW.0 == 0 {
+                return LRESULT(0);
+            }
+        }
+        if msg == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(hwnd, Some(frame), id);
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+
+    // Tauri's setup hook runs on the owning UI thread. No borrowed callback data.
+    if !unsafe { SetWindowSubclass(HWND(handle), Some(frame), 1, 0) }.as_bool() {
+        tracing::warn!("Could not install fullscreen client area fix");
+    }
+}
+
 #[macro_use]
 extern crate lazy_static;
 
@@ -1745,6 +1783,13 @@ async fn main() -> Result<()> {
         }
     }
     tauri::Builder::default()
+        .setup(|app| {
+            #[cfg(windows)]
+            if let Some(main) = app.get_window("main") {
+                install_fullscreen_fix(main.hwnd()?.0);
+            }
+            Ok(())
+        })
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
