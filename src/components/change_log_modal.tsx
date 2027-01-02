@@ -1,18 +1,18 @@
 import {
   Box,
   Button,
-  Card,
-  CardContent,
   Dialog,
   DialogActions,
   DialogContent,
   DialogTitle,
-  Divider,
+  IconButton,
   Link as MuiLink,
   Stack,
   Typography,
 } from "@mui/material";
-import { alpha, useTheme } from "@mui/material/styles";
+
+import { X } from "lucide-react";
+
 
 import releaseChangeLogs from "../lib/change_logs.json";
 import { ChangeLogText } from "./change_log_text";
@@ -152,123 +152,32 @@ const changeLogs = [...releaseChangeLogs,
 { version: "v1.3.2", date: "2024/5/10", items: ["[Fix] 修复主副屏播放速度不同步", "[Feature] 新增 CHANGE LOG 板块"] },
 ];
 
-export function ChangeLogModal({
-  open,
-  onCancel,
-  onOk,
-}: {
-  open: boolean;
-  onCancel: () => void;
-  onOk: () => void;
+export function ChangeLogModal({ open, onCancel, onOk }: {
+  open: boolean; onCancel: () => void; onOk: () => void;
 }) {
-  const theme = useTheme();
+  return <Dialog open={open} onClose={onCancel} fullWidth maxWidth="md" aria-label="更新日志">
+    <DialogTitle sx={{ display: "flex", alignItems: "center", gap: 1.5, py: 1.5 }}>
+      更新日志
 
-  return (
-    <Dialog open={open} onClose={onCancel} fullWidth maxWidth="md">
-      <DialogTitle sx={{ pt: 3, px: 3, pb: 1.5 }}>
-        <Stack spacing={0.75}>
-          <Stack direction="row" spacing={0.75} alignItems="center">
-            <Box
-              sx={{
-                width: 7,
-                height: 7,
-                borderRadius: "50%",
-                bgcolor: "primary.main",
-                flexShrink: 0,
-              }}
-            />
-            <Typography
-              variant="caption"
-              sx={{ fontWeight: 600, letterSpacing: "0.08em", textTransform: "uppercase" }}
-            >
-              Changelog
-            </Typography>
+      <IconButton size="small" aria-label="关闭更新日志" sx={{ ml: "auto" }} onClick={onCancel}><X size={18}/></IconButton>
+    </DialogTitle>
+    <DialogContent sx={{ pb: 1 }}>
+      {changeLogs.map((log, i) =>
+        <Box key={log.version} sx={{ py: 2.5, borderTop: i ? 1 : 0, borderColor: "divider" }}>
+          <Stack direction="row" alignItems="center" gap={1.5} mb={1.5}>
+            <Typography variant="h6" fontWeight={700}>{log.version}</Typography>
+            <Typography variant="body2" color="text.secondary">{log.date}</Typography>
           </Stack>
-          <Typography variant="h4" sx={{ fontWeight: 600 }}>
-            更新日志
-          </Typography>
-        </Stack>
-      </DialogTitle>
 
-      <DialogContent sx={{ pt: 2, px: 3, pb: 1 }}>
-        <Stack spacing={1.5}>
-          {changeLogs.map((log, index) => (
-            <Card
-              key={`${log.version}-${log.date}`}
-              sx={{
-                borderRadius: "16px",
-                border: "1px solid",
-                borderColor:
-                  index === 0
-                    ? alpha(theme.palette.primary.main, 0.3)
-                    : "divider",
-                bgcolor:
-                  index === 0
-                    ? alpha(theme.palette.primary.main, 0.04)
-                    : "background.paper",
-                backgroundImage: "none",
-                boxShadow: "none",
-              }}
-            >
-              <CardContent sx={{ p: { xs: 2, md: 2.5 } }}>
-                <Stack spacing={1.5}>
-                  <Stack
-                    direction={{ xs: "column", sm: "row" }}
-                    justifyContent="space-between"
-                    spacing={1}
-                  >
-                    <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
-                      <Typography variant="h6" sx={{ fontWeight: 700 }}>
-                        {log.version}
-                      </Typography>
-                      {index === 0 ? (
-                        <Stack direction="row" spacing={0.5} alignItems="center">
-                          <Box
-                            sx={{
-                              width: 6,
-                              height: 6,
-                              borderRadius: "50%",
-                              bgcolor: "primary.main",
-                            }}
-                          />
-                          <Typography variant="caption" sx={{ color: "primary.main", fontWeight: 600 }}>
-                            最新
-                          </Typography>
-                        </Stack>
-                      ) : null}
-                    </Stack>
-                    <Typography variant="body2" color="text.secondary">
-                      {log.date}
-                    </Typography>
-                  </Stack>
-
-                  <Divider />
-
-                  <Stack component="ul" spacing={1.15} sx={{ m: 0, pl: 2.5 }}>
-                    {log.items.map((item, itemIndex) => (
-                      <Typography
-                        key={itemIndex}
-                        component="li"
-                        variant="body2"
-                        sx={{ color: "text.secondary", lineHeight: 1.8 }}
-                      >
-                        {typeof item === "string" ? <ChangeLogText>{item}</ChangeLogText> : item}
-                      </Typography>
-                    ))}
-                  </Stack>
-                </Stack>
-              </CardContent>
-            </Card>
-          ))}
-        </Stack>
-      </DialogContent>
-
-      <DialogActions sx={{ px: 3, pb: 3 }}>
-        <Button onClick={onCancel}>关闭</Button>
-        <Button variant="contained" onClick={onOk}>
-          知道了
-        </Button>
-      </DialogActions>
-    </Dialog>
-  );
+          <Stack component="ul" gap={1} sx={{ m: 0, pl: 2.5 }}>
+            {log.items.map((item, index) => <Typography key={index} component="li" variant="body2" lineHeight={1.8}>
+              {typeof item === "string" ? <ChangeLogText>{item}</ChangeLogText> : item}
+            </Typography>)}
+          </Stack>
+        </Box>)}
+    </DialogContent>
+    <DialogActions sx={{ px: 3, py: 1.75 }}>
+      <Button variant="contained" onClick={onOk}>知道了</Button>
+    </DialogActions>
+  </Dialog>;
 }

@@ -1,3 +1,4 @@
+import { ReleaseAnimation } from "./release_tour";
 import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
 import ChevronLeftRoundedIcon from "@mui/icons-material/ChevronLeftRounded";
 import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
@@ -58,14 +59,17 @@ export default function UpdateSuccessDialog({ previousVersion, onClose }: Update
   const [showNotes, setShowNotes] = useState(false);
   const highlight = showNotes ? undefined : highlights[index];
   const canNavigate = !!highlight && highlights.length > 1;
-  const move = (delta: number) => setIndex((current) => (current + delta + highlights.length) % highlights.length);
+  const move = (delta: number) => {
+    if (index + delta >= highlights.length) onClose();
+    else setIndex(Math.max(0, index + delta));
+  };
 
   return (
     <Dialog
       open onClose={onClose} aria-labelledby="update-success-title" maxWidth="sm" fullWidth
       slotProps={{ paper: { sx: { m: 2, width: "calc(100% - 32px)", maxHeight: "calc(100% - 32px)" } } }}
       onKeyDown={(event) => {
-        if (!canNavigate || event.altKey || event.ctrlKey || event.metaKey) return;
+        if (event.target instanceof HTMLInputElement || !canNavigate || event.altKey || event.ctrlKey || event.metaKey) return;
         if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
           event.preventDefault();
           event.stopPropagation();
@@ -75,7 +79,7 @@ export default function UpdateSuccessDialog({ previousVersion, onClose }: Update
     >
       <Stack direction="row" alignItems="center" spacing={1} sx={{ pl: { xs: 2, sm: 3 }, pr: 2, py: 1.5 }}>
         <CheckCircleRoundedIcon color="success" />
-        <DialogTitle id="update-success-title" sx={{ p: 0, font: "inherit", fontWeight: 700, flexShrink: 0 }}>
+        <DialogTitle id="update-success-title" sx={{ p: 0, fontWeight: 700, flexShrink: 0 }}>
           更新成功
         </DialogTitle>
         <Typography variant="body2" color="text.secondary" sx={{ flex: 1, fontSize: { xs: 12, sm: 13.5 } }}>
@@ -88,7 +92,7 @@ export default function UpdateSuccessDialog({ previousVersion, onClose }: Update
         {highlight ? (
           <Box component="section" aria-label="更新亮点" sx={{ textAlign: "center" }}>
             <Box aria-live="polite" aria-atomic="true">
-              {highlight.image && (
+              {highlight.animation ? <ReleaseAnimation scene={highlight.animation} /> : highlight.image && (
                 <Box key={highlight.image} sx={{
                   aspectRatio: "11 / 4", overflow: "hidden", borderRadius: "14px",
                   background: highlight.screenshot ? "linear-gradient(115deg, #b8efdf, #d6e8ff)" : undefined,
@@ -106,14 +110,14 @@ export default function UpdateSuccessDialog({ previousVersion, onClose }: Update
               </Typography>
               <Typography component="div" color="text.secondary" sx={{
                 mt: 0.75, mx: "auto", maxWidth: 472, textWrap: "balance",
-                minHeight: { xs: "8em", sm: "4.8em" }, display: "grid", alignItems: "center",
+                minHeight: { xs: "6em", sm: "3.2em" }, display: "grid", alignItems: "center",
               }}>
                 <ChangeLogText>{highlight.description}</ChangeLogText>
               </Typography>
             </Box>
             {canNavigate && (
-              <Stack direction="row" justifyContent="center" alignItems="center" sx={{ mt: 1.5 }}>
-                <IconButton aria-label="上一项" onClick={() => move(-1)}><ChevronLeftRoundedIcon /></IconButton>
+              <Stack direction="row" justifyContent="center" alignItems="center" sx={{ mt: 0.5 }}>
+                <IconButton disabled={index === 0} aria-label="上一项" onClick={() => move(-1)}><ChevronLeftRoundedIcon /></IconButton>
                 {highlights.map(({ title }, i) => (
                   <Tooltip key={title} title={title}>
                     <ButtonBase aria-label={title} aria-current={i === index ? "step" : undefined}
@@ -124,7 +128,7 @@ export default function UpdateSuccessDialog({ previousVersion, onClose }: Update
                     </ButtonBase>
                   </Tooltip>
                 ))}
-                <IconButton aria-label="下一项" onClick={() => move(1)}><ChevronRightRoundedIcon /></IconButton>
+                <IconButton aria-label={index === highlights.length - 1 ? "完成" : "下一项"} onClick={() => move(1)}><ChevronRightRoundedIcon /></IconButton>
               </Stack>
             )}
           </Box>
@@ -132,7 +136,7 @@ export default function UpdateSuccessDialog({ previousVersion, onClose }: Update
       </DialogContent>
       <DialogActions sx={{ px: { xs: 2, sm: 3 }, pt: 1.5, pb: 2.5 }}>
         {highlights.length > 0 && (
-          <Button color="inherit" sx={{ mr: "auto", color: "text.secondary" }} onClick={() => setShowNotes(!showNotes)}>
+          <Button size="small" color="inherit" sx={{ mr: "auto", color: "text.secondary" }} onClick={() => setShowNotes(!showNotes)}>
             {showNotes ? "返回更新亮点" : "完整更新日志"}
           </Button>
         )}

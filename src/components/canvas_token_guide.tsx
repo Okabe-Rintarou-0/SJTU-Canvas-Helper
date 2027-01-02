@@ -43,7 +43,7 @@ export function CanvasTokenGuideContent({ accountType = "Default", setup = false
       </Box>
       <Box component="details" sx={{ color: "text.secondary", fontSize: "0.875rem", "& > summary": { cursor: "pointer", color: "primary.main" } }}>
         <summary>查看创建按钮的位置示意</summary>
-        <Box component="img" src="/help.png" alt="Canvas 个人设置页面下方的“创建新访问许可证”按钮，已用红框标出"
+        <Box component="img" src="/help.webp" alt="Canvas 个人设置页面下方的“创建新访问许可证”按钮，已用红框标出"
           sx={{ display: "block", width: "100%", mt: 1.5, border: 1, borderColor: "divider", borderRadius: 1 }} />
       </Box>
       <Typography variant="caption" color="text.secondary">

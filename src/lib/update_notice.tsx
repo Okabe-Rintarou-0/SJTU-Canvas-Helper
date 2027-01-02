@@ -1,5 +1,6 @@
+import { UpdateIcon } from "../lib/action_icons";
 import {
-  Alert,
+  Stack,
   Button,
   Dialog,
   DialogActions,
@@ -11,6 +12,7 @@ import {
   MenuItem,
   Typography,
 } from "@mui/material";
+import { ArrowRight } from "lucide-react";
 import ArrowDropDownRoundedIcon from "@mui/icons-material/ArrowDropDownRounded";
 import { check } from "@tauri-apps/plugin-updater";
 import { createContext, ReactNode, useContext, useEffect, useMemo, useState } from "react";
@@ -46,7 +48,11 @@ function writeNoticePreference(key: string, value: string | null) {
   }
 }
 
+type SimulationMode = "prompt" | "later" | "skipped" | null;
+const simulatedVersion = appVersion.replace(/^(\d+\.\d+\.)(\d+).*$/, (_, prefix, patch) => prefix + (Number(patch) + 1));
+
 interface UpdateNoticeContextValue {
+  simulation: { mode: SimulationMode; setMode: (mode: SimulationMode) => void };
   availableVersion: string | null;
   setAvailableVersion: (version: string | null) => void;
   previewOnly: boolean;
@@ -55,6 +61,7 @@ interface UpdateNoticeContextValue {
 const UpdateNoticeContext = createContext<UpdateNoticeContextValue | null>(null);
 
 export function UpdateNoticeProvider({ children }: { children: ReactNode }) {
+  const [mode, setMode] = useState<SimulationMode>(null);
   const [availableVersion, setAvailableVersion] = useState<string | null>(null);
   const [showUpdatePrompt, setShowUpdatePrompt] = useState(false);
   const [updatedFromVersion, setUpdatedFromVersion] = useState<string | null>(null);
@@ -83,11 +90,13 @@ export function UpdateNoticeProvider({ children }: { children: ReactNode }) {
   );
 
   const closePrompt = () => {
+    if (mode) { setMode("later"); setReminderMenuAnchor(null); return; }
     setShowUpdatePrompt(false);
     setReminderMenuAnchor(null);
   };
 
   const skipUntilNextVersion = () => {
+    if (mode) return setMode("skipped");
     if (!availableVersion) return;
     writeNoticePreference(SKIPPED_VERSION_KEY, availableVersion);
     setSkippedVersion(availableVersion);
@@ -95,6 +104,7 @@ export function UpdateNoticeProvider({ children }: { children: ReactNode }) {
   };
 
   const neverRemindAgain = () => {
+    if (mode) return setMode("skipped");
     writeNoticePreference(NEVER_REMIND_KEY, "true");
     setNeverRemind(true);
     setShowUpdatePrompt(false);
@@ -144,39 +154,36 @@ export function UpdateNoticeProvider({ children }: { children: ReactNode }) {
 
   const contextValue = useMemo(
     () => ({
-      availableVersion: isNoticeSuppressed ? null : availableVersion,
+      simulation: { mode, setMode },
+      availableVersion: mode ? (mode === "skipped" ? null : simulatedVersion) : isNoticeSuppressed ? null : availableVersion,
       setAvailableVersion,
-      previewOnly,
+      previewOnly: !!mode || previewOnly,
     }),
-    [availableVersion, isNoticeSuppressed, previewOnly]
+    [mode, availableVersion, isNoticeSuppressed, previewOnly]
   );
 
   return (
     <UpdateNoticeContext.Provider value={contextValue}>
       {children}
       <Dialog
-        open={showUpdatePrompt && !isNoticeSuppressed && updatedFromVersion === null}
+        open={mode ? mode === "prompt" : showUpdatePrompt && !isNoticeSuppressed && updatedFromVersion === null}
         onClose={closePrompt}
         aria-labelledby="update-notice-title"
-        maxWidth="sm"
+        maxWidth="xs"
         fullWidth
       >
-        <DialogTitle id="update-notice-title">发现新版本</DialogTitle>
+        <DialogTitle id="update-notice-title" sx={{ display: "flex", gap: 1.25, alignItems: "center", pt: 2.5, pb: 1 }}>
+          <UpdateIcon size={19} color="currentColor" aria-hidden />发现新版本
+        </DialogTitle>
         <DialogContent>
-          <Typography variant="body1">
-            {previewOnly
-              ? `预览 SJTU Canvas Helper v${availableVersion} 的更新提示。`
-              : `检测到 SJTU Canvas Helper v${availableVersion}，可以立即下载安装。`}
+          <Stack direction="row" alignItems="center" gap={1} flexWrap="wrap" sx={{ mb: 1.5, color: "text.secondary" }}>
+            <Typography variant="body2">v{appVersion}</Typography>
+            <ArrowRight aria-hidden size={15} />
+            <Typography variant="body2" color="primary" fontWeight={650}>v{contextValue.availableVersion?.replace(/^v/, "")}</Typography>
+          </Stack>
+          <Typography variant="body2" color="text.secondary">
+            {contextValue.previewOnly ? "仅预览更新提示，不会下载或安装。" : "安装完成后，Canvas Helper 将自动重启。"}
           </Typography>
-          {previewOnly ? (
-            <Alert severity="info" sx={{ mt: 2 }}>
-              当前为开发预览，只显示更新提示，不会下载或安装更新。
-            </Alert>
-          ) : (
-            <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
-              安装完成后应用会自动重启。
-            </Typography>
-          )}
         </DialogContent>
         <DialogActions sx={{ px: 3, pb: 2.5, pt: 0.5 }}>
           <Button
@@ -193,13 +200,13 @@ export function UpdateNoticeProvider({ children }: { children: ReactNode }) {
           <Button onClick={closePrompt}>稍后</Button>
           <Button
             variant="contained"
-            disabled={previewOnly}
+            disabled={contextValue.previewOnly}
             onClick={() => {
               setShowUpdatePrompt(false);
               void checkForUpdates(messageApi, setAvailableVersion);
             }}
           >
-            {previewOnly ? "仅预览" : "立即更新"}
+            {contextValue.previewOnly ? "仅预览" : "立即更新"}
           </Button>
         </DialogActions>
       </Dialog>
@@ -241,9 +248,11 @@ export function UpdateNoticeProvider({ children }: { children: ReactNode }) {
   );
 }
 
-export function useUpdateNotice() {
+export function useUpdateNotice(): UpdateNoticeContextValue;
+export function useUpdateNotice(optional: true): UpdateNoticeContextValue | null;
+export function useUpdateNotice(optional = false) {
   const context = useContext(UpdateNoticeContext);
-  if (!context) {
+  if (!optional && !context) {
     throw new Error("useUpdateNotice must be used within UpdateNoticeProvider");
   }
   return context;

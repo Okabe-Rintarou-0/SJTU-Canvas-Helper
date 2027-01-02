@@ -2,6 +2,7 @@ export interface ReleaseHighlight {
   title: string;
   description: string;
   image?: string;
+  animation?: string;
   screenshot?: boolean;
 }
 
@@ -45,6 +46,7 @@ function isHighlight(value: unknown): value is ReleaseHighlight {
   if (!value || typeof value !== "object") return false;
   const entry = value as Partial<ReleaseHighlight>;
   return typeof entry.title === "string" && typeof entry.description === "string" &&
+    (entry.animation === undefined || typeof entry.animation === "string") &&
     (entry.screenshot === undefined || typeof entry.screenshot === "boolean") &&
     (entry.image === undefined || (typeof entry.image === "string" && entry.image.startsWith("/updates/")));
 }

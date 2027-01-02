@@ -200,7 +200,7 @@ export async function checkForUpdates(
 ) {
   const messageKey = "checking";
   const renderProgress = (percent: number) => (
-    <Stack spacing={0.75} sx={{ width: "100%" }}>
+    <Stack spacing={0.75} sx={{ width: "min(260px, 55vw)" }}>
       <Box sx={{ display: "flex", justifyContent: "space-between" }}>
         <Typography variant="body2">正在更新…</Typography>
         <Typography variant="body2">{percent}%</Typography>
@@ -218,13 +218,13 @@ export async function checkForUpdates(
     messageApi.open({
       key: messageKey,
       type: "loading",
-      content: "检查中🚀...",
+      content: "正在检查更新…", duration: 0,
     });
     update = await check();
     if (!update) {
       messageApi.destroy(messageKey);
       onAvailabilityChange?.(null);
-      messageApi.warning("已经是最新版，无需更新😁");
+      messageApi.success("已是最新版本");
       return;
     }
 
@@ -260,12 +260,12 @@ export async function checkForUpdates(
       }
     });
     messageApi.destroy(messageKey);
-    messageApi.success("更新完成，即将重启🚀");
+    messageApi.success("更新完成，即将重启");
     await relaunch();
   } catch (error) {
     logDiagnostic(LOG_LEVEL_ERROR, "frontend.updater.check_or_install", error);
     messageApi.destroy(messageKey);
-    messageApi.error("🥹出现错误：" + error);
+    messageApi.error("更新失败 · " + error);
   } finally {
     try {
       await update?.close();
