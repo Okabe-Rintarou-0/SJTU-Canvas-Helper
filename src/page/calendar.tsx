@@ -1,3 +1,5 @@
+import { usePageContext } from "../lib/page_agent_context";
+import { PageAgentAction } from "../components/agent_dock_action";
 import { ChevronDown, ChevronUp } from "lucide-react";
 import PageActivity from "../components/page_activity";
 import { usePageState } from "../lib/page_memory";
@@ -7,7 +9,7 @@ import { unknownAssignmentStatus, getAssignmentStatus, getRemainingTime, type As
 import Today from "../components/today";
 import { useWorkspace, usePreference, splitColumns } from "../lib/workspace_preferences";
 import { invoke } from "@tauri-apps/api/core";
-import CalendarMonthRoundedIcon from "@mui/icons-material/CalendarMonthRounded";
+
 import ChevronLeftRoundedIcon from "@mui/icons-material/ChevronLeftRounded";
 import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
 import SchoolOutlinedIcon from "@mui/icons-material/SchoolOutlined";
@@ -21,22 +23,20 @@ import {
   ToggleButtonGroup,
   IconButton,
   LinearProgress,
+  Popover,
   Link as MuiLink,
   Stack,
   Tooltip,
   Typography,
 } from "@mui/material";
 import { alpha, useTheme } from "@mui/material/styles";
-import { AdapterDayjs } from "@mui/x-date-pickers/AdapterDayjs";
-import { DatePicker } from "@mui/x-date-pickers/DatePicker";
-import { LocalizationProvider } from "@mui/x-date-pickers/LocalizationProvider";
-import { zhCN } from "@mui/x-date-pickers/locales";
+
 import dayjs, { type Dayjs } from "dayjs";
 import "dayjs/locale/zh-cn";
 import { Fragment, useContext, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link as RouterLink, useLocation } from "react-router-dom";
 import BasicLayout from "../components/layout";
-import { WorkspaceHero } from "../components/workspace_hero";
+
 import { loadAcademicCalendar, type AcademicCalendar } from "../lib/academic_calendar";
 import { useCalendarRanges, type CalendarRange } from "../lib/calendar_ranges";
 import { useConfigSelector } from "../lib/hooks";
@@ -66,7 +66,7 @@ type CalendarAssignment = {
   color?: string;
 };
 
-type CalendarResult = { items: CalendarAssignment[]; error?: true };
+type CalendarResult = { items: CalendarAssignment[]; error?: boolean };
 type CampusEvent = { key: string; title: string; start: string; end: string; location: string; kind: "course" | "exam" };
 type CampusRead = { events: CampusEvent[]; error?: string | null };
 type CampusSchedule = { courses: CampusRead; exams: CampusRead };
@@ -234,7 +234,7 @@ function CampusScheduleItem({ item, inCalendar = false }: { item: CampusItem; in
               sx={{ minWidth: 0, fontWeight: 600, lineHeight: 1.35, overflowWrap: "anywhere" }}>{title}</Typography>
           </Stack>
           <Typography variant="caption" color="text.secondary" noWrap={inCalendar}
-            sx={{ display: "block", lineHeight: 1.35 }}>
+            sx={{ display: "block", lineHeight: 1.35, ...(inCalendar && { "@container calendar-grid (max-height: 820px)": { display: "none" } }) }}>
             {inCalendar ? [time, item.location].filter(Boolean).join(" · ") : item.location}
           </Typography>
         </Box>
@@ -283,7 +283,7 @@ function DayMarks({ items, campus }: { items: CalendarAssignment[]; campus: Camp
 function DayEntries({ entries, date }: { entries: { key: string; content: ReactNode }[]; date: Dayjs }) {
   const [expanded, setExpanded] = useState(false);
   const extra = entries.length - 3;
-  return <Stack spacing={0.25} sx={{ "@container calendar-grid (max-width: 670px)": { display: "none" } }}>
+  return <Stack spacing={0.25} sx={{ "@container calendar-grid (max-width: 670px) or (max-height: 400px)": { display: "none" } }}>
     {entries.slice(0, 3).map(entry => <Fragment key={entry.key}>{entry.content}</Fragment>)}
     {extra > 0 && <Button size="small" aria-expanded={expanded}
       aria-label={date.format("M 月 D 日") + (expanded ? "，收起日程" : "，展开另有 " + extra + " 项")}
@@ -352,7 +352,7 @@ function AssignmentLink({ item, siblings, now }: {
             <AssignmentStatusIcon status={status} size={inCalendar ? 14 : 16} />
           </Stack>
           <Typography component="span" variant="caption" color="text.secondary"
-            noWrap={inCalendar} sx={{ display: "block", overflowWrap: "anywhere", lineHeight: 1.35 }}>
+            noWrap={inCalendar} sx={{ display: "block", overflowWrap: "anywhere", lineHeight: 1.35, ...(inCalendar && { "@container calendar-grid (max-height: 820px)": { display: "none" } }) }}>
             {item.courseName}
           </Typography>
         </Box>
@@ -373,11 +373,11 @@ function AssignmentLink({ item, siblings, now }: {
   );
 }
 
-function Agenda({ title, result, empty, now, lockLoading, calendarNotes = [], campusItems = [] }: {
+function Agenda({ title, result, empty, now, lockLoading, subtitle, calendarNotes = [], campusItems = [] }: {
   title: string; result?: CalendarResult; empty: string; now: Dayjs; lockLoading?: boolean;
-  calendarNotes?: string[]; campusItems?: CampusItem[];
+  subtitle?: string; calendarNotes?: string[]; campusItems?: CampusItem[];
 }) {
-  const items = result?.error ? [] : result?.items ?? [];
+  const items = result?.items ?? [];
   const pendingItems = items.filter((item) => item.status.needsAction);
   const pending = pendingItems.length;
   return (
@@ -389,13 +389,8 @@ function Agenda({ title, result, empty, now, lockLoading, calendarNotes = [], ca
           <Typography variant="caption" color="warning.main">{pending} 项待处理</Typography>
         )}
       </Stack>
-      {calendarNotes.length > 0 && (
-        <Stack spacing={0.25} sx={{ mb: 1 }}>
-          {calendarNotes.map((note) => (
-            <Typography key={note} variant="caption" color="text.secondary">{note}</Typography>
-          ))}
-        </Stack>
-      )}
+
+      {subtitle && <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>{subtitle}</Typography>}
       {(items.length > 0 || campusItems.length > 0) && (
         <Stack spacing={0.5} sx={{ mb: !result || result.error || !items.length ? 0.75 : 0 }}>
           {pendingItems.map((item) => <AssignmentLink key={item.key} item={item} now={now} />)}
@@ -403,13 +398,43 @@ function Agenda({ title, result, empty, now, lockLoading, calendarNotes = [], ca
           {items.filter((item) => !item.status.needsAction).map((item) => <AssignmentLink key={item.key} item={item} now={now} />)}
         </Stack>
       )}
+      {!!calendarNotes.length && <Stack spacing={0.5} sx={{ my: 1.5, py: 1, px: 1.5, borderRadius: 1.5, bgcolor: "action.hover" }}>
+        <Typography variant="caption" fontWeight={650} color="text.secondary">校历提醒</Typography>
+        {calendarNotes.map(note => <Typography key={note} variant="body2">{note}</Typography>)}
+      </Stack>}
       {!result ? <LinearProgress aria-label={`正在加载${title}`} /> : result.error ? (
-        <Typography variant="body2" color="error">读取事项失败。</Typography>
-      ) : !items.length && !lockLoading && (
+        <Typography variant="body2" color="warning.main">部分作业未能读取，请在 Canvas 核对。</Typography>
+      ) : !items.length && !campusItems.length && !calendarNotes.length && !lockLoading && (
         <Typography variant="body2" color="text.secondary">{empty}</Typography>
       )}
     </Box>
   );
+}
+
+function MonthMenu({ current, choose }: { current: Dayjs; choose: (value: Dayjs) => void }) {
+  const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  const [year, setYear] = useState(current.year());
+  return <>
+    <Button color="inherit" aria-label={"选择月份 · " + current.format("YYYY 年 M 月")} aria-haspopup="dialog"
+      aria-expanded={!!anchor} endIcon={<ChevronDown size={15} />} sx={{ px: .75, fontSize: 20, fontWeight: 700, whiteSpace: "nowrap" }}
+      onClick={event => { setYear(current.year()); setAnchor(event.currentTarget); }}>{current.format("YYYY 年 M 月")}</Button>
+    <Popover open={!!anchor} anchorEl={anchor} onClose={() => setAnchor(null)} disableScrollLock
+      anchorOrigin={{ vertical: "bottom", horizontal: "right" }} transformOrigin={{ vertical: "top", horizontal: "right" }}
+      slotProps={{ paper: { role: "dialog", "aria-label": "选择月份", sx: { p: 1.5, mt: .5, width: 280, borderRadius: 2 } } }}>
+      <Stack direction="row" alignItems="center" justifyContent="space-between" mb={1}>
+        <IconButton size="small" aria-label="上一年" onClick={() => setYear(year - 1)}><ChevronLeftRoundedIcon /></IconButton>
+        <Typography fontWeight={650}>{year} 年</Typography>
+        <IconButton size="small" aria-label="下一年" onClick={() => setYear(year + 1)}><ChevronRightRoundedIcon /></IconButton>
+      </Stack>
+      <Box sx={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: .5 }}>
+        {Array.from({ length: 12 }, (_, month) => {
+          const selected = year === current.year() && month === current.month();
+          return <Button key={month} variant={selected ? "contained" : "text"} color={selected ? "primary" : "inherit"}
+            aria-pressed={selected} onClick={() => { choose(current.startOf("year").year(year).month(month)); setAnchor(null); }}>{month + 1} 月</Button>;
+        })}
+      </Box>
+    </Popover>
+  </>;
 }
 
 export default function CalendarPage({ today = false }: { today?: boolean }) {
@@ -426,6 +451,7 @@ export default function CalendarPage({ today = false }: { today?: boolean }) {
   const [linkedView, setLinkedView] = usePageState<typeof preferredView>(calendarKey + ":view", "month");
   const view = target ? linkedView : preferredView;
   const setView = target ? setLinkedView : saveView;
+  const [showUpcoming, setShowUpcoming] = useState(false);
   const selectedCell = useRef<HTMLDivElement>(null);
   const [reveal, setReveal] = usePageState(calendarKey + ":reveal", !!target);
   const [now, setNow] = useState(() => dayjs());
@@ -518,7 +544,8 @@ export default function CalendarPage({ today = false }: { today?: boolean }) {
   const lockContextKey = [...new Set([...monthLockCodes, ...upcomingLockCodes])].sort().join(",");
   const lockContextCodes = useMemo(() => lockContextKey ? lockContextKey.split(",") : [], [lockContextKey]);
   const activeLocks = lockState?.sources === sources ? lockState : undefined;
-  const loadedLockCodes = new Set(activeLocks?.contextKey.split(",") ?? []);
+  const refreshingIncomplete = activeLocks?.incomplete && activeLocks.contextKey !== lockContextKey;
+  const loadedLockCodes = new Set(refreshingIncomplete ? [] : activeLocks?.contextKey.split(",") ?? []);
   const monthLockLoading = monthLockCodes.some((code) => !loadedLockCodes.has(code));
   const upcomingLockLoading = upcomingLockCodes.some((code) => !loadedLockCodes.has(code));
   const lockLoading = monthLockLoading || upcomingLockLoading;
@@ -563,6 +590,7 @@ export default function CalendarPage({ today = false }: { today?: boolean }) {
   }, [sources, lockContextCodes, lockContextKey]);
 
   const selectDate = useCallback((date: Dayjs) => {
+    setShowUpcoming(false);
     setCurrentMonth((previous) => previous.isSame(date, "month") ? previous : date.startOf("month"));
     setSelectedDate(date);
   }, [setCurrentMonth, setSelectedDate]);
@@ -590,8 +618,8 @@ export default function CalendarPage({ today = false }: { today?: boolean }) {
   const visibleUpcoming = dated.upcoming;
   const upcoming = useMemo(() => sources && visibleUpcoming && ({
     items: collectAssignments(sources, colors, [...(visibleUpcoming.value ?? []), ...upcomingLockEvents], from, until, now),
-    error: visibleUpcoming.error,
-  }), [sources, colors, visibleUpcoming, upcomingLockEvents, from, until, now]);
+    error: visibleUpcoming.error || (lockDateError && upcomingLockCodes.length > 0),
+  }), [sources, colors, visibleUpcoming, upcomingLockEvents, from, until, now, lockDateError, upcomingLockCodes]);
   const monthCampusItems = useMemo(() => collectCampusItems(campus.month?.value,
     dates[0], dates[dates.length - 1].endOf("day")), [campus.month, dates]);
   const upcomingCampusItems = useMemo(() => collectCampusItems(campus.upcoming?.value, from, until),
@@ -616,12 +644,12 @@ export default function CalendarPage({ today = false }: { today?: boolean }) {
     // as the grid settles or the user starts navigating it themselves.
     const stop = () => setReveal(false);
     const frame = requestAnimationFrame(() => {
-      const pane = cell.closest("[data-pane-scroll]");
+      const pane = cell.closest("section");
       const anchor = pane && cell.clientHeight > pane.clientHeight ? cell.firstElementChild : cell;
       anchor?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
       if (!gridLoading) stop();
     });
-    const pane = cell.closest("[data-pane-scroll]");
+    const pane = cell.closest("section");
     const events = ["wheel", "pointerdown", "keydown"];
     for (const event of events) pane?.addEventListener(event, stop, true);
     return () => {
@@ -661,11 +689,11 @@ export default function CalendarPage({ today = false }: { today?: boolean }) {
       .map((date) => ({ date, detail: "校历标注当天放假，但交大日历仍有课程，请核对课程通知。" })),
   ];
   const selectedWeek = academicWeek(selectedDate, academicCalendars);
-  const selectedNotes = [
-    ...(selectedWeek ? [selectedWeek.detail] : []),
-    ...academicEventsOnDate(academicEvents, dateKey(selectedDate)).map((event) => event.detail),
-    ...scheduleWarnings.filter((warning) => warning.date === dateKey(selectedDate)).map((warning) => warning.detail),
-  ];
+  const notesOnDay = (key: string) => [...new Set([
+    ...academicEventsOnDate(academicEvents, key).map(event => event.detail),
+    ...scheduleWarnings.filter(warning => warning.date === key).map(warning => warning.detail),
+  ])];
+  const selectedNotes = notesOnDay(dateKey(selectedDate));
   const upcomingNotes = [
     ...academicEvents.filter((event) => event.start <= upcomingRange.end && event.end >= upcomingRange.start)
       .map((event) => `${academicEventDateLabel(event)} · ${event.detail}`),
@@ -688,12 +716,15 @@ export default function CalendarPage({ today = false }: { today?: boolean }) {
   }, [sources, colors, visibleMonth, monthLockEvents, dates, now]);
 
   const todayCourses = useMemo(() => sources ? [...sources.courses.values()] : [], [sources]);
+  usePageContext(today ? undefined : { note: view !== "month" ? "查看月份 " + currentMonth.format("YYYY-MM")
+    : showUpcoming ? "日程范围 " + dateKey(from) + " 至 " + dateKey(until) : "查看日期 " + dateKey(selectedDate) });
   if (today) return <BasicLayout>
+    <PageAgentAction />
     <Today now={now} start={start} onWeek={setWeekOffset} offset={weekOffset} courses={todayCourses}
       assignments={upcoming?.items ?? []} campus={upcomingCampusItems}
       loading={(!sourceError && !upcoming) || upcomingLockLoading || campusLoading}
       warning={sourceError || upcoming?.error || lockDateError}
-      calendarNotes={[...new Set(upcomingNotes)]} weekFor={date => academicWeek(date, academicCalendars)?.label}
+      calendarNotes={[...new Set(upcomingNotes)]} notesOnDay={notesOnDay} weekFor={date => academicWeek(date, academicCalendars)?.label}
       campusError={!!(campus.upcoming?.error || campus.upcoming?.value?.courses.error || campus.upcoming?.value?.exams.error)} />
   </BasicLayout>;
 
@@ -702,7 +733,7 @@ export default function CalendarPage({ today = false }: { today?: boolean }) {
   const goToMonth = (date: Dayjs) => {
     changeMonth(date);
     monthHeading.current?.focus({ preventScroll: true });
-    monthHeading.current?.closest("[data-pane-scroll]")?.scrollTo?.({ top: 0 });
+    monthHeading.current?.closest("section")?.scrollTo?.({ top: 0 });
   };
   const agenda = dates.filter(date => date.isSame(currentMonth, "month")).flatMap(date => {
     const key = dateKey(date);
@@ -716,30 +747,37 @@ export default function CalendarPage({ today = false }: { today?: boolean }) {
   });
 
   return (
-    <BasicLayout scrollKey={calendarKey}>
-      <Stack spacing={2.5} sx={{ containerType: "inline-size" }}>
-        <WorkspaceHero
-          chipLabel="日程管理"
-          chipIcon={<CalendarMonthRoundedIcon />}
-          title="课程日历"
-          aside={
-            <LocalizationProvider dateAdapter={AdapterDayjs} adapterLocale="zh-cn"
-              localeText={zhCN.components.MuiLocalizationProvider.defaultProps.localeText}>
-              <DatePicker
-                label="选择月份"
-                views={["year", "month"]}
-                openTo="month"
-                format="YYYY 年 M 月"
-                value={currentMonth}
-                closeOnSelect
-                onChange={(date, context) => {
-                  if (date && !context.validationError) changeMonth(date);
-                }}
-                slotProps={{ textField: { size: "small" } }} sx={{ width: 196, maxWidth: "100%" }}
-              />
-            </LocalizationProvider>
-          }
-        />
+    <BasicLayout scrollKey={calendarKey} fillHeight>
+      <PageAgentAction />
+      <Stack component="main" aria-label="课程日历" sx={{ containerType: "inline-size", minHeight: 0, height: "100%",
+        px: { xs: 1.5, md: 3 }, pt: 1.5, pb: 2, gap: 1.5 }}>
+        <Stack direction="row" gap={1} flexWrap="wrap" alignItems="center" justifyContent="space-between">
+          <Stack direction="row" alignItems="center" gap={.5}>
+            <MonthMenu current={currentMonth} choose={changeMonth} />
+            <Tooltip title="回到今天">
+              <IconButton size="small" aria-label="回到今天" onClick={() => { selectDate(dayjs()); setView("month"); setReveal(true); }}>
+                <TodayRoundedIcon fontSize="small" />
+              </IconButton>
+            </Tooltip>
+            <Tooltip title="上个月">
+              <IconButton size="small" aria-label="上个月" onClick={() => changeMonth(currentMonth.subtract(1, "month"))}>
+                <ChevronLeftRoundedIcon fontSize="small" />
+              </IconButton>
+            </Tooltip>
+            <Tooltip title="下个月">
+              <IconButton size="small" aria-label="下个月" onClick={() => changeMonth(currentMonth.add(1, "month"))}>
+                <ChevronRightRoundedIcon fontSize="small" />
+              </IconButton>
+            </Tooltip>
+          </Stack>
+          <ToggleButtonGroup value={view} size="small" exclusive aria-label="日程视图"
+            onChange={(_, value) => { if (value) setView(value); }}
+            sx={{ "& button": { border: "none", px: 1.75, py: 0.75 } }}>
+            <ToggleButton value="month">月历</ToggleButton>
+            <ToggleButton value="agenda">日程清单</ToggleButton>
+            <ToggleButton value="pending">待办作业</ToggleButton>
+          </ToggleButtonGroup>
+        </Stack>
 
         {lockDateError && <Alert severity="warning">部分只设置了关闭日期的作业可能未显示。</Alert>}
         {(!visibleMonth && !sourceError || lockLoading || campusLoading) && (
@@ -749,39 +787,20 @@ export default function CalendarPage({ today = false }: { today?: boolean }) {
         {campusWarnings.map((warning) => <Alert key={warning} severity="warning">{warning}</Alert>)}
         {sourceError && <Alert severity="error">无法读取 Canvas 课程日历。</Alert>}
         <Box sx={{
-          display: "grid", alignItems: "start", gap: 2,
+          display: "grid", minHeight: 0, flex: 1, gap: 2.5, overflowY: "auto",
           gridTemplateColumns: "minmax(0, 1fr)",
-          "@container (min-width: 1020px)": splitColumns(layout, "clamp(260px, 25%, 390px)"),
+          ...(view === "month" && {
+            gridTemplateRows: "minmax(0, 58%) minmax(0, 1fr)",
+            "@container (min-width: 980px)": {
+              gridTemplateRows: "minmax(0, 1fr)", ...splitColumns(layout, "clamp(264px, 24%, 390px)"),
+            },
+          }),
         }}>
-          <Box component="section" sx={{ minWidth: 0, container: "calendar-grid / inline-size" }} aria-label={monthLabel + (view === "month" ? "作业日历" : view === "agenda" ? "日程清单" : "待办作业")}>
-            <Stack direction="row" alignItems="center" flexWrap="wrap" gap={1} justifyContent="space-between" sx={{ mb: 1.5 }}>
-              <ToggleButtonGroup value={view} size="small" exclusive aria-label="日程视图"
-                onChange={(_, value) => { if (value) setView(value); }}
-                sx={{ "& button": { border: "none", px: 1.75, py: 0.75 } }}>
-                <ToggleButton value="month">月历</ToggleButton>
-                <ToggleButton value="agenda">日程清单</ToggleButton>
-                <ToggleButton value="pending">待办作业</ToggleButton>
-              </ToggleButtonGroup>
-              <Stack direction="row" spacing={0.25}>
-                <Tooltip title="回到今天">
-                  <IconButton size="small" aria-label="回到今天" onClick={() => { selectDate(dayjs()); setView("month"); setReveal(true); }}>
-                    <TodayRoundedIcon fontSize="small" />
-                  </IconButton>
-                </Tooltip>
-                <Tooltip title="上个月">
-                  <IconButton size="small" aria-label="上个月" onClick={() => changeMonth(currentMonth.subtract(1, "month"))}>
-                    <ChevronLeftRoundedIcon fontSize="small" />
-                  </IconButton>
-                </Tooltip>
-                <Tooltip title="下个月">
-                  <IconButton size="small" aria-label="下个月" onClick={() => changeMonth(currentMonth.add(1, "month"))}>
-                    <ChevronRightRoundedIcon fontSize="small" />
-                  </IconButton>
-                </Tooltip>
-              </Stack>
-            </Stack>
+          <Box component="section" sx={{ minWidth: 0, minHeight: 0, overflowY: "auto", container: "calendar-grid / size",
+            display: "flex", flexDirection: "column", scrollPaddingTop: "34px" }}
+            aria-label={monthLabel + (view === "month" ? "作业日历" : view === "agenda" ? "日程清单" : "待办作业")}>
             {view === "month" ? <>
-            <Box sx={{ display: "grid", gridTemplateColumns: columns, bgcolor: "action.hover" }}>
+            <Box sx={{ display: "grid", gridTemplateColumns: columns, bgcolor: "background.paper", position: "sticky", top: 0, zIndex: 1 }}>
               {showWeeks && (
                 <Typography variant="caption" align="center" color="text.secondary" sx={{ py: 0.75, fontSize: 11 }}>周次</Typography>
               )}
@@ -791,7 +810,7 @@ export default function CalendarPage({ today = false }: { today?: boolean }) {
                 </Typography>
               ))}
             </Box>
-            <Box sx={{ display: "grid", gridTemplateColumns: columns }}>
+            <Box sx={{ display: "grid", flex: 1, gridTemplateColumns: columns, alignContent: "stretch", gridAutoRows: "minmax(min-content, auto)" }}>
               {dates.map((date, index) => {
                 const key = dateKey(date);
                 const items = byDate.get(key) ?? [];
@@ -829,7 +848,7 @@ export default function CalendarPage({ today = false }: { today?: boolean }) {
                       </Stack>
                     )}
                     <Stack ref={selected ? selectedCell : undefined} spacing={0.25} onClick={() => selectDate(date)} sx={{
-                      cursor: "pointer", minWidth: 0, minHeight: { xs: 46, md: 72 }, p: { xs: 0.25, md: 0.5 },
+                      cursor: "pointer", minWidth: 0, minHeight: 68, p: .5, "@container calendar-grid (max-width: 670px) or (max-height: 400px)": { minHeight: 36, p: 0 },
                       borderTop: "1px solid", borderRight: index % 7 < 6 ? "1px solid" : undefined,
                       borderColor: "divider",
                       bgcolor: selected ? "action.selected" : !inMonth ? "action.hover" : undefined,
@@ -839,7 +858,7 @@ export default function CalendarPage({ today = false }: { today?: boolean }) {
                         aria-pressed={selected} aria-current={isToday ? "date" : undefined}
                         aria-label={`${date.format("M 月 D 日")}，${items.length} 项作业${pending ? `，${pending} 项待处理` : ""}${campusItems.length ? `，${campusItems.length} 项课程或考试` : ""}${dayEventDetails ? `，${dayEventDetails}` : ""}`}
                         sx={{
-                          minWidth: 0, minHeight: 34, px: { xs: 0.25, md: 0.75 }, py: 0.25,
+                          minWidth: 0, minHeight: 29, px: .5, py: 0.25,
                           color: isToday || selected ? "primary.main" : inMonth ? "text.primary" : "text.secondary",
                           alignItems: "flex-start", flexWrap: "wrap", justifyContent: "space-between", gap: 0.5,
                           "&:hover": { bgcolor: "transparent" },
@@ -853,6 +872,10 @@ export default function CalendarPage({ today = false }: { today?: boolean }) {
                             {isToday && <Box aria-hidden component="span" sx={{ display: { xs: "none", md: "inline" }, fontSize: 10 }}>今天</Box>}
                           </Box>
                           <DayMarks items={items} campus={campusItems} />
+                          {campusItems.some(item => item.kind === "course") && <Box component="span" aria-hidden sx={{
+                            display: "none", width: 5, height: 5, borderRadius: "50%", bgcolor: "info.main",
+                            "@container calendar-grid (max-width: 670px) or (max-height: 400px)": { display: "inline-block" },
+                          }} />}
                         </Box>
                         {dayEvents.length > 0 && (
                           <Tooltip title={dayEventDetails} placement="top">
@@ -869,9 +892,9 @@ export default function CalendarPage({ today = false }: { today?: boolean }) {
                 );
               })}
             </Box>
-            </> : <Stack>
+            </> : <Stack sx={{ width: "100%", maxWidth: 960, mx: "auto" }}>
               <Typography ref={monthHeading} component="h2" tabIndex={-1} aria-live="polite"
-                variant="subtitle1" sx={{ fontWeight: 650, px: .75, mb: 1 }}>
+                variant="subtitle1" sx={{ position: "absolute", width: "1px", height: "1px", overflow: "hidden", clipPath: "inset(50%)" }}>
                 {monthLabel}
               </Typography>
               {agenda.map(({ key, date, assignments, campusItems, notes }) => (
@@ -891,7 +914,7 @@ export default function CalendarPage({ today = false }: { today?: boolean }) {
                 </Box>
               ))}
               {visibleMonth?.error && <Alert severity="warning">该月的作业日历暂时无法读取。</Alert>}
-              {!agenda.length && visibleMonth && !visibleMonth.error && !monthLockLoading && !campusLoading &&
+              {!agenda.length && visibleMonth && !visibleMonth.error && !lockDateError && !monthLockLoading && !campusLoading &&
                 <Typography color="text.secondary" py={6} align="center">{view === "pending" ? "本月没有待办作业" : "本月暂无日程"}</Typography>}
               <Stack direction="row" justifyContent="space-between" alignItems="center" useFlexGap flexWrap="wrap"
                 sx={{ borderTop: 1, borderColor: "divider", pt: 1.5, gap: 1 }}>
@@ -904,20 +927,20 @@ export default function CalendarPage({ today = false }: { today?: boolean }) {
               </Stack>
             </Stack>}
           </Box>
-          <Box component="aside" sx={{ minWidth: 0, pl: { lg: 1 } }}>
-              <Stack spacing={2} divider={<Box sx={{ borderTop: "1px solid", borderColor: "divider" }} />}>
-                {view === "month" && <Agenda
-                  title={selectedDate.format("M 月 D 日事项")}
-                  result={sourceError ? { items: [], error: true } : visibleMonth && { items: byDate.get(dateKey(selectedDate)) ?? [], error: visibleMonth.error }}
-                  empty="当天没有作业截止或关闭。"
-                  now={now} lockLoading={monthLockLoading}
-                  calendarNotes={[...new Set(selectedNotes)]}
-                  campusItems={campusByDate.get(dateKey(selectedDate)) ?? []}
-                />}
-                <Agenda title="未来七天" result={sourceError ? { items: [], error: true } : upcoming}
-                  now={now} lockLoading={upcomingLockLoading} empty="未来七天没有作业截止或关闭。" calendarNotes={[...new Set(upcomingNotes)]} campusItems={upcomingCampusItems} />
-              </Stack>
-          </Box>
+          {view === "month" && <Stack component="aside" gap={2} sx={{ minWidth: 0, minHeight: 0, overflowY: "auto" }}>
+            <ToggleButtonGroup exclusive size="small" value={showUpcoming ? "week" : "day"} aria-label="日程范围"
+              onChange={(_, value) => { if (value) setShowUpcoming(value === "week"); }}
+              sx={{ alignSelf: "start", "& button": { border: 0, px: 1.25, py: .5 } }}>
+              <ToggleButton value="day">所选日期</ToggleButton>
+              <ToggleButton value="week">未来七天</ToggleButton>
+            </ToggleButtonGroup>
+            {showUpcoming ? <Agenda title="未来七天" result={sourceError ? { items: [], error: true } : upcoming}
+              now={now} lockLoading={upcomingLockLoading} empty="未来七天没有作业截止或关闭。" calendarNotes={[...new Set(upcomingNotes)]} campusItems={upcomingCampusItems} />
+              : <Agenda title={selectedDate.format("M 月 D 日事项")} subtitle={selectedWeek?.detail}
+                result={sourceError ? { items: [], error: true } : visibleMonth && { items: byDate.get(dateKey(selectedDate)) ?? [], error: visibleMonth.error || (lockDateError && monthLockCodes.length > 0) }}
+                empty="当天没有作业截止或关闭。" now={now} lockLoading={monthLockLoading}
+                calendarNotes={[...new Set(selectedNotes)]} campusItems={campusByDate.get(dateKey(selectedDate)) ?? []} />}
+          </Stack>}
         </Box>
       </Stack>
     </BasicLayout>

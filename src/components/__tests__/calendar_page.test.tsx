@@ -118,6 +118,7 @@ it("shows past lock-only assignments in their month and future lock dates in the
   });
   render(<MemoryRouter><CalendarPage /></MemoryRouter>);
 
+  fireEvent.click(screen.getByRole("button", { name: "未来七天" }));
   const upcoming = screen.getByRole("region", { name: "未来七天" });
   expect(await within(upcoming).findByText("即将关闭的作业")).toBeVisible();
   expect(within(upcoming).getByText("关闭 11/29 18:00")).toBeVisible();
@@ -192,6 +193,7 @@ it("reports actionable items across the month and both agendas using the user's 
   expect(today.querySelectorAll("svg")).toHaveLength(5);
   expect(within(today.parentElement!).getByRole("img", { name: "3 份待批改" })).toBeVisible();
   for (const name of ["11 月 24 日事项", "未来七天"]) {
+    if (name === "未来七天") fireEvent.click(screen.getByRole("button", { name }));
     const agenda = within(screen.getByRole("region", { name }));
     await expect(agenda.findByText("1 项待处理")).resolves.toBeVisible();
     expect(agenda.getAllByRole("link")[0]).toHaveTextContent("待评分的实验");
@@ -260,6 +262,7 @@ it("shows semester weeks and school calendar events alongside assignments", asyn
   const selected = within(screen.getByRole("region", { name: "9 月 20 日事项" }));
   expect(selected.getByText("2026-2027学年 秋季学期 · 第1周")).toBeVisible();
   expect(selected.getByText(/调休上课 · 按第3周周五课程安排 · 原日期 10\/2/)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "未来七天" }));
   const upcoming = within(screen.getByRole("region", { name: "未来七天" }));
   expect(upcoming.getByText("9/25–9/27 · 中秋节 · 放假")).toBeVisible();
   expect(upcoming.getByText("9/23 · 校历活动")).toBeVisible();
@@ -290,9 +293,10 @@ it("merges overlapping Canvas and campus date ranges while colors are still load
   const day = within(screen.getByRole("region", { name: "12 月 18 日事项" }));
   expect(await day.findByText("算法")).toBeVisible();
   expect(day.getByText("东上院 101")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "未来七天" }));
   const upcoming = within(screen.getByRole("region", { name: "未来七天" }));
   expect(await upcoming.findByText("考试 · 计算机网络")).toBeVisible();
-  expect(await upcoming.findByText("未来七天没有作业截止或关闭。")).toBeVisible();
+
   expect(mocks.invoke.mock.calls.filter(([command]) => command === "list_calendar_events")).toHaveLength(1);
   expect(mocks.invoke.mock.calls.filter(([command]) => command === "get_campus_schedule")).toEqual([
     ["get_campus_schedule", { startDate: "2026-11-30", endDate: "2027-01-03" }],
@@ -342,6 +346,7 @@ it("queries only courses in the viewed and upcoming terms with a two-week lock-d
     return [];
   });
   render(<MemoryRouter><CalendarPage /></MemoryRouter>);
+  fireEvent.click(screen.getByRole("button", { name: "未来七天" }));
   const upcoming = within(screen.getByRole("region", { name: "未来七天" }));
   await screen.findByText(/正在补充仅设关闭日期的作业/);
   expect(upcoming.queryByText("未来七天没有作业截止或关闭。")).not.toBeInTheDocument();
@@ -360,4 +365,37 @@ it("queries only courses in the viewed and upcoming terms with a two-week lock-d
       ["list_calendar_assignments_with_only_lock_dates", { contextCodes: [], studentCourseIds: [22, 33, 44] }],
       ["list_calendar_assignments_with_only_lock_dates", { contextCodes: [], studentCourseIds: [11, 22, 33, 44] }],
     ]);
+});
+
+it.each(["dated", "lock"] as const)("keeps reliable agenda information when the %s lookup fails", async (failure) => {
+  vi.setSystemTime(new Date(2026, 10, 24, 9));
+  const event = {
+    title: "今天关闭的实验", context_code: "course_37",
+    assignment: {
+      id: 1, lock_at: new Date(2026, 10, 24, 18).toISOString(),
+      submission_types: ["online_upload"], submission: { workflow_state: "unsubmitted" },
+    },
+  };
+  mocks.invoke.mockImplementation(async (command: string) => {
+    if (command === "get_academic_calendar") return null;
+    if (command === "get_colors") return { custom_colors: {} };
+    if (command === "list_courses") return [{ id: 37, name: "操作系统", enrollments: [{ type: "student" }] }];
+    if (command === "list_calendar_events") {
+      if (failure === "dated") throw new Error("unavailable");
+      return [];
+    }
+    return failure === "lock" ? { events: [], incomplete: true } : { events: [event], incomplete: false };
+  });
+  await act(async () => { render(<MemoryRouter><CalendarPage /></MemoryRouter>); });
+  for (const name of ["11 月 24 日事项", "未来七天"]) {
+    if (name === "未来七天") fireEvent.click(screen.getByRole("button", { name }));
+    const agenda = within(screen.getByRole("region", { name }));
+    expect(agenda.queryByText(/没有作业/)).not.toBeInTheDocument();
+    if (failure === "dated") {
+      expect(agenda.getByText(event.title)).toBeVisible();
+      expect(agenda.getByText("关闭 11/24 18:00")).toBeVisible();
+      expect(agenda.getByText("1 项待处理")).toBeVisible();
+    }
+    expect(agenda.getByText(/未能读取|读取失败/)).toBeVisible();
+  }
 });

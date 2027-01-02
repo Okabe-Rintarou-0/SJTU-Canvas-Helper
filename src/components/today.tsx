@@ -1,3 +1,4 @@
+import { usePageContext } from "../lib/page_agent_context";
 import { LiveCourseLink, useLiveCourses } from "./live_courses";
 import PageActivity from "./page_activity";
 import { usePageState } from "../lib/page_memory";
@@ -20,7 +21,7 @@ const tint = (item: Item) => "status" in item ? "primary.main" : item.kind === "
 const dayLabel = (date: Dayjs, now: Dayjs) => date.isSame(now, "day") ? "今天" :
   date.isSame(now.add(1, "day"), "day") ? "明天" : date.locale("zh-cn").format("M/D ddd");
 
-function ScheduleRow({ item, now }: { item: Item; now: Dayjs }) {
+function ScheduleRow({ item, now, single }: { item: Item; now: Dayjs; single: boolean }) {
   const task = "assignmentId" in item;
   const ongoing = !task && !now.isBefore(item.date) && now.isBefore(item.endDate);
   const label = task ? item.status.label : item.kind === "exam" ? ongoing ? "考试中" : "考试" : ongoing ? "上课中" : "上课";
@@ -30,8 +31,8 @@ function ScheduleRow({ item, now }: { item: Item; now: Dayjs }) {
   const time = task ? when + (item.closes ? " 关闭" : " 截止") : when + "–" + item.endDate.format("HH:mm");
   const body = <>
     <Stack width={93} flexShrink={0}>
-      <Typography variant="body2" fontWeight={650}>{dayLabel(item.date, now)}</Typography>
-      <Typography variant="caption" color="text.secondary" sx={{ fontVariantNumeric: "tabular-nums" }}>{time}</Typography>
+      {!single && <Typography variant="body2" fontWeight={650}>{dayLabel(item.date, now)}</Typography>}
+      <Typography variant={single ? "body2" : "caption"} color={single ? "text.primary" : "text.secondary"} sx={{ fontVariantNumeric: "tabular-nums" }}>{time}</Typography>
     </Stack>
     <Stack sx={{ flex: 1, minWidth: 0 }} gap={.4}>
       <Typography fontWeight={650} sx={{ overflowWrap: "anywhere" }}>{item.title}</Typography>
@@ -105,9 +106,9 @@ function CourseShelf({ courses, now }: { courses: Course[]; now: number }) {
   </Box>;
 }
 
-export default function Today({ now, start, offset, onWeek, courses, weekFor, assignments, campus, loading, warning, campusError, calendarNotes }: {
+export default function Today({ now, start, offset, onWeek, courses, weekFor, assignments, campus, loading, warning, campusError, calendarNotes, notesOnDay }: {
   now: Dayjs; start: Dayjs; offset: number; onWeek: (offset: number) => void; courses: Course[]; weekFor: (date: Dayjs) => string | undefined; assignments: Extract<Item, { assignmentId: number }>[]; campus: Extract<Item, { kind: string }>[]; loading: boolean;
-  warning?: boolean; campusError: boolean; calendarNotes: string[];
+  warning?: boolean; campusError: boolean; calendarNotes: string[]; notesOnDay: (key: string) => string[];
 }) {
   const [day, setDay] = usePageState<string | undefined>("today:day", undefined);
   const [includeDone, setIncludeDone] = usePageState("today:done", false);
@@ -122,6 +123,9 @@ export default function Today({ now, start, offset, onWeek, courses, weekFor, as
   const items = [...visible, ...schedule].sort((a,b) => +a.date - +b.date);
   const days = Array.from({ length: 7 }, (_, i) => start.add(i, "day"));
   const active = days.find(date => date.format("YYYY-MM-DD") === day);
+  usePageContext({ note: active ? "查看日期 " + active.format("YYYY-MM-DD")
+    : "日程范围 " + start.format("YYYY-MM-DD") + " 至 " + days[6].format("YYYY-MM-DD") });
+  const notes = active ? notesOnDay(active.format("YYYY-MM-DD")) : calendarNotes;
   const displayed = active ? items.filter(item => item.date.isSame(active, "day")) : items;
   const heading = active ?? start;
   const firstWeek = weekFor(heading);
@@ -164,8 +168,9 @@ export default function Today({ now, start, offset, onWeek, courses, weekFor, as
         </Stack>
         {loading && <PageActivity label="正在更新今天的安排" />}
         <Stack direction="row" gap={1.5} alignItems="center" mt={3} mb={1} flexWrap="wrap">
-          <Typography variant="h6" component="h2">{active ? dayLabel(active, now) : offset ? "日程" : "未来七天"}</Typography>
-          {active && <Button size="small" onClick={() => setDay(undefined)}>整周</Button>}
+          <Typography variant="h6" component="h2">{active ? "当日安排" : offset ? "日程" : "未来七天"}</Typography>
+          {active && <Button size="small" variant="outlined" startIcon={<CalendarDays size={15} />}
+            sx={{ borderRadius: 5, px: 1.5 }} onClick={() => setDay(undefined)}>查看七天</Button>}
           {(hasDone || includeDone) && <Button size="small" startIcon={<ListFilter size={15}/>}
             aria-pressed={includeDone} onClick={() => setIncludeDone(v => !v)}
             sx={{ ml: "auto", color: includeDone ? "primary.main" : "text.secondary", bgcolor: includeDone ? "action.selected" : undefined }}>
@@ -174,10 +179,10 @@ export default function Today({ now, start, offset, onWeek, courses, weekFor, as
         </Stack>
         {warning && <Alert severity="warning">作业日程读取不完整，请在课程页面核对截止时间。</Alert>}
         {campusError && <Alert severity="warning">课表或考试安排读取不完整。</Alert>}
-        {displayed.map(item => <ScheduleRow key={item.key} item={item} now={now}/>)}
+        {displayed.map(item => <ScheduleRow key={item.key} item={item} now={now} single={!!active}/>)}
         {!loading && !warning && !campusError && !displayed.length && <Typography py={3} color="text.secondary">这段时间没有待处理的安排。</Typography>}
-        {!!calendarNotes.length && <Stack mt={3} gap={.75}>
-          {calendarNotes.map(note => <Typography key={note} variant="body2" color="text.secondary">{note}</Typography>)}
+        {!!notes.length && <Stack mt={3} gap={.75}>
+          {notes.map(note => <Typography key={note} variant="body2" color="text.secondary">{note}</Typography>)}
         </Stack>}
       </Box>
       <CourseShelf courses={courses} now={now.valueOf()}/>
