@@ -130,7 +130,11 @@ describe("PdfRenderer core state transitions", () => {
 
     select(screen.getByText("预览外的文字").firstChild!, first);
     expect(screen.queryByRole("button", { name: "问 Agents" })).not.toBeInTheDocument();
+    fireEvent.pointerDown(first.parentElement!, { button: 0 });
     select(first, second);
+    expect(screen.queryByRole("button", { name: "问 Agents" })).not.toBeInTheDocument();
+    fireEvent.pointerUp(document, { button: 0 });
+    flushFrames();
     expect(ask).not.toHaveBeenCalled();
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "问 Agents" })); });
     expect(ask).toHaveBeenCalledWith({ text: "页面 1 的文字页面 2 的文字", startPage: 1, endPage: 2 },

@@ -1,7 +1,10 @@
+import { usePageContext } from "../lib/page_agent_context";
+import { DownloadIcon } from "../lib/action_icons";
 import PageActivity from "../components/page_activity";
 import { MessageSquare } from "lucide-react";
 import { usePageState } from "../lib/page_memory";
-import { getAssignmentStatus, getRemainingTime } from "../lib/assignment_status";
+import { useReferencedFile } from "../lib/agent_reference_resources";
+import { assignmentSubmissionState, getAssignmentStatus, getRemainingTime } from "../lib/assignment_status";
 import { Clock3, ListFilter } from "lucide-react";
 import { useWorkspace, splitColumns } from "../lib/workspace_preferences";
 import AssignmentRoundedIcon from "@mui/icons-material/AssignmentRounded";
@@ -11,11 +14,11 @@ import { invoke } from "@tauri-apps/api/core";
 import EditCalendarRoundedIcon from "@mui/icons-material/EditCalendarRounded";
 import WorkspaceSelect from "../components/workspace_select";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
-import FileDownloadRoundedIcon from "@mui/icons-material/FileDownloadRounded";
 import LaunchRoundedIcon from "@mui/icons-material/LaunchRounded";
 import VisibilityOutlinedIcon from "@mui/icons-material/VisibilityOutlined";
 import SendRoundedIcon from "@mui/icons-material/SendRounded";
 import {
+  Tooltip,
   Accordion,
   AccordionDetails,
   AccordionSummary,
@@ -34,7 +37,7 @@ import {
   Typography,
 } from "@mui/material";
 import dayjs from "dayjs";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useLocation, useSearchParams } from "react-router-dom";
 import { positiveReferenceId, type AgentReference } from "../lib/agent_references";
 import { useCanvasAgentDock } from "../lib/use_canvas_agent_dock";
@@ -50,7 +53,7 @@ import ModifyDDLModal from "../components/modify_ddl_modal";
 import { SubmitModal } from "../components/submit_modal";
 import { useBaseURL, useCourses, useMe, usePreview, useSelectedCourse, useAutoLoadCourse } from "../lib/hooks";
 import { useAppMessage } from "../lib/message";
-import { Assignment, Attachment, GradeStatus, LOG_LEVEL_ERROR, Submission } from "../lib/model";
+import { Assignment, Attachment, File, GradeStatus, LOG_LEVEL_ERROR, Submission } from "../lib/model";
 import {
   attachmentToFile,
   consoleLog,
@@ -62,6 +65,19 @@ import { surfaceCardSx } from "../lib/styles";
 
 const scoreNumber = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
 
+type AssignmentFileLink = { courseId: number; fileId: number; label: string };
+
+function LinkedFileRow({ link, render }: { link: AssignmentFileLink; render: (file: File) => ReactNode }) {
+  const result = useReferencedFile(link.fileId, link.courseId);
+  if (result?.data) return render(result.data);
+  return <Stack direction="row" justifyContent="space-between" spacing={1} py={0.5}>
+    <Typography variant="body2">{link.label}</Typography>
+    <Typography variant="body2" color="text.secondary">
+      {result?.error ? "无法读取文件，请在 Canvas 查看" : "正在读取文件…"}
+    </Typography>
+  </Stack>;
+}
+
 function assignmentIndexEntry(assignment: Assignment, staff: boolean, now: number) {
   const dates = staff ? getBaseDate(assignment.all_dates) ?? assignment : assignment;
   const due = dates.due_at ? Date.parse(dates.due_at) : NaN;
@@ -71,14 +87,14 @@ function assignmentIndexEntry(assignment: Assignment, staff: boolean, now: numbe
   const unlock = dates.unlock_at ? Date.parse(dates.unlock_at) : NaN;
   const state = getAssignmentStatus(assignment, !staff, dayjs(now));
   const past = time <= now;
-  const pending = staff || !!state.needsAction || state.label === "尚未开放" || state.label === "已关闭 · 未提交";
+  const pending = staff || assignmentSubmissionState(assignment).unfinished;
   const rank = !pending ? 3 : past ? 2 : unlock > now ? 1 : 0;
   const status = staff ? past ? "已截止" : unlock > now ? "尚未开放" : "进行中" : state.label;
   const urgent = rank === 0 && time - now <= 86_400_000;
   const color = rank === 2 || urgent ? "error.main" : rank === 0 ? "primary.main" : "text.secondary";
   const date = Number.isFinite(time) ? dayjs(time).format(dayjs(time).year() === dayjs(now).year() ? "M/D HH:mm" : "YYYY/M/D HH:mm")
     + (closes ? " 关闭" : " 截止") : "无截止时间";
-  const countdown = rank === 0 && Number.isFinite(time) ? getRemainingTime(dayjs(time), dayjs(now))
+  const countdown = urgent ? getRemainingTime(dayjs(time), dayjs(now))
     : rank === 1 ? dayjs(unlock).format("M/D HH:mm") + " 开放" : undefined;
   return { assignment, time, rank, status, date, color, pending, countdown, Icon: state.Icon };
 }
@@ -90,7 +106,7 @@ export default function AssignmentsPage() {
   const [assignments, setAssignments] = useState<Assignment[]>([]);
   const { selectedCourseId, setSelectedCourseId } = useSelectedCourse();
 
-  const [linksMap, setLinksMap] = useState<Record<number, Attachment[]>>({});
+  const [linksMap, setLinksMap] = useState<Record<number, AssignmentFileLink[]>>({});
   const submissionRequests = useRef(new Map<number, symbol>());
   const [showModifyDDLModal, setShowModifyDDLModal] = useState(false);
   const [assignmentToModify, setAssignmentToModify] = useState<Assignment | undefined>();
@@ -109,7 +125,11 @@ export default function AssignmentsPage() {
   const [focusedAssignmentId, setFocusedAssignmentId] = usePageState<number | undefined>(viewKey + ":focus", undefined);
   const courses = useCourses();
   const selectedCourse = courses.data.find((course) => course.id === selectedCourseId);
-  const { previewer, onHoverEntry, onLeaveEntry, setPreviewEntry } = usePreview({ course: selectedCourse });
+  const { previewer, onHoverEntry, onLeaveEntry, setPreviewEntry } = usePreview({
+    readerKey: viewKey + ":" + focusedAssignmentId, course: selectedCourse,
+    askFile: agentDock.active ? (file, page) => agentDock.show({ kind: "file", page, fileId: file.id, label: file.display_name,
+      id: "ui-file-" + file.id, courseId: selectedCourseId }) : undefined,
+  });
   const me = useMe();
   const baseURL = useBaseURL();
 
@@ -171,7 +191,7 @@ export default function AssignmentsPage() {
     const request = ++assignmentRequest.current;
     setOperating(true);
     try {
-      const nextLinksMap: Record<number, Attachment[]> = {};
+      const nextLinksMap: Record<number, AssignmentFileLink[]> = {};
       const nextAssignments = await invoke<Assignment[]>("list_course_assignments", { courseId });
       if (request !== assignmentRequest.current) return;
       nextAssignments.forEach((assignment) => dealWithDescription(assignment, nextLinksMap));
@@ -188,8 +208,7 @@ export default function AssignmentsPage() {
     }
   };
 
-  const handleDownloadAttachment = async (attachment: Attachment) => {
-    const file = attachmentToFile(attachment);
+  const handleDownloadAttachment = async (file: File) => {
     const course = courses.data.find((item) => item.id === selectedCourseId);
     try {
       await invoke("download_file", { file, ...(course ? { course: downloadCourseContext(course) } : {}) });
@@ -224,33 +243,34 @@ export default function AssignmentsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [linkedCourseId, linkedAssignmentId, location.key, selectedCourseId]);
 
-  const dealWithDescription = (assignment: Assignment, nextLinksMap: Record<number, Attachment[]>) => {
+  const dealWithDescription = (assignment: Assignment, nextLinksMap: Record<number, AssignmentFileLink[]>) => {
     if (!assignment.description) {
       return;
     }
     const parser = new DOMParser();
     const document = parser.parseFromString(assignment.description, "text/html");
     const anchorTags = document.querySelectorAll("a");
-    const downloadableRegex = /https:\/\/oc\.sjtu\.edu\.cn\/courses\/(\d+)\/files\/(\d+)/g;
-    const id = assignment.id;
-    if (!nextLinksMap[id]) {
-      nextLinksMap[id] = [];
-    }
-    const links = nextLinksMap[id];
-    anchorTags.forEach((anchorTag) => {
-      anchorTag.setAttribute("target", "_blank");
-      const result = anchorTag.href.match(downloadableRegex);
-      if (result && result.length > 0) {
-        const urlObj = new URL(anchorTag.href);
-        const params = new URLSearchParams(urlObj.search);
-        const url = result[0] + "/download?" + params;
-        links.push({
-          url,
-          display_name: anchorTag.text,
-          key: url,
-        } as Attachment);
+    const links = new Map<number, AssignmentFileLink>();
+    anchorTags.forEach(anchor => {
+      anchor.setAttribute("target", "_blank");
+      const href = anchor.getAttribute("href");
+      if (!href) return;
+      let url: URL;
+      try {
+        url = new URL(href, baseURL.data);
+      } catch {
+        return;
+      }
+      if (url.origin !== new URL(baseURL.data).origin || url.username || url.password) return;
+      const match = url.pathname.match(/^\/courses\/(\d+)\/files(?:\/(\d+)(?:\/(?:download|preview|file_preview))?)?\/?$/);
+      if (!match) return;
+      const courseId = positiveReferenceId(match[1]);
+      const fileId = positiveReferenceId(match[2] ?? url.searchParams.get("preview"));
+      if (courseId && fileId && !links.has(fileId)) {
+        links.set(fileId, { courseId, fileId, label: anchor.textContent?.trim() || "课程文件" });
       }
     });
+    nextLinksMap[assignment.id] = [...links.values()];
     assignment.description = document.body.innerHTML;
   };
 
@@ -298,6 +318,14 @@ export default function AssignmentsPage() {
     );
   const current = queue.find((row) => row.assignment.id === focusedAssignmentId) ?? queue[0];
   const currentId = current?.assignment.id;
+  const assignmentReference = (assignment: Assignment): AgentReference => ({
+    id: "assignment:" + assignment.course_id + ":" + assignment.id, kind: "assignment",
+    courseId: assignment.course_id, assignmentId: assignment.id, label: assignment.name,
+  });
+  usePageContext(selectedCourse ? {
+    courseId: selectedCourse.id,
+    references: current ? [assignmentReference(current.assignment)] : [],
+  } : undefined);
   const reader = useRef<HTMLElement>(null);
   const index = useRef<HTMLElement>(null);
 
@@ -339,10 +367,12 @@ export default function AssignmentsPage() {
     }
   };
 
-  const renderAttachments = (rows: Attachment[], submitted = false) =>
-    rows.map((attachment) => (
+  const renderFile = (file: File, files: File[], courseId: number, attachment?: Attachment) => (
       <Stack
-        key={attachment.id ?? attachment.key}
+        key={file.id}
+        data-quick-look="" onMouseEnter={event => onHoverEntry(file, files, event.currentTarget)}
+        onMouseMove={event => onHoverEntry(file, files, event.currentTarget)}
+        onMouseLeave={onLeaveEntry}
         direction="row"
         alignItems="center"
         flexWrap="wrap"
@@ -353,13 +383,18 @@ export default function AssignmentsPage() {
           component="button"
           underline="hover"
           sx={{ textAlign: "left", flex: "1 1 180px", overflowWrap: "anywhere" }}
-          onMouseEnter={() => onHoverEntry(attachmentToFile(attachment), rows.map(attachmentToFile))}
-          onMouseLeave={onLeaveEntry}
-          onClick={() => setPreviewEntry(attachmentToFile(attachment), rows.map(attachmentToFile))}
+          {...agentDock.referenceDragProps(file.id > 0 ? {
+            kind: "file", id: "ui-file-" + file.id, fileId: file.id, courseId,
+            label: file.display_name,
+          } : undefined, baseURL.data)}
+          onClick={event => {
+            if (!event.detail || !agentDock.isReferenceDragClick(event.currentTarget))
+              setPreviewEntry(file, files);
+          }}
         >
-          {attachment.display_name}
+          {file.display_name}
         </MuiLink>
-        {submitted && (
+        {attachment && (
           <Typography variant="caption" color={attachment.late ? "warning.main" : "text.secondary"}>
             {formatCompactDate(attachment.submitted_at)} · {attachment.late ? "迟交" : "按时提交"}
           </Typography>
@@ -367,23 +402,21 @@ export default function AssignmentsPage() {
         <Button
           size="small"
           startIcon={<VisibilityOutlinedIcon />}
-          onClick={() => setPreviewEntry(attachmentToFile(attachment), rows.map(attachmentToFile))}
+          onClick={() => setPreviewEntry(file, files)}
         >
           预览
         </Button>
-        {attachment.url && (
+        {file.url && (
           <Button
             size="small"
-            startIcon={<FileDownloadRoundedIcon />}
-            onClick={() => void handleDownloadAttachment(attachment)}
+            startIcon={<DownloadIcon size={16} />}
+            onClick={() => void handleDownloadAttachment(file)}
           >
             下载
           </Button>
         )}
       </Stack>
-    ));
-
-
+    );
 
   const renderAssignment = (assignment: Assignment) => {
     if (!selectedCourse) return null;
@@ -395,6 +428,7 @@ export default function AssignmentsPage() {
         late: submission.late,
         key: attachment.id,
       })) ?? [];
+    const submittedFiles = attachments.map(attachmentToFile);
     const submissionComments = submission?.submission_comments ?? [];
     const dates = staff ? getBaseDate(assignment.all_dates) ?? assignment : assignment;
     const now = dayjs();
@@ -409,40 +443,17 @@ export default function AssignmentsPage() {
       [overdue ? "已截止" : "截止", formatCompactDate(dates.due_at)],
       [closed ? "已关闭" : "关闭", lock && due?.isSame(lock) ? "" : formatCompactDate(dates.lock_at)],
     ].filter(([, value]) => value);
-    const needsSubmission =
-      !assignment.submission_types.includes("none") && !assignment.submission_types.includes("not_graded");
-    const submitted =
-      Boolean(submission?.submitted_at) ||
-      submission?.workflow_state === "submitted" ||
-      submission?.workflow_state === "pending_review" ||
-      submission?.workflow_state === "graded";
-    const late = submitted && submission?.late;
+    const { required, redo, submitted: hasAttempt, graded, missing, unfinished } = assignmentSubmissionState(assignment);
+    const submitted = hasAttempt || (graded && !missing);
     const grade = submission?.grade?.trim();
-    const missed = needsSubmission && !!submission && !submitted && (closed || overdue);
-    const submissionLabel = submission?.excused ? "已免除" : !needsSubmission
-      ? "无需提交"
-      : submitted
-      ? late
-        ? "已提交（迟交）"
-        : "已提交"
-      : missed
-      ? overdue
-        ? "已截止 · 未提交"
-        : "已关闭 · 未提交"
-      : upcoming
-      ? "尚未开放"
-      : getAssignmentStatus(assignment, true, now).label;
+    const missed = unfinished && (missing || (submission?.workflow_state === "unsubmitted" && (closed || overdue)));
+    const status = getAssignmentStatus(assignment, true, now);
     const stats = assignment.score_statistics;
     const points = assignment.points_possible;
     const pointsGrade = assignment.grading_type === "points";
-    const allowSubmit = !staff && !!submission && !submission.excused && !assignment.locked_for_user && needsSubmission && !closed && !overdue && !upcoming;
-    const reference: AgentReference = {
-      id: `assignment:${selectedCourse.id}:${assignment.id}`,
-      kind: "assignment",
-      courseId: selectedCourse.id,
-      assignmentId: assignment.id,
-      label: assignment.name,
-    };
+    const allowSubmit = !staff && !!submission && !submission.excused && !assignment.locked_for_user && required && assignment.published !== false &&
+      assignment.submission_types?.includes("online_upload") && !closed && !overdue && !upcoming;
+    const reference = assignmentReference(assignment);
 
     return (
       <Box
@@ -549,7 +560,7 @@ export default function AssignmentsPage() {
             >
               修改日期
             </Button>
-          ) : allowSubmit && !submitted ? (
+          ) : allowSubmit && (redo || (!submitted && (submission?.workflow_state === "unsubmitted" || (graded && missing)))) ? (
             <Button
               size="small"
               variant="contained"
@@ -558,11 +569,11 @@ export default function AssignmentsPage() {
                 setSubmissionTarget({ courseId: selectedCourseId, assignment });
               }}
             >
-              提交作业
+              {redo ? "重新提交" : missing ? "补交作业" : "提交作业"}
             </Button>
           ) : (
             <Typography variant="body2" color={missed ? "warning.main" : "text.secondary"}>
-              {submissionLabel}
+              {status.label}
             </Typography>
           )}
         </Stack>
@@ -598,7 +609,8 @@ export default function AssignmentsPage() {
               <Typography variant="subtitle1" sx={{ fontWeight: 700, mb: 1.25 }}>
                 作业附件
               </Typography>
-              {renderAttachments(linksMap[assignment.id])}
+              {linksMap[assignment.id].map(link => <LinkedFileRow key={link.fileId} link={link}
+                render={file => renderFile(file, [file], link.courseId)} />)}
             </Box>
           )}
 
@@ -642,13 +654,13 @@ export default function AssignmentsPage() {
               <Typography variant="subtitle1" fontWeight={700}>
                 我的提交
               </Typography>
-              {renderAttachments(attachments, true)}
+              {submittedFiles.map((file, index) => renderFile(file, submittedFiles, selectedCourseId, attachments[index]))}
               {!attachments.length && submission?.submitted_at && (
                 <Typography variant="body2" color="text.secondary">
                   {formatCompactDate(submission.submitted_at)}
                 </Typography>
               )}
-              {submitted && allowSubmit && (
+              {submitted && !redo && allowSubmit && (
                 <Button
                   size="small"
                   sx={{ mt: 1 }}
@@ -813,12 +825,15 @@ export default function AssignmentsPage() {
                             <Stack direction="row" alignItems="center" gap={.65} color={color} flexWrap="wrap">
                               {!staff && <Icon sx={{ fontSize: 15 }} />}
                               <Typography variant="caption" fontWeight={650}>{status}</Typography>
-                              {countdown && <Typography variant="caption" sx={{ ml: "auto", fontWeight: 650 }}>{countdown}</Typography>}
                             </Stack>
                             <Typography variant="body2" fontWeight={650} sx={{ overflowWrap: "anywhere" }}>{assignment.name}</Typography>
-                            <Stack direction="row" alignItems="center" gap={.75} color="text.secondary">
-                              <Clock3 size={13} /><Typography variant="caption" sx={{ fontVariantNumeric: "tabular-nums" }}>{date}</Typography>
-                            </Stack>
+                            <Tooltip title={countdown ? date : ""} describeChild>
+                              <Stack direction="row" alignItems="center" gap={.75} color={countdown ? color : "text.secondary"}>
+                                <Clock3 size={13} /><Typography variant="caption" sx={{ fontVariantNumeric: "tabular-nums" }}>
+                                  {countdown ?? date}
+                                </Typography>
+                              </Stack>
+                            </Tooltip>
                           </ButtonBase>
                         </Box>
                       ))}

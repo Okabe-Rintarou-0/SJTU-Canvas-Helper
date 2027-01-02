@@ -1,7 +1,7 @@
 ﻿import type { PreviewRendererProps, PreviewDocument } from "../lib/preview_format";
 import { Box, CircularProgress, Stack, Typography } from "@mui/material";
-import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { PDFDocumentProxy } from "pdfjs-dist";
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from "pdfjs-dist";
 import { Document, Page, pdfjs } from "react-pdf";
 import pdfWorkerSrc from "pdfjs-dist/build/pdf.worker.min.js?url";
 import "react-pdf/dist/Page/AnnotationLayer.css";
@@ -11,6 +11,7 @@ import { FilePreviewContext } from "./preview_pdf_question";
 import PdfSelectionAction from "./pdf_selection_action";
 import RendererShell from "./renderer_shell";
 import PagedControls from "./paged_controls";
+import { usePageMotion, type PageMotion } from "./use_page_motion";
 import { usePreviewZoom } from "./use_preview_zoom";
 import { useTextHighlights } from "./use_text_highlights";
 import { getPdfAnchoredTop, getPdfPageLayout, getPdfPageWindow, pageAt } from "../lib/pdf_page_window";
@@ -30,6 +31,67 @@ function limitCanvasSize(width: number, ratio: number) {
     const limit = Math.sqrt(12_000_000 / (width * width * ratio));
     return limit < (window.devicePixelRatio || 1) ? limit : undefined;
 }
+
+// Fast scrolling only needs a small raster. Keep the last bitmap on screen
+// until React-PDF has finished painting the full-resolution replacement.
+function ScrollPreview({ pdf, number, paused }: { pdf: PDFDocumentProxy; number: number; paused: boolean }) {
+    const canvasRef = useRef<HTMLCanvasElement>(null);
+    useLayoutEffect(() => {
+        const canvas = canvasRef.current;
+        if (!canvas || paused) return;
+        let disposed = false;
+        let page: PDFPageProxy | undefined;
+        let task: RenderTask | undefined;
+        async function paint(target: HTMLCanvasElement) {
+            const source = await pdf.getPage(number);
+            if (disposed) return;
+            page = source;
+            const bounds = source.getViewport({ scale: 1 });
+            const viewport = source.getViewport({ scale: 920 / Math.max(bounds.width, bounds.height) });
+            target.width = Math.max(1, Math.floor(viewport.width));
+            target.height = Math.max(1, Math.floor(viewport.height));
+            const context = target.getContext("2d", { alpha: false });
+            if (!context) return;
+            task = source.render({ canvasContext: context, viewport });
+            await task.promise;
+            if (!disposed) target.style.visibility = "visible";
+        }
+        // Cancellation is expected when a page leaves the window. The full
+        // renderer handles errors for pages the reader actually stops on.
+        void paint(canvas).catch(() => {});
+        return () => {
+            disposed = true;
+            task?.cancel();
+            page?.cleanup();
+        };
+    }, [pdf, number, paused]);
+
+    return <canvas aria-hidden ref={canvasRef} style={{
+        visibility: "hidden", position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none",
+    }} />;
+}
+
+const PdfSheet = memo(function PdfSheet({ pdf, number, width, ratio, motion }: {
+    pdf: PDFDocumentProxy; number: number; width: number; ratio: number; motion: PageMotion;
+}) {
+    // Never downgrade an already mounted page or remove its selectable text.
+    const [stage, setStage] = useState(motion === "seeking" ? "skipped" : motion === "skimming" ? "preview" : "ready");
+    if (stage === "skipped" && motion !== "seeking") setStage(motion === "reading" ? "ready" : "preview");
+    if (stage === "preview" && motion === "reading") setStage("refining");
+    const finish = useCallback(() => setStage("ready"), []);
+    if (stage === "skipped") return <Box aria-hidden style={{ width, height: Math.max(1, Math.floor(width * ratio)) }}
+        sx={{ display: "grid", placeItems: "center", bgcolor: "action.hover", color: "text.secondary", typography: "body2" }}>
+        {number}
+    </Box>;
+    return <Box sx={{ position: "relative", bgcolor: "white", boxShadow: 1 }}
+        style={{ width, height: Math.max(1, Math.floor(width * ratio)) }}>
+        {stage !== "preview" && <Page pageNumber={number} width={width}
+            devicePixelRatio={limitCanvasSize(width, ratio)}
+            renderAnnotationLayer renderTextLayer loading={null}
+            onRenderSuccess={finish} onLoadError={finish} onRenderError={finish} />}
+        {stage !== "ready" && <ScrollPreview pdf={pdf} number={number} paused={stage === "refining"} />}
+    </Box>;
+});
 
 export default function PdfRenderer({ document: currentDocument }: PreviewRendererProps) {
     const { fileData, uri } = currentDocument;
@@ -71,6 +133,7 @@ function PdfViewer({ currentDocument, fileData }: {
     const { scale } = zoom;
     const [query, setQuery] = useState("");
     const highlights = useTextHighlights(containerRef, query, ".react-pdf__Page__textContent");
+    const { motion, track, stop } = usePageMotion();
     const [viewport, setViewport] = useState({ top: 0, height: 0, width: 900 });
     const width = Math.max(1, Math.floor(viewport.width * scale));
     const layout = useMemo(() => getPdfPageLayout(ratios, width), [ratios, width]);
@@ -84,10 +147,14 @@ function PdfViewer({ currentDocument, fileData }: {
     const numPages = pdf?.numPages ?? 0;
     const currentPage = pageAt(layout.offsets, viewport.top + 1) + 1;
     const position = pdfPreview?.position;
+    const positionChanged = pdfPreview?.positionChanged;
     const initialPage = useRef(position?.current.page);
     useLayoutEffect(() => {
-        if (position && ratios.length) position.current.page = currentPage;
-    }, [currentPage, position, ratios.length]);
+        if (position && ratios.length && position.current.page !== currentPage) {
+            position.current.page = currentPage;
+            positionChanged?.();
+        }
+    }, [currentPage, position, positionChanged, ratios.length]);
     const readPage = useCallback(async (number: number) => {
         if (!pdf) return "";
         const page = await pdf.getPage(number);
@@ -213,11 +280,17 @@ function PdfViewer({ currentDocument, fileData }: {
             // Ignore the queued event from our own jump: a newer link may already
             // be pending. A different scroll position reflects newer scroll intent.
             const resized = container.clientHeight !== viewportRef.current.height;
-            if (!resized && programmaticScrollRef.current !== container.scrollTop) pendingPageRef.current = null;
+            const manual = !resized && programmaticScrollRef.current !== container.scrollTop;
+            if (manual) pendingPageRef.current = null;
             programmaticScrollRef.current = null;
-            // Capture position without a layout read, even if zoom happens before RAF.
-            viewportRef.current = { ...viewportRef.current, top: container.scrollTop - pagesTopRef.current };
-            schedule();
+            const previous = viewportRef.current;
+            const top = container.scrollTop - pagesTopRef.current;
+            viewportRef.current = { ...previous, top };
+            if (manual && track(top, previous.height) !== "reading") {
+                // Scroll events are already frame-aligned. Don't spend another
+                // frame measuring unchanged geometry before starting the paint.
+                setViewport(viewportRef.current);
+            } else schedule();
         };
         const observer = new ResizeObserver(schedule);
         observer.observe(container);
@@ -230,7 +303,7 @@ function PdfViewer({ currentDocument, fileData }: {
             window.removeEventListener("resize", schedule);
             if (frame !== null) cancelAnimationFrame(frame);
         };
-    }, [measure]);
+    }, [measure, track]);
 
     // React-PDF 7.5's link service keeps the initial callback: read current geometry
     // through refs so links to unmounted pages also work after zoom and resize.
@@ -238,8 +311,9 @@ function PdfViewer({ currentDocument, fileData }: {
         if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= pageCountRef.current) return;
         // First-page links can be clicked before the rest of the geometry exists.
         // Keep only the latest valid target, scoped to this keyed document viewer.
+        stop();
         pendingPageRef.current = scrollToPage(pageIndex) ? null : pageIndex;
-    }, [scrollToPage]);
+    }, [scrollToPage, stop]);
     const requestedPage = pdfPreview?.pageRequest?.page ?? initialPage.current;
     const pageRequestKey = pdfPreview?.pageRequest?.key;
     useLayoutEffect(() => {
@@ -262,7 +336,6 @@ function PdfViewer({ currentDocument, fileData }: {
                     overflow: "auto",
                     overflowAnchor: "none",
                     "& > .react-pdf__Document": { flexShrink: 0 },
-                    "& .react-pdf__Page": { boxShadow: 1 },
                     ...highlights.style,
                     p: 2,
                     bgcolor: "background.default",
@@ -305,23 +378,13 @@ function PdfViewer({ currentDocument, fileData }: {
                                     style={{ top }}
                                     sx={{ position: "absolute", width: "100%", display: "grid", placeItems: "center" }}
                                 >
-                                    <Page
-                                        pageNumber={range.start + index + 1}
-                                        width={width}
-                                        devicePixelRatio={limitCanvasSize(width, ratios[range.start + index])}
-                                        renderAnnotationLayer
-                                        renderTextLayer
-                                    />
+                                    {pdf && <PdfSheet pdf={pdf} number={range.start + index + 1}
+                                        width={width} ratio={ratios[range.start + index]} motion={motion} />}
                                 </Box>
                             ))}
                         </Box>
                     )}
                 </Document>
-                {ratios.length > 0 && ratios.length < numPages ? (
-                    <Typography role="status" variant="body2" color="text.secondary" sx={{ flexShrink: 0 }}>
-                        正在准备其余 PDF 页面…
-                    </Typography>
-                ) : null}
                 {askAboutPdf && <PdfSelectionAction containerRef={containerRef}
                     ask={(excerpt) => askAboutPdf(excerpt, currentDocument)} />}
             </Stack>

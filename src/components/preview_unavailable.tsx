@@ -1,6 +1,8 @@
+import { DownloadIcon, RefreshIcon } from "../lib/action_icons";
 import { Button, Stack, Typography } from "@mui/material";
-import { Download, ExternalLink, FileQuestion, RefreshCw } from "lucide-react";
+import { ExternalLink, FileQuestion } from "lucide-react";
 import { open } from "@tauri-apps/plugin-shell";
+import { Link, useInRouterContext } from "react-router-dom";
 import { useState } from "react";
 
 export default function PreviewUnavailable({ document, fileName, failed, error, onDownload, downloading, onRetry }: {
@@ -12,6 +14,7 @@ export default function PreviewUnavailable({ document, fileName, failed, error, 
   downloading?: boolean;
   onRetry?: () => void;
 }) {
+  const inRouter = useInRouterContext();
   const url = document?.uri;
   const [openError, setOpenError] = useState(false);
   return (
@@ -23,11 +26,11 @@ export default function PreviewUnavailable({ document, fileName, failed, error, 
       <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>{fileName}</Typography>
       {error && <Typography variant="body2" role="alert" sx={{ overflowWrap: "anywhere" }}>{error}</Typography>}
       <Stack direction="row" flexWrap="wrap" justifyContent="center" gap={1} sx={{ mt: 1 }}>
-        {onRetry && <Button onClick={onRetry} size="small" variant="outlined" startIcon={<RefreshCw size={15} />}>重试</Button>}
-        {onDownload ? <Button size="small" variant="outlined" disabled={downloading} startIcon={<Download size={15} />} onClick={onDownload}>
+        {onRetry && <Button onClick={onRetry} size="small" variant="outlined" startIcon={<RefreshIcon size={15} />}>重试</Button>}
+        {onDownload ? <Button size="small" variant="outlined" disabled={downloading} startIcon={<DownloadIcon size={15} />} onClick={onDownload}>
           下载原文件
         </Button> : url && /^(?:https?:|blob:)/i.test(url) && (
-          <Button component="a" href={url} download={fileName} size="small" variant="outlined" startIcon={<Download size={15} />}>
+          <Button component="a" href={url} download={fileName} size="small" variant="outlined" startIcon={<DownloadIcon size={15} />}>
             下载原文件
           </Button>
         )}
@@ -37,6 +40,8 @@ export default function PreviewUnavailable({ document, fileName, failed, error, 
           </Button>
         )}
       </Stack>
+      {inRouter && !failed && /\.[a-z0-9_+-]+$/i.test(fileName) &&
+        <Button size="small" component={Link} to="/settings?focus=text">设置纯文本预览格式</Button>}
       {openError && <Typography color="error" variant="caption" role="alert">无法打开外部链接。</Typography>}
     </Stack>
   );

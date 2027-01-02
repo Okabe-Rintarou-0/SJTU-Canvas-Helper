@@ -1,5 +1,5 @@
+import { RefreshIcon } from "../lib/action_icons";
 import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
-import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
 import {
   Avatar,
   Box,
@@ -102,7 +102,7 @@ export default function CommentPanel({
         <Button
           size="small"
           variant="outlined"
-          startIcon={<RefreshRoundedIcon />}
+          startIcon={<RefreshIcon size={16} />}
           onClick={() => attachment.user_id != null && onRefresh?.(attachment.user_id)}
         >
           刷新评论

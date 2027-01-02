@@ -1,16 +1,12 @@
+import { DownloadIcon, RefreshIcon } from "../lib/action_icons";
 import CourseDirectory from "../components/course_directory";
 import { downloadCourseContext } from "../lib/downloads";
 import { DownloadCourseContext } from "../lib/download_context";
-import PageTaskLists from "../components/page_task_lists";
 import { enqueueTask } from "../lib/task_runtime";
-import { useLegacyTasks } from "../lib/task_hooks";
 import { invoke } from "@tauri-apps/api/core";
-import CloudDownloadRoundedIcon from "@mui/icons-material/CloudDownloadRounded";
-import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
 import OpenInNewRoundedIcon from "@mui/icons-material/OpenInNewRounded";
 import VisibilityOutlinedIcon from "@mui/icons-material/VisibilityOutlined";
 import RateReviewRoundedIcon from "@mui/icons-material/RateReviewRounded";
-import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
 import WarningAmberRoundedIcon from "@mui/icons-material/WarningAmberRounded";
 import {
   Alert,
@@ -20,8 +16,6 @@ import {
   Tabs,
   Box,
   Button,
-  Card,
-  CardContent,
   Checkbox,
   Chip,
   Collapse,
@@ -48,7 +42,6 @@ import { useEffect, useMemo, useState } from "react";
 import CommentPanel from "../components/comment_panel";
 import CourseFileSelector from "../components/course_file_selector";
 import CourseSelect from "../components/course_select";
-import FileDownloadTable from "../components/file_download_table";
 import GradeStatisticChart from "../components/grade_statistic";
 import BasicLayout from "../components/layout";
 import { WorkspaceHero } from "../components/workspace_hero";
@@ -66,7 +59,6 @@ import {
   Assignment,
   Attachment,
   File,
-  FileDownloadTask,
   GradeStatistic,
   LOG_LEVEL_ERROR,
   Option,
@@ -138,7 +130,6 @@ function SubmissionGrade({
   );
 }
 
-import { surfaceCardSx } from "../lib/styles";
 
 export default function SubmissionsPage() {
   const [messageApi, contextHolder] = useAppMessage();
@@ -147,7 +138,6 @@ export default function SubmissionsPage() {
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const { selectedCourseId, setSelectedCourseId } = useSelectedCourse();
   const [assignments, setAssignments] = useState<Assignment[]>([]);
-  const downloadTasks = useLegacyTasks<FileDownloadTask>("submissions", ["attachment"]);
   const [selectedAssignment, setSelectedAssignment] = useState<
     Assignment | undefined
   >(undefined);
@@ -344,7 +334,7 @@ export default function SubmissionsPage() {
     const course = selected ? downloadCourseContext(selected) : undefined;
     enqueueTask({
       id: `attachment:${selectedCourseId}:${file.uuid}`, name: file.display_name,
-      source: "submissions", kind: "attachment", data: { file },
+      source: "submissions", kind: "attachment",
       context: courses.data.find((course) => course.id === selectedCourseId)?.name,
       event: { channel: "download://progress", id: file.uuid },
       locks: [`save:${file.display_name}`], stage: "正在下载",
@@ -479,7 +469,7 @@ export default function SubmissionsPage() {
         <WorkspaceHero
           onBackToCourses={selectedCourse ? () => setSelectedCourseId(-1) : undefined}
           chipLabel="提交批改"
-          chipIcon={<CloudDownloadRoundedIcon />}
+          chipIcon={<DownloadIcon size={16} />}
           title="作业批改"
           aside={
             <Box
@@ -570,7 +560,7 @@ export default function SubmissionsPage() {
                 ) : null}
                 <Button
                   variant="outlined"
-                  startIcon={<RefreshRoundedIcon />}
+                  startIcon={<RefreshIcon size={16} />}
                   disabled={!selectedAssignment || operating}
                   onClick={async () => {
                     setOperating(true);
@@ -646,7 +636,7 @@ export default function SubmissionsPage() {
                   onClick={() => setOnlyUngraded(!onlyUngraded)}>只看未评分</Button>
                 <Typography variant="caption" color="text.secondary" sx={{ mr: "auto" }}>悬停文件按空格预览 · 输入分数后回车保存</Typography>
                 {selectedAttachments.length > 0 && <Button size="small" onClick={() => setSelectedAttachments([])}>清空选择</Button>}
-                <Button size="small" variant="contained" startIcon={<DownloadRoundedIcon />} disabled={!selectedAttachments.length}
+                <Button size="small" variant="contained" startIcon={<DownloadIcon size={16} />} disabled={!selectedAttachments.length}
                   onClick={handleDownloadSelectedAttachments}>下载所选 · {selectedAttachments.length}</Button>
               </Stack>
               {selectedAttachments.length > selectedVisible && <Typography variant="caption" color="text.secondary">
@@ -769,7 +759,7 @@ export default function SubmissionsPage() {
                                             void handleDownloadAttachment(attachment)
                                           }
                                         >
-                                          <DownloadRoundedIcon fontSize="small" />
+                                          <DownloadIcon size={16} />
                                         </IconButton>
                                       </Tooltip>
                                     ) : null}
@@ -865,19 +855,6 @@ export default function SubmissionsPage() {
               </Typography>}
             </Stack>}
         </>}
-
-        <PageTaskLists>
-          <Card sx={surfaceCardSx}>
-            <CardContent sx={{ p: { xs: 2.5, md: 3 } }}>
-              <Stack spacing={2}>
-                <Typography variant="h6" sx={{ fontWeight: 800 }}>
-                  下载任务
-                </Typography>
-                <FileDownloadTable tasks={downloadTasks} />
-              </Stack>
-            </CardContent>
-          </Card>
-        </PageTaskLists>
       </Stack>
     </BasicLayout>
   );

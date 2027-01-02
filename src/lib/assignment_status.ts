@@ -22,6 +22,20 @@ const hasPassed = (timestamp: string | null | undefined, now: Dayjs) =>
 
 export const unknownAssignmentStatus: AssignmentStatus = { label: "状态未知", Icon: HelpOutlineRoundedIcon, color: "default" };
 
+export function assignmentSubmissionState(assignment: Assignment) {
+  const { submission } = assignment;
+  // A reassignment can retain the previous submission and grade.
+  const redo = submission?.redo_request === true;
+  const submitted = Boolean(submission?.submitted_at) ||
+    submission?.workflow_state === "submitted" || submission?.workflow_state === "pending_review";
+  const graded = submission?.workflow_state === "graded";
+  const missing = submission?.missing === true || submission?.late_policy_status === "missing";
+  const required = !assignment.submission_types?.some(type => type === "none" || type === "not_graded");
+  const unfinished = required && !submission?.excused && assignment.published !== false &&
+    (redo || missing || (!submitted && !graded));
+  return { required, redo, submitted, graded, missing, unfinished };
+}
+
 export function getAssignmentStatus(assignment: Assignment, isStudent: boolean, now: Dayjs): AssignmentStatus {
   const { submission, needs_grading_count: gradingCount, submission_types: submissionTypes } = assignment;
   if (assignment.published === false) return { label: "未发布", Icon: LockOutlinedIcon, color: "default" };
@@ -33,12 +47,7 @@ export function getAssignmentStatus(assignment: Assignment, isStudent: boolean, 
   }
   if (submission?.excused) return { label: "已免除", Icon: RemoveCircleOutlineRoundedIcon, color: "default", resolved: true };
 
-  // A reassignment can retain the previous submission and grade.
-  const redo = submission?.redo_request === true;
-  const submitted = Boolean(submission?.submitted_at) ||
-    submission?.workflow_state === "submitted" || submission?.workflow_state === "pending_review";
-  const graded = submission?.workflow_state === "graded";
-  const missing = submission?.missing === true || submission?.late_policy_status === "missing";
+  const { required, redo, submitted, graded, missing } = assignmentSubmissionState(assignment);
   if (!redo) {
     if (missing && submitted) {
       return { label: `${graded ? "已评分" : "已提交"} · 标记缺交`, Icon: ErrorOutlineRoundedIcon, color: "warning", needsAction: true };
@@ -53,7 +62,7 @@ export function getAssignmentStatus(assignment: Assignment, isStudent: boolean, 
     if (submitted) {
       return { label: `已提交${late}`, Icon: CheckCircleOutlineRoundedIcon, color: "success", resolved: true };
     }
-    if (submissionTypes?.some((type) => type === "none" || type === "not_graded")) {
+    if (!required) {
       return { label: "无需提交", Icon: RemoveCircleOutlineRoundedIcon, color: "default", resolved: true };
     }
     // Missing data, or a workflow state we don't understand, cannot establish
@@ -80,7 +89,7 @@ export function getAssignmentStatus(assignment: Assignment, isStudent: boolean, 
   if (redo) return { label: "待重新提交", Icon: RadioButtonUncheckedRoundedIcon, color: "warning", needsAction: true };
   if (missing) return { label: "标记缺交", Icon: ErrorOutlineRoundedIcon, color: "error", needsAction: true };
   const onPaper = submissionTypes?.includes("on_paper");
-  return { label: onPaper ? "待线下提交" : "待提交", Icon: RadioButtonUncheckedRoundedIcon, color: "warning", needsAction: true };
+  return { label: onPaper ? "待线下提交" : submissionTypes?.includes("online_upload") ? "待提交" : "请在 Canvas 提交", Icon: RadioButtonUncheckedRoundedIcon, color: "warning", needsAction: true };
 }
 
 export function getRemainingTime(date: Dayjs, now: Dayjs) {

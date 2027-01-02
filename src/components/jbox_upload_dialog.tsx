@@ -1,3 +1,4 @@
+import { SaveToCloudIcon } from "../lib/action_icons";
 import FolderOpenRoundedIcon from "@mui/icons-material/FolderOpenRounded";
 import {
   Box,
@@ -43,7 +44,7 @@ export default function JBoxUploadDialog({
 }) {
   const [targetDir, setTargetDir] = useState(defaultDir);
   const [strategy, setStrategy] = useState<"overwrite" | "rename">(
-    defaultStrategy === "rename" ? "rename" : "overwrite",
+    defaultStrategy === "overwrite" ? "overwrite" : "rename",
   );
   const [convertPdf, setConvertPdf] = useState(false);
   const [pickingDir, setPickingDir] = useState(false);
@@ -55,13 +56,13 @@ export default function JBoxUploadDialog({
     <>
       <Dialog open onClose={close} fullWidth maxWidth="sm" aria-labelledby="jbox-upload-title">
         <DialogTitle id="jbox-upload-title">
-          {batch ? `上传 ${files.length} 个文件到交大云盘` : "上传到交大云盘"}
+          {batch ? `将 ${files.length} 个文件存到交大云盘` : "存到交大云盘"}
         </DialogTitle>
         <DialogContent dividers>
           <Stack spacing={2}>
             <Box>
               <Typography variant="caption" color="text.secondary">
-                {batch ? "待上传文件" : "文件名"}
+                {batch ? "所选文件" : "文件名"}
               </Typography>
               {batch ? (
                 <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>
@@ -118,8 +119,8 @@ export default function JBoxUploadDialog({
                 sx={{ m: 0 }}
                 label={
                   batch
-                    ? `将 ${convertibleCount} 个 Office 文档转换为 PDF 后上传`
-                    : "转换为 PDF 后上传"
+                    ? `将 ${convertibleCount} 个 Office 文档转换为 PDF 后保存`
+                    : "转换为 PDF 后保存"
                 }
                 control={
                   <Checkbox
@@ -134,7 +135,7 @@ export default function JBoxUploadDialog({
         </DialogContent>
         <DialogActions>
           <Button onClick={close}>取消</Button>
-          <Button
+          <Button startIcon={<SaveToCloudIcon size={16} />}
             variant="contained"
             autoFocus
             onClick={() =>
@@ -146,7 +147,7 @@ export default function JBoxUploadDialog({
               })
             }
           >
-            开始上传
+            存到云盘
           </Button>
         </DialogActions>
       </Dialog>

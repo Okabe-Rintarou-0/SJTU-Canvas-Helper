@@ -1,3 +1,4 @@
+import { Link, useInRouterContext } from "react-router-dom";
 import { SyncDestination, SyncHeading } from "./sync_destination";
 import { courseTitle } from "../lib/course_terms";
 import ArrowBackRoundedIcon from "@mui/icons-material/ArrowBackRounded";
@@ -16,7 +17,7 @@ import SchoolRoundedIcon from "@mui/icons-material/SchoolRounded";
 import {
   Accordion, AccordionDetails, AccordionSummary, Alert, Box, Button, Checkbox, Chip,
   CircularProgress, Dialog, DialogActions, DialogContent, FormControlLabel,
-  LinearProgress, MenuItem, Stack, TextField, Tooltip, Typography,
+  LinearProgress, MenuItem, Stack, TextField, Typography,
 } from "@mui/material";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -104,7 +105,8 @@ function SyncTaskRow({ task, showContext }: { task: Task; showContext: boolean }
       <Box sx={{ width: 20, flexShrink: 0, display: "grid", placeItems: "center" }}>
         {task.status === "running" ? <CircularProgress size={14} aria-hidden="true" /> : taskStatusIcons[task.status]}
       </Box>
-      <Stack direction="row" alignItems="baseline" spacing={0.75} sx={{ minWidth: 0, flex: 1 }}>
+      <Box sx={{ minWidth: 0, flex: 1, py: .5 }}>
+      <Stack direction="row" alignItems="baseline" spacing={0.75}>
         <Typography variant="body2" noWrap title={task.name} sx={{ minWidth: 0 }}>{task.name}</Typography>
         {showContext && task.context && (
           <Typography variant="caption" color="text.secondary" noWrap title={task.context} sx={{ minWidth: 0, maxWidth: "45%" }}>
@@ -112,11 +114,12 @@ function SyncTaskRow({ task, showContext }: { task: Task; showContext: boolean }
           </Typography>
         )}
       </Stack>
+      {task.status === "failed" && <Typography variant="caption" color="error" display="block" sx={{ overflowWrap: "anywhere" }}>
+        {task.error || "执行失败"}
+      </Typography>}
+      </Box>
       {task.status === "failed" ? (
         <Stack direction="row" alignItems="center" spacing={0.5} sx={{ flexShrink: 0 }}>
-          <Tooltip title={task.error ?? "执行失败"} describeChild>
-            <Typography variant="caption" color="error" tabIndex={0}>失败</Typography>
-          </Tooltip>
           <Button size="small" aria-label={"重试 " + task.name} onClick={() => taskManager.retry(task.id)}
             sx={{ minWidth: 0 }}>重试</Button>
         </Stack>
@@ -138,7 +141,7 @@ function coursesInCurrentTerm(courses: Course[], now: number) {
 }
 
 export default function FileSyncDialog({
-  course, courses, validScope, currentFolder, initialFolder, selection, targets, savePath, changeCloudStrategy, close, start, openLocalDir, openCloudDir,
+  course, courses, validScope, currentFolder, initialFolder, selection: selectedItems, targets, savePath, changeCloudStrategy, close, start, openLocalDir, openCloudDir,
 }: {
   course?: Course;
   courses: Course[];
@@ -154,11 +157,12 @@ export default function FileSyncDialog({
   openLocalDir?: (root: string, folder: string) => void;
   openCloudDir?: (root: string, folder: string) => void;
 }) {
+  const inRouter = useInRouterContext();
   const currentTermCourses = useMemo(() => coursesInCurrentTerm(courses, Date.now()), [courses]);
   const [step, setStep] = useState(0);
   const [target, setTarget] = useState<SyncTarget>("local");
   const [scope, setScope] = useState<SyncScope>(() => {
-    if (selection) return "selected";
+    if (selectedItems) return "selected";
     if (!validScope) return "term";
     if (!initialFolder) return "current";
     return initialFolder === currentFolder ? "folder" : "initial";
@@ -180,7 +184,8 @@ export default function FileSyncDialog({
   const scanVersion = useRef(0);
 
   const singleScope = scope === "selected" || scope === "current" || scope === "folder" || scope === "initial";
-  const selectionLabel = selection ? `已选 ${selection.files.length} 个文件 / ${selection.folders.length} 个文件夹` : "";
+  const selection = scope === "selected" ? selectedItems : undefined;
+  const selectionLabel = selectedItems ? `已选 ${selectedItems.files.length} 个文件 / ${selectedItems.folders.length} 个文件夹` : "";
   const scopeLabel: Record<SyncScope, string> = {
     selected: selectionLabel,
     current: course ? "当前课程 · " + courseTitle(course.name) : "全部我的文件",
@@ -191,7 +196,7 @@ export default function FileSyncDialog({
     custom: "自定义选择课程",
   };
   const targetLabel = target === "local" ? "本地目录" : "交大云盘";
-  const targetOverride = targetOverrides[target];
+  const targetOverride = selection ? targetOverrides[target] : undefined;
   const displayedTarget = targetOverride ?? (target === "local" ? targets?.localDir : targets?.cloudDir);
   const savedCloudStrategy = targets?.settings.cloudConflictStrategy === "rename" ? "rename" : "overwrite";
   const cloudStrategy = singleScope ? singleCloudStrategy ?? savedCloudStrategy : multiCloudStrategy;
@@ -331,23 +336,27 @@ export default function FileSyncDialog({
 
   return (
     <>
-    <Dialog open onClose={cancel} fullWidth maxWidth="md" aria-labelledby="file-sync-title">
+    <Dialog open onClose={cancel} fullWidth maxWidth={step === 0 ? "sm" : "md"} aria-labelledby="file-sync-title">
       <SyncHeading id="file-sync-title" title={selection ? "同步所选" : "同步 Canvas 文件"} step={step} onBack={backToConfig} />
       <DialogContent dividers>
         <Stack spacing={2}>
           {step === 0 ? (
             <>
               <SyncDestination target={target} onChange={setTarget} />
-              {selection ? <Typography variant="body2">{selectionLabel}</Typography> : (
-              <TextField select fullWidth size="small" label="同步范围" value={scope}
-                onChange={(event) => setScope(event.target.value as SyncScope)}>
-                {validScope && <MenuItem value="current">{scopeLabel.current}</MenuItem>}
-                {validScope && currentFolder && <MenuItem value="folder">{scopeLabel.folder}</MenuItem>}
-                {validScope && initialFolder && initialFolder !== currentFolder && <MenuItem value="initial">{scopeLabel.initial}</MenuItem>}
-                <MenuItem value="term">{scopeLabel.term}</MenuItem>
-                <MenuItem value="all">{scopeLabel.all}</MenuItem>
-                <MenuItem value="custom">{scopeLabel.custom}</MenuItem>
-              </TextField>)}
+              <Stack direction="row" gap={2} alignItems="center">
+                <Typography variant="subtitle2" sx={{ flexShrink: 0 }}>同步范围</Typography>
+                <TextField select size="small" variant="standard" sx={{ flex: 1, minWidth: 0 }}
+                  slotProps={{ select: { inputProps: { "aria-label": "同步范围" } } }} value={scope}
+                  onChange={(event) => { setScope(event.target.value as SyncScope); setSingleCloudStrategy(undefined); }}>
+                  {selectedItems && <MenuItem value="selected">{selectionLabel}</MenuItem>}
+                  {validScope && <MenuItem value="current">{scopeLabel.current}</MenuItem>}
+                  {validScope && currentFolder && <MenuItem value="folder">{scopeLabel.folder}</MenuItem>}
+                  {validScope && initialFolder && initialFolder !== currentFolder && <MenuItem value="initial">{scopeLabel.initial}</MenuItem>}
+                  <MenuItem value="term">{scopeLabel.term}</MenuItem>
+                  <MenuItem value="all">{scopeLabel.all}</MenuItem>
+                  <MenuItem value="custom">{scopeLabel.custom}</MenuItem>
+                </TextField>
+              </Stack>
               {scope === "custom" && (
                 <Stack>
                   <Stack role="group" aria-label="选择课程" sx={{ maxHeight: 220, overflow: "auto", px: 1 }}>
@@ -366,36 +375,37 @@ export default function FileSyncDialog({
                     onChange={(_, checked) => setIncludeMyFiles(checked)} />} />
                 </Stack>
               )}
-              <Box role="group" aria-label="同步目录预览" sx={{ p: 1.5, border: 1, borderColor: "divider", borderRadius: 1 }}>
-                <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>
-                  {singleScope ? (
-                    displayedTarget !== undefined ? <PathPreview target={target} path={displayedTarget} />
-                      : "正在读取同步目录…"
-                  ) : (
-                    <PathPreview target={target} path={multiRoot}
-                      suffix={selectedCourses.length === 0 && includePersonalFiles ? ["我的Canvas文件"] : [
-                        sharedTerm ? safeFileSegment(sharedTerm) : { placeholder: "<学期>" },
-                        { placeholder: "<课程名>" },
-                        "课件",
-                      ]} />
-                  )}
-                </Typography>
-                {selection && targets ? (
-                  <Stack direction="row" alignItems="center" sx={{ mt: 0.5 }} gap={0.75}>
-                    <Typography variant="caption" color="text.secondary" sx={{ flex: 1 }}>
-                      {targetOverride === undefined ? "默认同步目录" : "临时目录 · 仅用于本次同步"} · 保留课程子目录结构
-                    </Typography>
+              <Stack role="group" aria-label="同步目录预览" gap={0.5}>
+                <Stack direction="row" alignItems="center" gap={1.25} flexWrap="wrap">
+                  <FolderOpenRoundedIcon fontSize="small" color="action" />
+                  <Typography variant="body2" sx={{ minWidth: 0, flex: "1 1 180px", overflowWrap: "anywhere" }}>
+                    {singleScope ? (
+                      displayedTarget !== undefined ? <PathPreview target={target} path={displayedTarget} />
+                        : "正在读取同步目录…"
+                    ) : (
+                      <PathPreview target={target} path={multiRoot}
+                        suffix={selectedCourses.length === 0 && includePersonalFiles ? ["我的Canvas文件"] : [
+                          sharedTerm ? safeFileSegment(sharedTerm) : { placeholder: "<学期>" },
+                          { placeholder: "<课程名>" },
+                          "课件",
+                        ]} />
+                    )}
+                  </Typography>
+                  {selection && targets ? <>
                     <Button size="small" onClick={() => target === "local" ? void pickLocalDirectory() : setPickingCloudDir(true)}>
                       更改本次目录
                     </Button>
                     {targetOverride !== undefined && <Button size="small" onClick={() => {
-                      setTargetOverrides((previous) => ({ ...previous, [target]: undefined }));
+                      setTargetOverrides(previous => ({ ...previous, [target]: undefined }));
                     }}>恢复默认</Button>}
-                  </Stack>
-                ) : singleScope && target === "local" && (
-                  <Typography variant="caption" color="text.secondary">下载根目录可在「设置」中修改</Typography>
-                )}
-              </Box>
+                  </> : inRouter && target === "local" && !selection && (
+                    <Button size="small" component={Link} to="/settings?focus=downloads" onClick={cancel}>目录设置</Button>
+                  )}
+                </Stack>
+                {selection && <Typography variant="caption" color="text.secondary" sx={{ pl: 3.75 }}>
+                  {targetOverride === undefined ? "保留课程子目录结构" : "临时目录仅用于本次同步，保留课程子目录结构"}
+                </Typography>}
+              </Stack>
               {target === "cloud" && (
                 <TextField select size="small" label={selection ? "本次云盘更新方式" : "默认云盘更新方式"} value={cloudStrategy} onChange={(event) => {
                   const strategy = event.target.value as CloudUpdateStrategy;
@@ -515,7 +525,7 @@ export default function FileSyncDialog({
           ) : (
             <>
               {active ? (
-                <Alert severity="info">同步正在后台执行，你可以随时安全关闭此窗口或切换到其他页面，后续可在页面底部的「文件任务」中查看进度。</Alert>
+                <Alert severity="info">同步将在后台继续。关闭窗口或切换页面后，可在任务中心查看进度。</Alert>
               ) : failedTasks.length > 0 ? (
                 <Alert severity="warning">同步已结束：成功 {succeededCount} 项，失败 {failedTasks.length} 项。</Alert>
               ) : (

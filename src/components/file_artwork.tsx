@@ -27,12 +27,15 @@ export function FileArtwork({ file }: { file: File }) {
   return <Box component="span" aria-hidden="true" sx={{ display: "grid", placeItems: "center", height: 88 }}>
     <Box component="span" sx={{
       display: "grid", justifyItems: "center", alignContent: "center", gap: 0.25,
-      width: 62, height: 78, bgcolor: "background.paper", border: "1px solid", borderColor: "divider",
-      color: "text.secondary", borderRadius: "5px", fontSize: 10, fontWeight: 700, letterSpacing: ".06em",
-      boxShadow: "0 2px 5px rgba(21,35,60,.10)", position: "relative",
-      "&::after": { content: '""', position: "absolute", top: 0, right: 0, borderStyle: "solid",
-        borderWidth: "0 12px 12px 0", borderColor: "transparent", borderBottomColor: "divider" },
+      width: 62, height: 78, isolation: "isolate", position: "relative",
+      color: "text.secondary", fontSize: 10, fontWeight: 700, letterSpacing: ".06em",
+      filter: "drop-shadow(0 2px 3px rgba(21,35,60,.10))",
     }}>
+      <Box component="svg" viewBox="0 0 62 78" sx={{ position: "absolute", inset: 0, zIndex: -1, width: "100%", height: "100%" }}>
+        <Box component="path" d="M5 .5H47L61.5 15V73Q61.5 77.5 57 77.5H5Q.5 77.5 .5 73V5Q.5 .5 5 .5Z"
+          sx={{ fill: theme => theme.palette.background.paper, stroke: theme => theme.palette.divider }} />
+        <path d="M47 .5V11Q47 15 51 15H61.5Z" fill="currentColor" opacity=".2" />
+      </Box>
       {getBigFileIcon(file)}
       {extension && <Box component="span" data-extension={extension.toUpperCase()} sx={{ "&::after": { content: "attr(data-extension)" } }} />}
     </Box>

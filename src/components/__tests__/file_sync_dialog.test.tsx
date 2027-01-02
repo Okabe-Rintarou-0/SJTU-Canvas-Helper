@@ -83,11 +83,11 @@ it("tracks and retries run failures while cancelling only queued tasks from that
 
     expect(screen.getByText("执行同步")).toBeVisible();
     expect(screen.queryByRole("button", { name: "配置同步选项" })).not.toBeInTheDocument();
-    expect(screen.getByText(/同步正在后台执行，你可以随时安全关闭此窗口或切换到其他页面/)).toBeVisible();
+    expect(screen.getByText(/后台继续.*任务中心/)).toBeVisible();
     expect(await screen.findByRole("button", { name: "重试 资料.pdf" })).toBeVisible();
     const list = within(screen.getByRole("list", { name: "本次同步任务" }));
     expect(list.getAllByRole("listitem").map((row) => row.textContent)).toEqual([
-      "资料.pdf失败重试", "讲义.pdf正在下载 50%", "笔记.pdf等待执行",
+      expect.stringContaining("连接超时"), "讲义.pdf正在下载 50%", "笔记.pdf等待执行",
     ]);
     expect(list.queryByText(unrelated.name)).not.toBeInTheDocument();
     expect(screen.getByRole("progressbar", { name: "同步总进度" })).toHaveAttribute("aria-valuenow", "50");

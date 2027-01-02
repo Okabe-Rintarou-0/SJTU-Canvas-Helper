@@ -21,7 +21,7 @@ function tsvCell(value: string) {
 
 export default function SpreadsheetRenderer({ document: { fileType, fileData } }: PreviewRendererProps) {
   const reportFailure = useContext(PreviewErrorContext);
-  const position = useContext(FilePreviewContext)?.position;
+  const { position, positionChanged, pageRequest } = useContext(FilePreviewContext) ?? {};
   const zoom = usePreviewZoom(0.7, 2);
   const worker = useRef<Worker>();
   const content = useRef<HTMLDivElement>(null);
@@ -40,6 +40,14 @@ export default function SpreadsheetRenderer({ document: { fileType, fileData } }
   const term = query.trim();
   const matches = term && results?.sheet === sheet && results.query === term ? results.matches : undefined;
   const target = matches?.[index];
+  useEffect(() => {
+    if (!pageRequest?.sheet) return;
+    const index = sheets.findIndex(item => item.name === pageRequest.sheet);
+    if (index < 0) return;
+    setSheet(index);
+    setPage(1);
+    setColumn(0);
+  }, [pageRequest?.key, pageRequest?.sheet, sheets]);
 
   useEffect(() => {
     const fail = () => reportFailure?.("表格读取失败，请检查文件是否损坏或受密码保护。");
@@ -70,9 +78,13 @@ export default function SpreadsheetRenderer({ document: { fileType, fileData } }
 
   useEffect(() => {
     if (!info) return;
-    if (position) Object.assign(position.current, { sheet: info.name, page });
+    if (position) {
+      const changed = position.current.sheet !== info.name;
+      Object.assign(position.current, { sheet: info.name, page });
+      if (changed) positionChanged?.();
+    }
     worker.current?.postMessage({ type: "page", sheet, row, column, rowCount: ROWS, columnCount: COLUMNS } satisfies TableRequest);
-  }, [column, info, page, position, row, sheet]);
+  }, [column, info, page, position, positionChanged, row, sheet]);
 
   useEffect(() => {
     if (!term || !info) return;

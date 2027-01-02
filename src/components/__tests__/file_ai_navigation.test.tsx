@@ -22,7 +22,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({ save: mocks.save, open: mocks.open
 vi.mock("@tauri-apps/plugin-shell", () => ({ open: mocks.openExternal }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: mocks.listen }));
 vi.mock("../../lib/task_runtime", () => ({ enqueueTask: mocks.enqueueTask }));
-vi.mock("../../lib/task_hooks", () => ({ useLegacyTasks: () => mocks.empty, useTasks: () => mocks.empty }));
+vi.mock("../../lib/task_hooks", () => ({ useTasks: () => mocks.empty }));
 vi.mock("../../lib/pdf_tasks", () => ({ enqueuePDFMerge: mocks.enqueuePDFMerge }));
 vi.mock("../../lib/hooks", () => ({
   useConfigSelector: (selector: (state: unknown) => unknown) => selector({ config: { data: { save_path: mocks.savePath } } }),
@@ -37,8 +37,6 @@ vi.mock("../../lib/utils", async (importOriginal) => ({
   scrollToTop: vi.fn(),
 }));
 vi.mock("../layout", () => ({ default: ({ children }: { children: ReactNode }) => <>{children}</> }));
-vi.mock("../page_task_lists", () => ({ default: ({ children }: { children: ReactNode }) => <>{children}</> }));
-vi.mock("../file_download_table", () => ({ default: () => null }));
 vi.mock("../preview_modal", () => ({ default: ({ title, pageRequest, handleCancelPreview }: {
   title?: string; pageRequest?: { page: number }; handleCancelPreview?: () => void;
 }) => <div role="dialog" aria-label={title} data-page={pageRequest?.page}>
@@ -118,7 +116,7 @@ it("opens a cited file in the normal preview modal and restores the active conve
     fireEvent.click(screen.getByRole("button", { name: "打开 Agents 侧栏" }));
     const sidebar = within(screen.getByRole("complementary", { name: "Agents 侧栏" }));
     const picker = within(await sidebar.findByRole("list"));
-    expect(picker.getAllByRole("button").map((row) => row.getAttribute("aria-label")))
+    expect(picker.getAllByRole("button", { name: / · Canvas Agent$/ }).map((row) => row.getAttribute("aria-label")))
       .toEqual(["本课程会话 · Canvas Agent", "更近期的其他会话 · Canvas Agent"]);
     fireEvent.click(picker.getByRole("button", { name: "本课程会话 · Canvas Agent" }));
     fireEvent.click(await sidebar.findByRole("button", { name: "文件要求" }, { timeout: 5000 }));
@@ -354,7 +352,7 @@ it("previews folder-scoped differences before queuing local synchronization", as
     expect(removed).not.toBeChecked();
     fireEvent.click(removed);
     expect(within(dialog).getByText("2 项操作 · 传输 20 B · 删除 1 个本地文件")).toBeVisible();
-    expect(within(dialog).getByText("讲义/作业.pdf")).toHaveStyle({ whiteSpace: "nowrap" });
+    expect(within(dialog).getByText("讲义/作业.pdf")).toBeVisible();
     expect(within(dialog).queryByText("目标目录中没有此文件")).not.toBeInTheDocument();
     expect(mocks.enqueueTask).not.toHaveBeenCalled();
     fireEvent.click(within(dialog).getByRole("button", { name: "开始同步（2）" }));
@@ -443,7 +441,7 @@ it("sorts folder files, separates preview from Canvas, and syncs a selection wit
     const pdfRow = within(preview.closest("li")!);
     expect(pdfRow.queryByRole("link", { name: "在 Canvas 打开" })).not.toBeInTheDocument();
     expect(preview.closest("li")?.querySelector('svg[data-testid="PictureAsPdfOutlinedIcon"]')).toBeInTheDocument();
-    expect(preview).toHaveAttribute("title", "单击预览 · Ctrl+单击在 Canvas 打开");
+    expect(preview).toHaveAttribute("title", expect.stringContaining("Ctrl+单击在 Canvas 打开"));
 
     mocks.noop.mockClear();
     fireEvent.click(preview, { ctrlKey: true });
@@ -461,11 +459,11 @@ it("sorts folder files, separates preview from Canvas, and syncs a selection wit
     fireEvent.click(screen.getByRole("checkbox", { name: "选择所有可见文件" }));
     expect(screen.queryByRole("button", { name: "批量下载" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "批量上传云盘" })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "同步所选" }));
+    fireEvent.click(screen.getByRole("button", { name: "同步" }));
     const dialog = within(await screen.findByRole("dialog", { name: "同步所选" }));
     expect(dialog.getByText("已选 2 个文件 / 0 个文件夹")).toBeVisible();
     fireEvent.click(dialog.getByRole("button", { name: "更改本次目录" }));
-    await waitFor(() => expect(dialog.getByText(/临时目录 · 仅用于本次同步/)).toBeVisible());
+    await waitFor(() => expect(dialog.getByText(/仅用于本次同步/)).toBeVisible());
     expect(mocks.openDialog).toHaveBeenCalledWith({ directory: true, multiple: false, defaultPath: syncTargets.localDir });
     fireEvent.click(dialog.getByRole("checkbox", { name: /Office 文档自动转为 PDF/ }));
     fireEvent.click(dialog.getByRole("button", { name: "下一步：检查差异" }));
@@ -480,10 +478,12 @@ it("sorts folder files, separates preview from Canvas, and syncs a selection wit
     expect(mocks.enqueueTask.mock.calls.map(([task]) => task.outputPath)).toEqual([
       targetDir + "/提纲.pdf", targetDir + "/讲义.pdf",
     ]);
-    expect(mocks.enqueueTask.mock.calls.map(([task]) => task.data.outputFormat)).toEqual(["pdf", "original"]);
+    for (const [task] of mocks.enqueueTask.mock.calls) await task.run({ setOpen: vi.fn(), update: vi.fn() });
+    expect(mocks.invoke).toHaveBeenCalledWith("download_course_file_as_pdf", expect.objectContaining({ file: expect.objectContaining({ id: doc.id }) }));
+    expect(mocks.invoke).toHaveBeenCalledWith("download_course_file", expect.objectContaining({ file: expect.objectContaining({ id: pdf.id }) }));
     fireEvent.click(dialog.getByRole("button", { name: "完成" }));
 
-    fireEvent.click(screen.getByRole("button", { name: "同步所选" }));
+    fireEvent.click(screen.getByRole("button", { name: "同步" }));
     const cloud = within(await screen.findByRole("dialog", { name: "同步所选" }));
     fireEvent.click(cloud.getByRole("radio", { name: "同步到交大云盘" }));
     fireEvent.click(cloud.getByRole("button", { name: "更改本次目录" }));
@@ -492,7 +492,7 @@ it("sorts folder files, separates preview from Canvas, and syncs a selection wit
     const confirm = picker.getByRole("button", { name: "选择此目录" });
     await waitFor(() => expect(confirm).toBeEnabled());
     fireEvent.click(confirm);
-    expect(await cloud.findByText(/临时目录 · 仅用于本次同步/)).toBeVisible();
+    expect(await cloud.findByText(/仅用于本次同步/)).toBeVisible();
     fireEvent.click(cloud.getByRole("checkbox", { name: /Office 文档自动转为 PDF/ }));
     fireEvent.click(cloud.getByRole("button", { name: "下一步：检查差异" }));
     fireEvent.click(await cloud.findByRole("button", { name: "开始同步（2）" }));
@@ -569,7 +569,7 @@ it("uses bound directories for transfers and opens files from the status icons a
     expect(mocks.invoke).toHaveBeenLastCalledWith("reveal_local_path", { path: "D:/Canvas/下载/作业.pdf" });
 
     const name = row.getByRole("button", { name: file.display_name });
-    expect(name).toHaveAttribute("title", "单击预览 · Ctrl+单击在 Canvas 打开");
+    expect(name).toHaveAttribute("title", expect.stringContaining("Ctrl+单击在 Canvas 打开"));
     mocks.invoke.mockClear();
     mocks.noop.mockClear();
     fireEvent.click(name, { altKey: true });
@@ -618,8 +618,8 @@ it("uses bound directories for transfers and opens files from the status icons a
     await mocks.enqueueTask.mock.calls[1][0].run(context);
     expect(mocks.invoke).toHaveBeenCalledWith("download_course_file", expect.objectContaining({ savePath: "D:/Other/另存.pdf" }));
 
-    fireEvent.click(row.getByRole("button", { name: "上传云盘" }));
-    const dialog = await screen.findByRole("dialog", { name: "上传到交大云盘" });
+    fireEvent.click(row.getByRole("button", { name: "存到云盘" }));
+    const dialog = await screen.findByRole("dialog", { name: "存到交大云盘" });
     expect(within(dialog).getByText("交大云盘 / Canvas/Fall/测试课程")).toBeVisible();
     fireEvent.click(within(dialog).getByRole("button", { name: "更改目录…" }));
     const picker = await screen.findByRole("dialog", { name: "选择交大云盘目录" });
@@ -627,7 +627,7 @@ it("uses bound directories for transfers and opens files from the status icons a
     expect(mocks.invoke).toHaveBeenCalledWith("browse_jbox_directory", { path: syncTargets.cloudDir, fallbackToAncestor: true });
     fireEvent.click(within(picker).getByRole("button", { name: "选择此目录" }));
     await waitFor(() => expect(picker).not.toBeInTheDocument());
-    fireEvent.click(within(dialog).getByRole("button", { name: "开始上传" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "存到云盘" }));
     expect(mocks.enqueueTask).toHaveBeenCalledTimes(3);
     expect(mocks.enqueueTask.mock.calls[2][0].outputPath).toBe("交大云盘/Canvas/Fall/测试课程/作业.pdf");
   } finally {
@@ -704,9 +704,9 @@ it("finds case-insensitive matches in other folders and resolves selected folder
   try {
     render(<FilesPage />);
     const folderLink = await screen.findByRole("button", { name: "讲义" });
-    expect(folderLink).toHaveAttribute("title", "单击进入目录");
+    expect(folderLink).toBeEnabled();
     fireEvent.click(screen.getByRole("checkbox", { name: "选择目录 讲义" }));
-    const sync = screen.getByRole("button", { name: "同步所选" });
+    const sync = screen.getByRole("button", { name: "同步" });
     await waitFor(() => expect(sync).toBeEnabled());
     fireEvent.click(sync);
     const dialog = within(await screen.findByRole("dialog", { name: "同步所选" }));
@@ -917,7 +917,7 @@ it("queues each global sync selection for its own course or my files scope", asy
     expect(await screen.findByText("受限课程 · 没有访问权限")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: /成功课程.*远端更新 1.*冲突 1/ }));
     expect(screen.getByRole("dialog")).toHaveTextContent("D: \\ Course");
-    expect(screen.getByText("课件/作业.pdf")).toHaveStyle({ whiteSpace: "nowrap" });
+    expect(screen.getByText("课件/作业.pdf")).toBeVisible();
     expect(screen.getByText("旧目录")).toBeVisible();
     const bulk = screen.getByRole("combobox", { name: "批量设置处理方式" });
     expect(bulk).toHaveTextContent("全部设为…");

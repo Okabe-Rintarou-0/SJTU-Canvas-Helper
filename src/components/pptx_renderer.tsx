@@ -9,8 +9,57 @@ import type { PresentationTiming, SlidePhase, SlideRequest, SlideResponse, Slide
 import { FilePreviewContext } from "./preview_pdf_question";
 import { PreviewErrorContext } from "./preview_error";
 import PagedControls from "./paged_controls";
+import { usePageMotion } from "./use_page_motion";
 import { usePreviewZoom } from "./use_preview_zoom";
 import RendererShell from "./renderer_shell";
+
+// Keep the original presentation inside an isolated image. The selectable
+// overlay copies only text geometry, never markup, styles, URLs or handlers.
+const geometry = ["x", "y", "dx", "dy", "transform", "text-anchor", "font-family", "font-size",
+  "font-weight", "font-style", "letter-spacing", "textLength", "lengthAdjust", "baseline-shift"];
+type RenderedSlide = { url: string; layer?: SVGSVGElement };
+
+function textLayer(svg: string) {
+  if (!svg.includes("<text")) return;
+  const root = new DOMParser().parseFromString(svg, "image/svg+xml").documentElement;
+  if (root.localName !== "svg") return;
+  const ns = "http://www.w3.org/2000/svg";
+  const layer = document.createElementNS(ns, "svg");
+  layer.setAttribute("viewBox", root.getAttribute("viewBox") || `0 0 ${root.getAttribute("width")} ${root.getAttribute("height")}`);
+  layer.setAttribute("fill", "transparent");
+  function copy(source: Element, parent: SVGElement) {
+    for (const child of source.childNodes) {
+      if (child.nodeType === Node.TEXT_NODE && ["text", "tspan"].includes(parent.localName)) {
+        parent.append(child.textContent ?? "");
+        continue;
+      }
+      if (!(child instanceof Element) || child.getAttribute("aria-hidden") === "true") continue;
+      const tag = child.localName;
+      if (tag !== "g" && tag !== "a" && tag !== "text" && tag !== "tspan") continue;
+      const part = document.createElementNS(ns, tag === "a" ? "g" : tag);
+      for (const name of geometry) {
+        const value = child.getAttribute(name);
+        if (value) part.setAttribute(name, value);
+      }
+      copy(child, part);
+      if (part.hasChildNodes()) parent.append(part);
+    }
+  }
+  copy(root, layer);
+  if (layer.hasChildNodes()) return layer;
+}
+
+function SlideText({ layer }: { layer: SVGSVGElement }) {
+  const host = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const node = host.current!;
+    node.replaceChildren(layer);
+    return () => node.replaceChildren();
+  }, [layer]);
+  return <Box ref={host} sx={{ position: "absolute", inset: 0, "& svg": { width: "100%", height: "100%" },
+    "& text": { whiteSpace: "pre", cursor: "text", userSelect: "text" },
+    "& ::selection": { backgroundColor: "rgba(55, 145, 240, .32)", color: "transparent" } }} />;
+}
 
 const padding = 12;
 const retainedSlideCount = 16;
@@ -28,7 +77,7 @@ export default function PptxRenderer({ document }: PreviewRendererProps) {
 
 function SlidePreview({ document: { uri, fileData } }: PreviewRendererProps) {
   const reportFailure = useContext(PreviewErrorContext);
-  const { pageRequest, preparation, position } = useContext(FilePreviewContext) ?? {};
+  const { pageRequest, preparation, position, positionChanged } = useContext(FilePreviewContext) ?? {};
   const remoteSize = preparation?.remoteSize;
   const zoom = usePreviewZoom();
   const textRequests = useRef(new Map<number, ((text?: string) => void)[]>());
@@ -43,6 +92,7 @@ function SlidePreview({ document: { uri, fileData } }: PreviewRendererProps) {
   const worker = useRef<Worker>();
   const pending = useRef<number>();
   const scrollRef = useRef<HTMLDivElement>(null);
+  const { motion, track, stop } = usePageMotion();
   const appliedRequest = useRef<string>();
   const firstPreview = useRef<{
     started: number;
@@ -53,7 +103,7 @@ function SlidePreview({ document: { uri, fileData } }: PreviewRendererProps) {
   }>();
   const [phase, setPhase] = useState<SlidePhase | "initializing">("initializing");
   const [metadata, setMetadata] = useState<{ total: number; ratio: number }>();
-  const [slides, setSlides] = useState(new Map<number, string | null>());
+  const [slides, setSlides] = useState(new Map<number, RenderedSlide | null>());
   const [viewport, setViewport] = useState({ top: 0, height: 0, width: 0 });
 
   const ratios = useMemo(() => Array<number>(metadata?.total ?? 0).fill(metadata?.ratio ?? 9 / 16), [metadata]);
@@ -70,8 +120,11 @@ function SlidePreview({ document: { uri, fileData } }: PreviewRendererProps) {
   const currentIndex = Math.min(Math.max(0, ratios.length - 1), Math.floor(Math.max(0, top) / (slideHeight + PDF_PAGE_GAP)));
 
   useLayoutEffect(() => {
-    if (position && metadata) position.current.page = currentIndex + 1;
-  }, [position, metadata, currentIndex]);
+    if (position && metadata && position.current.page !== currentIndex + 1) {
+      position.current.page = currentIndex + 1;
+      positionChanged?.();
+    }
+  }, [position, metadata, currentIndex, positionChanged]);
 
   const measure = useCallback(() => {
     const element = scrollRef.current;
@@ -90,27 +143,32 @@ function SlidePreview({ document: { uri, fileData } }: PreviewRendererProps) {
     };
     const observer = new ResizeObserver(schedule);
     observer.observe(element);
-    element.addEventListener("scroll", schedule, { passive: true });
+    const onScroll = () => {
+      if (track(element.scrollTop, element.clientHeight) === "reading") schedule();
+      else measure();
+    };
+    element.addEventListener("scroll", onScroll, { passive: true });
     measure();
     return () => {
       observer.disconnect();
-      element.removeEventListener("scroll", schedule);
+      element.removeEventListener("scroll", onScroll);
       if (frame !== undefined) cancelAnimationFrame(frame);
     };
-  }, [measure]);
+  }, [measure, track]);
 
   useLayoutEffect(() => {
     const element = scrollRef.current;
     if (!element?.clientHeight || !viewport.width || !metadata) return;
     if (pageRequest && requestedIndex !== undefined) {
       if (requestedTop !== undefined) element.scrollTop = padding + requestedTop;
+      stop();
       appliedRequest.current = pageRequest.key;
     } else if (previousLayout.current !== layout && previousLayout.current.offsets.length) {
       element.scrollTop = padding + getPdfAnchoredTop(previousLayout.current, layout, element.scrollTop - padding);
     }
     previousLayout.current = layout;
     measure();
-  }, [metadata, layout, pageRequest, requestedIndex, requestedTop, viewport.width, measure]);
+  }, [metadata, layout, pageRequest, requestedIndex, requestedTop, viewport.width, measure, stop]);
 
   useEffect(() => {
     const timing = { started: performance.now(), phase: "initializing" as SlidePhase | "initializing" };
@@ -132,7 +190,7 @@ function SlidePreview({ document: { uri, fileData } }: PreviewRendererProps) {
       return;
     }
     let cancelled = false;
-    const cache = new Map<number, string | null>();
+    const cache = new Map<number, RenderedSlide | null>();
     const requests = textRequests.current;
     worker.current = preview;
     pending.current = undefined;
@@ -163,13 +221,13 @@ function SlidePreview({ document: { uri, fileData } }: PreviewRendererProps) {
       if (data.type === "slide" && firstPreview.current) firstPreview.current.slide ??= data.timing;
       const url = data.type === "slide" ? URL.createObjectURL(new Blob([data.svg], { type: "image/svg+xml" })) : null;
       const old = cache.get(index);
-      if (old) URL.revokeObjectURL(old);
-      cache.set(index, url);
+      if (old) URL.revokeObjectURL(old.url);
+      cache.set(index, url && data.type === "slide" ? { url, layer: textLayer(data.svg) } : null);
       const { start, end } = rangeRef.current;
       for (const [cachedIndex, cachedUrl] of cache) {
         if (cache.size <= retainedSlideCount) break;
         if (cachedIndex >= start && cachedIndex < end) continue;
-        if (cachedUrl) URL.revokeObjectURL(cachedUrl);
+        if (cachedUrl) URL.revokeObjectURL(cachedUrl.url);
         cache.delete(cachedIndex);
       }
       setSlides(new Map(cache));
@@ -188,7 +246,7 @@ function SlidePreview({ document: { uri, fileData } }: PreviewRendererProps) {
       requests.clear();
       worker.current = undefined;
       pending.current = undefined;
-      for (const url of cache.values()) if (url) URL.revokeObjectURL(url);
+      for (const url of cache.values()) if (url) URL.revokeObjectURL(url.url);
       if (firstPreview.current === timing && !firstPreview.current.reported && timing.phase !== "initializing") {
         logDiagnostic(LOG_LEVEL_INFO, "preview.pptx", {
           outcome: "closed", phase: timing.phase, elapsedMs: Math.round(performance.now() - timing.started),
@@ -198,14 +256,16 @@ function SlidePreview({ document: { uri, fileData } }: PreviewRendererProps) {
   }, [uri, fileData, reportFailure, remoteSize]);
 
   useEffect(() => {
-    if (!metadata || !worker.current || pending.current !== undefined || !viewport.width) return;
+    if (!metadata || !worker.current || pending.current !== undefined || !viewport.width || motion === "seeking") return;
     const neighbours = Array.from({ length: range.end - range.start }, (_, offset) => range.start + offset)
-      .sort((a, b) => Math.abs(a - currentIndex) - Math.abs(b - currentIndex));
+      .filter(index => layout.offsets[index] < top + viewport.height && layout.offsets[index] + slideHeight > top
+        || motion === "reading")
+      .sort((a, b) => Number(a < currentIndex) - Number(b < currentIndex) || a - b);
     const index = neighbours.find((item) => !slides.has(item));
     if (index === undefined) return;
     pending.current = index;
     worker.current.postMessage({ index } satisfies SlideRequest);
-  }, [metadata, slides, range.start, range.end, currentIndex, viewport.width]);
+  }, [metadata, slides, range.start, range.end, currentIndex, viewport.width, motion, layout, top, viewport.height, slideHeight]);
 
   const reportFirstPreview = () => {
     const timing = firstPreview.current;
@@ -228,6 +288,7 @@ function SlidePreview({ document: { uri, fileData } }: PreviewRendererProps) {
   const jump = (page: number) => {
     const offset = layout.offsets[page - 1];
     if (scrollRef.current && offset !== undefined) {
+      stop();
       scrollRef.current.scrollTop = padding + offset;
       measure();
     }
@@ -245,18 +306,16 @@ function SlidePreview({ document: { uri, fileData } }: PreviewRendererProps) {
       </Box> : <Box data-pptx-pages style={{ height: layout.height, minHeight: layout.height + Math.max(0, viewport.height - slideHeight - padding), width }} sx={{ position: "relative", mx: "auto" }}>
         {layout.offsets.slice(range.start, range.end).map((offset, position) => {
           const index = range.start + position;
-          const url = slides.get(index);
+          const slide = slides.get(index);
           return <Box key={index} data-slide={index + 1} style={{ top: offset, height: slideHeight }}
             sx={{ position: "absolute", width: "100%", display: "grid", placeItems: "center", bgcolor: "background.paper", overflow: "hidden" }}>
-            {url ? <Box component="img" src={url} alt={`第 ${index + 1} 页幻灯片`} onError={() => reportFailure?.()} onLoad={reportFirstPreview}
-              sx={{ display: "block", width: "100%", height: "100%", objectFit: "contain" }} />
-              : url === null ? <Typography variant="body2" color="text.secondary">第 {index + 1} 页无法预览</Typography>
-                : <Stack spacing={1} alignItems="center">
-                  <CircularProgress size={24} aria-label={`正在读取第 ${index + 1} 页`} />
-                  {!slides.size && index === currentIndex && <Typography variant="body2" color="text.secondary" role="status">
-                    {phaseLabels[phase]}
-                  </Typography>}
-                </Stack>}
+            {slide ? <><Box component="img" draggable={false} src={slide.url} alt={`第 ${index + 1} 页幻灯片`} onError={() => reportFailure?.()} onLoad={reportFirstPreview}
+              sx={{ display: "block", width: "100%", height: "100%", objectFit: "contain", userSelect: "none" }} />
+              {slide.layer && <SlideText layer={slide.layer} />}</>
+              : slide === null ? <Typography variant="body2" color="text.secondary">第 {index + 1} 页无法预览</Typography>
+                : !slides.size && index === currentIndex && motion === "reading"
+                  ? <Typography variant="body2" color="text.secondary" role="status">{phaseLabels[phase]}</Typography>
+                  : <Typography variant="body2" color="text.secondary" aria-hidden>{index + 1}</Typography>}
           </Box>;
         })}
       </Box>}

@@ -47,29 +47,20 @@ export default function FileOrderSelectModal({
   };
 
   return (
-    <Dialog
-      open={open}
-      onClose={handleCancel}
-      fullWidth
-      maxWidth="md"
-      PaperProps={{
-        sx: {
-          borderRadius: "28px",
-        },
-      }}
-    >
-      <DialogTitle>合并文档</DialogTitle>
+    <Dialog open={open} onClose={handleCancel} fullWidth maxWidth="sm" aria-labelledby="merge-title">
+      <DialogTitle id="merge-title">合并文档</DialogTitle>
       <DialogContent dividers>
-        <Stack spacing={2}>
-          <TextField label="输出文件名" placeholder="留空使用默认文件名" value={fileName}
-            onChange={(event) => setFileName(event.target.value)} fullWidth autoFocus
-            slotProps={{ input: { endAdornment: <InputAdornment position="end">.pdf</InputAdornment> } }}
-          />
-          <Typography variant="body2" color="text.secondary">拖动文件以调整合并顺序。</Typography>
-          <DraggableList items={items} onDragEnd={setItems} />
+        <Stack direction="row" alignItems="baseline" justifyContent="space-between" gap={1} mb={0.5}>
+          <Typography variant="subtitle2">合并顺序</Typography>
+          <Typography variant="caption" color="text.secondary">拖动排序，或按空格后用方向键移动</Typography>
         </Stack>
+        <DraggableList items={items} onDragEnd={setItems} />
+        <TextField size="small" sx={{ mt: 2 }} label="输出文件名" placeholder="自动命名" value={fileName}
+          onChange={event => setFileName(event.target.value)} fullWidth
+          slotProps={{ input: { endAdornment: <InputAdornment position="end">.pdf</InputAdornment> } }}
+        />
       </DialogContent>
-      <DialogActions sx={{ px: 3, pb: 2.5 }}>
+      <DialogActions sx={{ px: 3, py: 1.5 }}>
         <Button onClick={handleCancel}>取消</Button>
         <Button variant="contained" disabled={items.length < 2} onClick={confirm}>
           开始合并

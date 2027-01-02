@@ -125,14 +125,6 @@ export function assignmentIsNotUnlocked(assignment: Assignment) {
   return locked;
 }
 
-export function assignmentNotNeedSubmit(assignment: Assignment) {
-  return (
-    !assignment.submission ||
-    assignment.submission_types.includes("none") ||
-    assignment.submission_types.includes("not_graded")
-  );
-}
-
 type FileIconStyle = { color: string } & ({ MuiIcon: SvgIconComponent } | { Icon: LucideIcon });
 
 const fileIconCategories: (FileIconStyle & { extensions: string[]; mime?: string })[] = [
