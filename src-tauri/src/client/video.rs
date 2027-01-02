@@ -1006,6 +1006,30 @@ fn get_cookie_value(cookies: &str, name: &str) -> Option<String> {
     })
 }
 
+pub(super) struct QrLogin {
+    uuid: String,
+    client: reqwest::Client,
+    jar: Arc<Jar>,
+}
+
+// A login page must never inherit an authenticated SSO session. Only the
+// matching exchange can read the credentials issued for this particular scan.
+fn jaccount_session(cookie: Option<&str>) -> Result<(reqwest::Client, Arc<Jar>)> {
+    let jar = Arc::new(Jar::default());
+    if let Some(cookie) = cookie {
+        for url in [AUTH_URL, MY_SJTU_URL] {
+            jar.add_cookie_str(cookie, &Url::parse(url).unwrap());
+        }
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .redirect(Policy::limited(32))
+        .cookie_provider(jar.clone())
+        .build()?;
+    Ok((client, jar))
+}
+
 // Apis here are for course video
 // We take references from: https://github.com/prcwcy/sjtu-canvas-video-download/blob/master/sjtu_canvas_video.py
 impl Client {
@@ -1031,35 +1055,41 @@ impl Client {
     }
 
     pub async fn get_uuid(&self) -> Result<Option<String>> {
-        let resp = self.cli.get(MY_SJTU_URL).send().await?.error_for_status()?;
+        let (client, jar) = jaccount_session(None)?;
+        let resp = client.get(MY_SJTU_URL).send().await?.error_for_status()?;
         let body = resp.text().await?;
-        // let document = Document::from(body.as_str());
         let re = Regex::new(
             r#"uuid\s*[:=]\s*["']?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})["']?"#,
         )
         .unwrap();
 
-        if let Some(captures) = re.captures(&body) {
-            if let Some(uuid) = captures.get(1) {
-                return Ok(Some(uuid.as_str().to_owned()));
-            }
+        let Some(uuid) = re.captures(&body).and_then(|c| c.get(1)) else {
+            return Ok(None);
+        };
+        let uuid = uuid.as_str().to_owned();
+        // Separate windows can have active codes. Bound abandoned attempts.
+        let mut pending = self.qr_logins.lock().unwrap();
+        if pending.len() >= 8 {
+            pending.pop_front();
         }
-
-        Ok(None)
+        pending.push_back(QrLogin { uuid: uuid.clone(), client, jar });
+        Ok(Some(uuid))
     }
 
     pub async fn express_login(&self, uuid: &str) -> Result<Option<String>> {
-        let url = format!("{EXPRESS_LOGIN_URL}?uuid={uuid}");
-        self.cli.get(&url).send().await?.error_for_status()?;
+        let attempt = {
+            let mut pending = self.qr_logins.lock().unwrap();
+            let Some(index) = pending.iter().position(|item| item.uuid == uuid) else {
+                return Ok(None);
+            };
+            pending.remove(index).unwrap()
+        };
+        attempt.client.get(EXPRESS_LOGIN_URL).query(&[("uuid", uuid)])
+            .send().await?.error_for_status()?;
         let domain = Url::parse(AUTH_URL).unwrap();
-        if let Some(value) = self.jar.cookies(&domain) {
-            if let Ok(cookies) = value.to_str() {
-                if let Some(cookie) = get_cookie_value(cookies, "JAAuthCookie") {
-                    return Ok(Some(cookie));
-                }
-            }
-        }
-        Ok(None)
+        Ok(attempt.jar.cookies(&domain)
+            .and_then(|value| get_cookie_value(value.to_str().ok()?, "JAAuthCookie"))
+            .filter(|cookie| !cookie.is_empty()))
     }
 
     pub async fn login_video_website(&self, cookie: &str) -> Result<Option<String>> {
@@ -1081,16 +1111,7 @@ impl Client {
         // Keep the legacy OAuth flow isolated from Canvas LTI launches. Both
         // services use jAccount, but mixing their transient cookies in the
         // shared jar can make the legacy endpoint redirect back to itself.
-        let login_jar = Arc::new(Jar::default());
-        for url in [AUTH_URL, MY_SJTU_URL] {
-            login_jar.add_cookie_str(cookie, &Url::parse(url).unwrap());
-        }
-        let login_client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(std::time::Duration::from_secs(15))
-            .redirect(Policy::limited(32))
-            .cookie_provider(login_jar.clone())
-            .build()?;
+        let (login_client, login_jar) = jaccount_session(Some(cookie))?;
         let login_url = self.legacy_video_url(VIDEO_LOGIN_PATH);
         let response = login_client
             .get(login_url.clone())
@@ -1116,14 +1137,17 @@ impl Client {
     }
 
     pub async fn check_extra_login_status(&self, cookie: &str) -> Result<bool> {
-        self.attach_ja_auth_cookie(cookie);
-        // Warm up the SSO chain first. Without this request, the first direct
-        // API probe can report unauthenticated even when the cookie is valid.
-        let warmup = self.get_request(MY_SJTU_URL, None::<&str>).await?;
-        if !warmup.status().is_success() {
+        if cookie.trim().is_empty() || cookie.trim() == "JAAuthCookie=" {
             return Ok(false);
         }
-        let response = self.get_request(MY_SJTU_ACCOUNT_URL, None::<&str>).await?;
+        let (client, _) = jaccount_session(Some(cookie))?;
+        // Warm up the SSO chain first. Without this request, the first direct
+        // API probe can report unauthenticated even when the cookie is valid.
+        let warmup = client.get(MY_SJTU_URL).send().await?;
+        if !warmup.status().is_success() || warmup.url().domain() == Some("jaccount.sjtu.edu.cn") {
+            return Ok(false);
+        }
+        let response = client.get(MY_SJTU_ACCOUNT_URL).send().await?;
         let status = response.status();
         if status == StatusCode::UNAUTHORIZED {
             return Ok(false);

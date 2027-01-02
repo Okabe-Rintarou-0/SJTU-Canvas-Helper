@@ -1,18 +1,17 @@
-﻿import DeveloperBoardRoundedIcon from "@mui/icons-material/DeveloperBoardRounded";
+﻿import { RefreshIcon } from "../lib/action_icons";
+
 import ClearAllRoundedIcon from "@mui/icons-material/ClearAllRounded";
 import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
 import SubjectRoundedIcon from "@mui/icons-material/SubjectRounded";
 import ExpandLessRoundedIcon from "@mui/icons-material/ExpandLessRounded";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
-import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
 import {
   Alert,
   Box,
   Button,
-  Card,
-  CardContent,
-  Chip,
+  ButtonBase,
+  Tooltip,
   Divider,
   IconButton,
   InputAdornment,
@@ -30,9 +29,9 @@ import { alpha, useTheme } from "@mui/material/styles";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import BasicLayout from "../components/layout";
-import { WorkspaceHero } from "../components/workspace_hero";
+
 import { clearNetworkLogs, listNetworkLogs } from "../lib/config";
-import { useConfigSelector } from "../lib/hooks";
+
 import { useAppMessage } from "../lib/message";
 import { DebugHttpHeader, NetworkRequestLog } from "../lib/model";
 import ReactJson from "react-json-view-ts";
@@ -220,7 +219,7 @@ function formatRequestSummary(log: NetworkRequestLog) {
 }
 export default function DebugPage() {
   const theme = useTheme();
-  const config = useConfigSelector((state) => state.config.data);
+
   const [messageApi, contextHolder] = useAppMessage();
   const [logs, setLogs] = useState<NetworkRequestLog[]>([]);
   const [loading, setLoading] = useState(false);
@@ -265,6 +264,7 @@ export default function DebugPage() {
         log.method,
         log.url,
         log.source,
+        formatStatus(log),
         log.error ?? "",
         log.request_body ?? "",
         ...log.request_headers.map((item) => `${item.name}:${item.value}`),
@@ -313,206 +313,47 @@ export default function DebugPage() {
   return (
     <BasicLayout>
       {contextHolder}
-      <Stack spacing={3}>
-        <WorkspaceHero
-          chipLabel="Debug 控制台"
-          chipIcon={<DeveloperBoardRoundedIcon />}
-          title="Debug 控制台"
-          description="查看最近 1000 条已脱敏的请求元数据，包括方法、地址、状态和耗时。请求和响应正文不记录。"
-          aside={
-            <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
-              <Chip
-                color={config?.debug_mode ? "success" : "default"}
-                label={config?.debug_mode ? "Debug 模式已开启" : "Debug 模式未开启"}
-              />
-              <Chip color="primary" variant="outlined" label={`当前 ${logs.length} 条`} />
-            </Stack>
-          }
-        />
-
-        <Card
-          sx={{
-            borderRadius: "24px",
-            overflow: "hidden",
-            border: "1px solid",
-            borderColor: "divider",
-            backgroundColor: theme.palette.background.paper,
-            boxShadow: "0 10px 28px rgba(15, 23, 42, 0.05)",
-          }}
-        >
-          <CardContent sx={{ p: { xs: 2.25, md: 2.75 } }}>
-            <Stack spacing={2.25}>
-              {!config?.debug_mode ? (
-                <Alert severity="info" sx={{ borderRadius: "18px" }}>
-                  请求元数据默认记录；Debug 模式仅控制侧栏入口。日常反馈可直接使用“日志与反馈”。
-                </Alert>
-              ) : null}
-
-              <Stack direction={{ xs: "column", md: "row" }} spacing={1.5}>
-                <TextField
-                  fullWidth
-                  placeholder="搜索地址、来源、错误信息"
-                  value={keyword}
-                  onChange={(event) => setKeyword(event.target.value)}
-                  InputProps={{
-                    startAdornment: (
-                      <InputAdornment position="start">
-                        <SearchRoundedIcon fontSize="small" />
-                      </InputAdornment>
-                    ),
-                  }}
-                />
-                <Button
-                  variant="outlined"
-                  onClick={() => void loadLogs()}
-                  startIcon={<RefreshRoundedIcon />}
-                  disabled={loading}
-                  sx={{ minWidth: 130, whiteSpace: "nowrap" }}
-                >
-                  刷新
-                </Button>
-                <Button
-                  variant="outlined"
-                  color="error"
-                  onClick={() => void handleClear()}
-                  startIcon={<ClearAllRoundedIcon />}
-                  disabled={loading || logs.length === 0}
-                  sx={{ minWidth: 180, whiteSpace: "nowrap" }}
-                >
-                  清空
-                </Button>
+      <Box sx={{ containerType: "inline-size" }}>
+        <Stack direction="row" alignItems="center" gap={1} flexWrap="wrap" sx={{
+          position: "sticky", top: 0, bgcolor: "background.default", zIndex: 2, py: 1, borderBottom: 1, borderColor: "divider",
+        }}>
+          <Typography variant="subtitle1" fontWeight={700}>Debug 控制台</Typography>
+          <Typography variant="caption" color="text.secondary">{filteredLogs.length} / {logs.length}</Typography>
+          <TextField size="small" sx={{ flex: "1 1 210px" }} placeholder="搜索地址、状态、来源、错误信息"
+            value={keyword} onChange={event => setKeyword(event.target.value)}
+            InputProps={{ startAdornment: <InputAdornment position="start"><SearchRoundedIcon fontSize="small" /></InputAdornment> }} />
+          <Button size="small" startIcon={<RefreshIcon />} onClick={() => void loadLogs()} disabled={loading}>刷新</Button>
+          <Button size="small" color="inherit" startIcon={<ClearAllRoundedIcon />} onClick={() => void handleClear()} disabled={loading || !logs.length}>清空</Button>
+        </Stack>
+        <Typography variant="caption" color="text.secondary">请求元数据默认记录，仅保留最近 1000 条。复制摘要时不包含请求正文。</Typography>
+        {!filteredLogs.length && <Typography py={4} textAlign="center" color="text.secondary">
+          {loading ? "正在读取请求…" : logs.length ? "没有匹配的请求" : "暂无请求记录"}
+        </Typography>}
+        <Box sx={{
+          "& .request": { display: "grid", alignItems: "center", gridTemplateColumns: "72px 58px minmax(0,1fr) 58px 80px 110px", columnGap: 1,
+            textAlign: "left", flex: 1, minWidth: 0, fontFamily: "Consolas, monospace", fontSize: 12.5, minHeight: 34,
+            "& > span": { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } },
+          "@container (max-width: 740px)": { "& .request": { gridTemplateColumns: "65px 48px minmax(0,1fr) 48px 66px" }, "& .origin": { display: "none" } },
+          "@container (max-width: 500px)": { "& .request": { gridTemplateColumns: "45px minmax(0,1fr) 44px" }, "& .time": { display: "none" } },
+        }}>
+          {filteredLogs.map(log => (
+            <Box key={log.id} sx={{ borderBottom: 1, borderColor: "divider", contentVisibility: "auto", containIntrinsicSize: "auto 35px" }}>
+              <Stack direction="row" alignItems="center" sx={{ "&:hover": { bgcolor: "action.hover" } }}>
+                <ButtonBase className="request" onClick={() => toggleExpand(log.id)} aria-expanded={collapsed[log.id] === false}>
+                  <Box component="span" className="time" color="text.secondary" title={new Date(log.timestamp).toLocaleString()}>{new Date(log.timestamp).toLocaleTimeString("zh-CN", { hour12: false })}</Box>
+                  <Box component="span" fontWeight={700}>{log.method}</Box>
+                  <span title={log.url}>{log.url}</span>
+                  <Box component="span" textAlign="right" color={log.error || (log.status ?? 0) >= 400 ? "error.main" : log.ok ? "success.main" : "text.secondary"}>{formatStatus(log)}</Box>
+                  <Box component="span" className="time" textAlign="right">{formatDuration(log.duration_ms)}</Box>
+                  <Box component="span" className="origin" color="text.secondary" title={log.source}>{log.source}</Box>
+                </ButtonBase>
+                <Tooltip title="复制地址"><IconButton size="small" onClick={() => void handleCopy(log)}><ContentCopyRoundedIcon sx={{ fontSize: 16 }} /></IconButton></Tooltip>
+                <Tooltip title="复制请求摘要"><IconButton size="small" onClick={() => void handleCopySummary(log)}><SubjectRoundedIcon sx={{ fontSize: 16 }} /></IconButton></Tooltip>
+                <IconButton size="small" onClick={() => toggleExpand(log.id)} aria-label={collapsed[log.id] !== false ? "展开请求详情" : "收起请求详情"}>
+                  {collapsed[log.id] !== false ? <ExpandMoreRoundedIcon fontSize="small" /> : <ExpandLessRoundedIcon fontSize="small" />}
+                </IconButton>
               </Stack>
-            </Stack>
-          </CardContent>
-        </Card>
-
-        <Stack spacing={2}>
-          {filteredLogs.length === 0 ? (
-            <Card
-              sx={{
-                borderRadius: "28px",
-                border: "1px dashed",
-                borderColor: alpha(theme.palette.divider, 0.8),
-                bgcolor: alpha(theme.palette.background.paper, 0.72),
-              }}
-            >
-              <CardContent sx={{ py: 6 }}>
-                <Stack spacing={1.25} alignItems="center">
-                  <Typography variant="h6" sx={{ fontWeight: 700 }}>
-                    暂无可展示的请求记录
-                  </Typography>
-                  <Typography variant="body2" color="text.secondary">
-                    {keyword.trim()
-                      ? "没有匹配到搜索结果，试试换个关键词。"
-                      : "执行一些操作后点击刷新，即可查看近期请求。"}
-                  </Typography>
-                </Stack>
-              </CardContent>
-            </Card>
-          ) : null}
-
-          {filteredLogs.map((log) => (
-            <Card
-              key={log.id}
-              sx={{
-                borderRadius: "28px",
-                border: "1px solid",
-                borderColor: alpha(
-                  log.error ? theme.palette.error.main : theme.palette.primary.main,
-                  0.16
-                ),
-                boxShadow: "0 18px 44px rgba(15, 23, 42, 0.08)",
-              }}
-            >
-              <CardContent sx={{ p: { xs: 2.25, md: 3 } }}>
-                <Stack spacing={2}>
-                  <Stack
-                    direction={{ xs: "column", lg: "row" }}
-                    spacing={1.5}
-                    justifyContent="space-between"
-                  >
-                    <Stack spacing={1}>
-                      <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
-                        <Chip
-                          size="small"
-                          label={log.method}
-                          sx={{
-                            fontWeight: 700,
-                            bgcolor: alpha(theme.palette.primary.main, 0.12),
-                            color: "primary.main",
-                          }}
-                        />
-                        <Chip
-                          size="small"
-                          color={log.error ? "error" : log.ok ? "success" : "default"}
-                          label={formatStatus(log)}
-                        />
-                        <Chip size="small" variant="outlined" label={formatDuration(log.duration_ms)} />
-                        <Chip size="small" variant="outlined" label={log.source} />
-                      </Stack>
-                      <Typography
-                        variant="subtitle1"
-                        sx={{ fontWeight: 700, wordBreak: "break-all", lineHeight: 1.5 }}
-                      >
-                        {log.url}
-                      </Typography>
-                      <Typography variant="caption" color="text.secondary">
-                        {new Date(log.timestamp).toLocaleString("zh-CN")}
-                      </Typography>
-                    </Stack>
-
-                    <Stack direction="row" spacing={1}>
-                      <IconButton
-                        size="small"
-                        onClick={() => void handleCopy(log)}
-                        aria-label="复制脱敏 URL"
-                        sx={{
-                          color: theme.palette.mode === "dark" ? alpha("#e2e8f0", 0.7) : "text.secondary",
-                          width: 28,
-                          height: 28,
-                          borderRadius: "8px",
-                          bgcolor: alpha(theme.palette.primary.main, 0.06),
-                          "&:hover": { bgcolor: alpha(theme.palette.primary.main, 0.14) },
-                        }}
-                      >
-                        <ContentCopyRoundedIcon sx={{ fontSize: 16 }} />
-                      </IconButton>
-                      <IconButton
-                        size="small"
-                        onClick={() => void handleCopySummary(log)}
-                        sx={{
-                          color: theme.palette.mode === "dark" ? alpha("#e2e8f0", 0.6) : "text.secondary",
-                          bgcolor: alpha(theme.palette.primary.main, 0.06),
-                          borderRadius: "8px",
-                          width: 28,
-                          height: 28,
-                          "&:hover": { bgcolor: alpha(theme.palette.primary.main, 0.14) },
-                        }}
-                        title="复制请求摘要"
-                        aria-label="复制请求摘要"
-                      >
-                        <SubjectRoundedIcon sx={{ fontSize: 16 }} />
-                      </IconButton>
-                      <IconButton
-                        size="small"
-                        onClick={() => toggleExpand(log.id)}
-                        aria-label={collapsed[log.id] !== false ? "展开请求详情" : "收起请求详情"}
-                        sx={{
-                          color: theme.palette.mode === "dark" ? alpha("#e2e8f0", 0.7) : "text.secondary",
-                          width: 28,
-                          height: 28,
-                          borderRadius: "8px",
-                          bgcolor: alpha(theme.palette.action.hover, 0.4),
-                          "&:hover": { bgcolor: alpha(theme.palette.action.hover, 0.8) },
-                        }}
-                      >
-                        {collapsed[log.id] !== false ? <ExpandMoreRoundedIcon sx={{ fontSize: 16 }} /> : <ExpandLessRoundedIcon sx={{ fontSize: 16 }} />}
-                      </IconButton>
-                    </Stack>
-                  </Stack>
-
-                  {collapsed[log.id] !== false ? null : (
-                    <>
+              {collapsed[log.id] === false && <Stack spacing={1.5} p={1.5} sx={{ bgcolor: "action.hover" }}>
                   {log.error ? (
                     <Alert severity="error" sx={{ borderRadius: "16px" }}>
                       {log.error}
@@ -647,21 +488,11 @@ export default function DebugPage() {
                       </Box>
                     </Box>
                   </Stack>
-                    </>
-                  )}
-                </Stack>
-              </CardContent>
-            </Card>
+              </Stack>}
+            </Box>
           ))}
-        </Stack>
-      </Stack>
+        </Box>
+      </Box>
     </BasicLayout>
   );
 }
-
-
-
-
-
-
-

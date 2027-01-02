@@ -1,28 +1,28 @@
+import { shortcuts } from "../lib/shortcuts";
+import { RefreshIcon } from "../lib/action_icons";
+import { defaultComposition } from "../lib/model";
+import { CompositionEditor } from "../components/video_composition";
+import { BookOpen, X } from "lucide-react";
 import { usePageState } from "../lib/page_memory";
-import { SettingToggle, ThemeChoice } from "../components/settings_controls";
+import { SettingToggle, SummaryPromptSetting, ThemeChoice } from "../components/settings_controls";
 import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
-import AccountBalanceWalletRoundedIcon from "@mui/icons-material/AccountBalanceWalletRounded";
 import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
 import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
 import FolderOpenRoundedIcon from "@mui/icons-material/FolderOpenRounded";
 import KeyRoundedIcon from "@mui/icons-material/KeyRounded";
 import PageActivity from "../components/page_activity";
 import VisibilityOutlinedIcon from "@mui/icons-material/VisibilityOutlined";
-import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
 import NewReleasesOutlinedIcon from "@mui/icons-material/NewReleasesOutlined";
 import VisibilityOffRoundedIcon from "@mui/icons-material/VisibilityOffRounded";
 import VisibilityRoundedIcon from "@mui/icons-material/VisibilityRounded";
 import {
   Alert,
-  Autocomplete,
   Box,
   Button,
   Card,
   CardContent,
-  Chip,
   CircularProgress,
   Dialog,
-  DialogActions,
   DialogContent,
   DialogTitle,
   Divider,
@@ -44,25 +44,21 @@ import ReactJson from "react-json-view-ts";
 import BasicLayout from "../components/layout";
 import UpdateSuccessDialog from "../components/update_success_dialog";
 import LogModal from "../components/log_modal";
-import LlmBrandIcon from "../components/llm_brand_icon";
+import { CanvasModelSettings } from "../components/canvas_model_settings";
 import PrimaryColorField, { DEFAULT_PRIMARY } from "../components/primary_color_field";
 import CanvasTokenGuideDialog from "../components/canvas_token_guide";
 import { changeSessionAccount } from "../lib/account_sessions";
-import { DEFAULT_VIDEO_SUMMARY_PROMPT } from "../lib/video_summary_prompt";
+import { useUpdateNotice } from "../lib/update_notice";
+import { focusSetting } from "../lib/focus_setting";
 import SettingsShell, { SettingsPanel, type SettingsSection } from "../components/settings_shell";
-import AppDataSettings from "../components/app_data_settings";
+import NavigationPlacement from "../components/navigation_placement";
+import AppDataSettings, { StorageLocation } from "../components/app_data_settings";
 import DownloadedFilesSettings from "../components/downloaded_files_settings";
 import ExternalAgentSettings from "../components/external_agent_settings";
 import { LoginAlert } from "../components/login_alert";
 import { getConfig, saveConfig, updateConfig } from "../lib/config";
-import { useConfigDispatch, useQRCode } from "../lib/hooks";
-import {
-  DEFAULT_LLM_BASE_URL,
-  DEFAULT_LLM_MODEL,
-  normalizeLlmConfigForSettings,
-  ZHIYUAN_LLM_BASE_URL,
-  ZHIYUAN_LLM_DEFAULT_MODEL,
-} from "../lib/llm_config";
+import { useConfigDispatch } from "../lib/hooks";
+import { normalizeLlmConfigForSettings } from "../lib/llm_config";
 import { useAppMessage } from "../lib/message";
 import { AccountInfo, AppConfig, LOG_LEVEL_INFO, User } from "../lib/model";
 import { setExternalAgentEnabled, type ExternalAgentProvider } from "../lib/external_agents";
@@ -71,220 +67,49 @@ import { consoleLog, savePathValidator } from "../lib/utils";
 type AccountMode = "create" | "select";
 
 function settingsSnapshot(config: AppConfig) {
-  const { disabled_external_agents, enabled_additional_external_agents, ...settings } = config;
+  const { disabled_external_agents, enabled_additional_external_agents, trusted_external_agents, ...settings } = config;
   return JSON.stringify({
     ...settings,
+    trusted_external_agents: [...new Set(trusted_external_agents)].sort(),
     disabled_external_agents: [...new Set(disabled_external_agents)].sort(),
     enabled_additional_external_agents: [...new Set(enabled_additional_external_agents)].sort(),
   });
 }
 
+const settingTargets = [
+  { focus: "proxy-port", section: "advanced", field: "proxy_port" },
+  { focus: "ppt-cleanup", section: "advanced", field: "experimental_ppt_cleanup" },
+  { focus: "mcp", section: "ai", field: "mcp_port" },
+  { focus: "keys", section: "ai", field: "keys" },
+  { focus: "external", section: "ai", field: "external" },
+  { focus: "login", section: "account", field: "login" },
+  { focus: "token", section: "account", field: "token" },
+  { focus: "downloads", section: "storage", field: "save_path" },
+  { focus: "text", section: "appearance", field: "serve_as_plaintext" },
+] as const;
+
 const DEFAULT_PROXY_PORT = 3030;
 const MIN_LLM_TEMPERATURE = 0;
 const MAX_LLM_TEMPERATURE = 2;
 const LLM_TEMPERATURE_STEP = 0.1;
-const agentSendModifier = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
-
-const URL_PROVIDER_MAP: [RegExp, string][] = [
-  [/models\.sjtu\.edu\.cn/, "sjtu"],
-  [/deepseek/, "deepseek"],
-  [/moonshot/, "moonshot"],
-  [/openai/, "openai"],
-  [/anthropic/, "anthropic"],
-  [/zhipu/, "zhipu"],
-  [/glm/, "zhipu"],
-  [/bigmodel/, "zhipu"],
-  [/baidu/, "baidu"],
-  [/qianfan/, "baidu"],
-  [/qwen/, "qwen"],
-  [/aliyun/, "qwen"],
-  [/dashscope/, "qwen"],
-  [/hunyuan/, "tencent"],
-  [/tencent/, "tencent"],
-  [/doubao/, "doubao"],
-  [/ark/, "doubao"],
-  [/xai/, "xai"],
-  [/grok/, "xai"],
-  [/groq/, "groq"],
-  [/together/, "togetherai"],
-  [/perplexity/, "perplexity"],
-  [/mistral/, "mistral"],
-  [/cohere/, "cohere"],
-  [/fireworks/, "fireworksai"],
-  [/ollama/, "ollama"],
-  [/mimo/, "xiaomimimo"],
-  [/xiaomi/, "xiaomimimo"],
-  [/minimax/, "minimax"],
-];
-
-const PROVIDER_PRESETS: {
-  key: string;
-  name: string;
-  baseUrl: string;
-  defaultModel?: string;
-}[] = [
-  { key: "", name: "其他 (手动填写)", baseUrl: "" },
-  {
-    key: "sjtu",
-    name: "交大致远一号",
-    baseUrl: ZHIYUAN_LLM_BASE_URL,
-    defaultModel: ZHIYUAN_LLM_DEFAULT_MODEL,
-  },
-  { key: "deepseek", name: "DeepSeek", baseUrl: "https://api.deepseek.com" },
-  { key: "openai", name: "OpenAI", baseUrl: "https://api.openai.com/v1" },
-  { key: "moonshot", name: "Kimi (Moonshot)", baseUrl: "https://api.moonshot.cn/v1" },
-  { key: "anthropic", name: "Anthropic", baseUrl: "https://api.anthropic.com/v1" },
-  { key: "zhipu", name: "智谱 (Zhipu)", baseUrl: "https://open.bigmodel.cn/api/paas/v4" },
-  { key: "baidu", name: "百度千帆", baseUrl: "https://aip.baidubce.com/rpc/2.0/ai_custom/v1/wenxinworkshop/chat" },
-  { key: "qwen", name: "阿里通义千问", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1" },
-  { key: "tencent", name: "腾讯混元", baseUrl: "https://api.hunyuan.cloud.tencent.com/v1" },
-  { key: "doubao", name: "字节豆包", baseUrl: "https://ark.cn-beijing.volces.com/api/v3" },
-  { key: "xai", name: "xAI (Grok)", baseUrl: "https://api.x.ai/v1" },
-  { key: "groq", name: "Groq", baseUrl: "https://api.groq.com/openai/v1" },
-  { key: "perplexity", name: "Perplexity", baseUrl: "https://api.perplexity.ai" },
-  { key: "mistral", name: "Mistral", baseUrl: "https://api.mistral.ai/v1" },
-  { key: "cohere", name: "Cohere", baseUrl: "https://api.cohere.com/v1" },
-  { key: "ollama", name: "Ollama (本地)", baseUrl: "http://localhost:11434/v1" },
-  { key: "xiaomimimo", name: "小米 (Xiaomi MiMo)", baseUrl: "https://api.xiaomimimo.com/v1" },
-  { key: "minimax", name: "MiniMax (海螺AI)", baseUrl: "https://api.minimax.chat/v1" },
-];
-
-function detectProviderKey(baseUrl: string): string | null {
-  const url = baseUrl.toLowerCase();
-  for (const [rx, key] of URL_PROVIDER_MAP) {
-    if (rx.test(url)) return key;
-  }
-  return null;
-}
-
-function LlmProviderIcon({ provider, size }: { provider: string; size: number }) {
-  if (provider === "sjtu") {
-    return (
-      <Box
-        aria-hidden="true"
-        sx={{
-          width: size,
-          height: size,
-          flex: `0 0 ${size}px`,
-          borderRadius: `${Math.max(5, Math.round(size / 4))}px`,
-          bgcolor: "#9e1b32",
-          color: "#fff",
-          display: "inline-flex",
-          alignItems: "center",
-          justifyContent: "center",
-          fontSize: `${Math.round(size * 0.55)}px`,
-          fontWeight: 800,
-          lineHeight: 1,
-        }}
-      >
-        交
-      </Box>
-    );
-  }
-
-  return <LlmBrandIcon provider={provider} size={size} />;
-}
 
 const cardSx = surfaceCardSx;
-
-function InlineQRCodePanel({
-  onScanSuccess,
-}: {
-  onScanSuccess: () => void;
-}) {
-  const theme = useTheme();
-  const { qrcode, showQRCode, refreshQRCode, loading, error } = useQRCode({
-    onScanSuccess,
-  });
-
-  useEffect(() => {
-    void showQRCode();
-  }, []);
-
-  return (
-    <Card
-      sx={{
-        borderRadius: "12px",
-        border: "1px solid",
-        borderColor: "divider",
-        boxShadow: "0 10px 28px rgba(15, 23, 42, 0.05)",
-        backgroundColor: theme.palette.background.paper,
-      }}
-    >
-      <CardContent sx={{ p: { xs: 2.25, md: 2.75 } }}>
-        <Stack spacing={1.75}>
-          <Stack
-            direction={{ xs: "column", md: "row" }}
-            spacing={2}
-            justifyContent="space-between"
-            alignItems={{ xs: "flex-start", md: "center" }}
-          >
-            <Box>
-              <Typography variant="h6" sx={{ fontWeight: 800 }}>
-                扫码完成额外登录
-              </Typography>
-              <Typography variant="body2" color="text.secondary">
-                打开上海交通大学统一身份认证扫码。成功后会自动保存登录态，无需额外点击开始。
-              </Typography>
-            </Box>
-            <Chip
-              label={
-                qrcode ? "自动刷新" : error ? "获取失败" : "正在拉取二维码"
-              }
-              color={error ? "warning" : "primary"}
-              variant="outlined"
-              sx={{ alignSelf: { xs: "flex-start", md: "center" } }}
-            />
-          </Stack>
-
-          {qrcode ? (
-            <LoginAlert qrcode={qrcode} refreshQRCode={refreshQRCode} />
-          ) : (
-            <Stack
-              spacing={2}
-              alignItems="center"
-              justifyContent="center"
-              sx={{
-                minHeight: 260,
-                borderRadius: "12px",
-                border: "1px dashed",
-                borderColor: alpha(theme.palette.primary.main, 0.18),
-                bgcolor: alpha(theme.palette.background.paper, 0.62),
-              }}
-            >
-              {loading ? <CircularProgress size={28} /> : null}
-              <Typography variant="body2" color="text.secondary">
-                {error || "正在获取登录二维码…"}
-              </Typography>
-              <Button variant="outlined" onClick={() => void showQRCode()}>
-                重新获取二维码
-              </Button>
-            </Stack>
-          )}
-        </Stack>
-      </CardContent>
-    </Card>
-  );
-}
 
 export default function SettingsPage() {
   const theme = useTheme();
   const location = useLocation();
   const settingsParams = new URLSearchParams(location.search);
-  const focusProxyPort = settingsParams.get("focus") === "proxy-port";
-  const focusPptCleanup = settingsParams.get("focus") === "ppt-cleanup";
-  const requestedSection = settingsParams.get("section");
-  const [activeSection, setActiveSection] = usePageState<SettingsSection>("settings:section", () => {
-    if (focusProxyPort || focusPptCleanup) return "advanced";
-    if (requestedSection === "ai" || requestedSection === "storage" || requestedSection === "tools") return requestedSection;
-    return "account";
-  });
+  const focus = settingsParams.get("focus");
+  const target = settingTargets.find(item => item.focus === focus);
+  const section = settingsParams.get("section") === "media" ? "appearance" : settingsParams.get("section");
+  const requestedSection = target?.section ?? (section === "appearance" || section === "ai" || section === "storage" || section === "tools" ? section : null);
+  const [activeSection, setActiveSection] = usePageState<SettingsSection>("settings:section", () => requestedSection ?? "account");
   const dispatch = useConfigDispatch();
   const [messageApi, contextHolder] = useAppMessage();
   const tokenFieldRef = useRef<HTMLDivElement>(null);
   const savePathFieldRef = useRef<HTMLDivElement>(null);
+  const mcpPortFieldRef = useRef<HTMLInputElement>(null);
   const proxyPortFieldRef = useRef<HTMLInputElement>(null);
-  const pptCleanupFieldRef = useRef<HTMLInputElement>(null);
   const latestFormDataRef = useRef<AppConfig | null>(null);
   const initialSnapshotRef = useRef<string>("");
   const [accounts, setAccounts] = useState<string[]>([]);
@@ -295,6 +120,7 @@ export default function SettingsPage() {
   const [rawConfigError, setRawConfigError] = useState("");
   const [testingToken, setTestingToken] = useState(false);
   const [tokenTestResult, setTokenTestResult] = useState<{ severity: "success" | "error"; text: string } | null>(null);
+  const simulation = useUpdateNotice(true)?.simulation;
   const [showUpdatePreview, setShowUpdatePreview] = useState(false);
   const [showLogModal, setShowLogModal] = useState<boolean>(false);
   const [formData, setFormData] = useState<AppConfig | null>(null);
@@ -302,53 +128,12 @@ export default function SettingsPage() {
   const [createAccountName, setCreateAccountName] = useState<string>("");
   const [showToken, setShowToken] = useState<boolean>(false);
   const [showTokenGuide, setShowTokenGuide] = useState(false);
-  const [showNewKeyValue, setShowNewKeyValue] = useState<boolean>(false);
-  const [showAddKeyDialog, setShowAddKeyDialog] = useState<boolean>(false);
-  const [newKeyName, setNewKeyName] = useState<string>("");
-  const [newKeyValue, setNewKeyValue] = useState<string>("");
-  const [newKeyProvider, setNewKeyProvider] = useState<string>("");
-  const [newKeyBaseUrl, setNewKeyBaseUrl] = useState<string>("");
-  const [newKeyModel, setNewKeyModel] = useState<string>("");
-  const [editingName, setEditingName] = useState<string | null>(null);
-  const [editingKey, setEditingKey] = useState<string | null>(null);
-  const [editingBaseUrl, setEditingBaseUrl] = useState<string | null>(null);
-  const [editingModel, setEditingModel] = useState<string | null>(null);
   const [tokenError, setTokenError] = useState<string>("");
   const [savePathError, setSavePathError] = useState<string>("");
-  const modelsCache = useRef<Record<string, string[]>>({});
-  const [modelOptions, setModelOptions] = useState<string[]>([]);
-  const [loadingModels, setLoadingModels] = useState(false);
-
-  const fetchModels = useCallback(async (baseUrl: string, apiKey?: string) => {
-    if (!baseUrl.trim()) return;
-    const cacheKey = baseUrl.replace(/\/+$/, "");
-    if (modelsCache.current[cacheKey]) {
-      setModelOptions(modelsCache.current[cacheKey]);
-      return;
-    }
-    setLoadingModels(true);
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 6000);
-    try {
-      const url = `${cacheKey}/models`;
-      const headers: Record<string, string> = { "Accept": "application/json" };
-      if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
-      const resp = await fetch(url, { headers, signal: ctrl.signal });
-      clearTimeout(timer);
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const body = await resp.json();
-      const models: string[] = (body.data ?? []).map((m: { id: string }) => m.id).filter(Boolean);
-      modelsCache.current[cacheKey] = models;
-      const preferred = (id: string) => /chat|latest|instruct|turbo|plus|flash|pro|4o|reasoner/i.test(id) ? 0 : 1;
-      setModelOptions(models.sort((a, b) => preferred(a) - preferred(b) || a.localeCompare(b)).slice(0, 100));
-    } catch {
-      setModelOptions([]);
-    } finally {
-      setLoadingModels(false);
-    }
-  }, []);
   const [manageDownloads, setManageDownloads] = useState(false);
   const [extraLoginReady, setExtraLoginReady] = useState<boolean | null>(null);
+  const [relogin, setRelogin] = useState(false);
+  const [loginSaving, setLoginSaving] = useState(false);
   const [checkingExtraLogin, setCheckingExtraLogin] = useState(true);
 
   useEffect(() => {
@@ -358,6 +143,7 @@ export default function SettingsPage() {
     field?.querySelector("input")?.focus();
   }, [activeSection, tokenError, savePathError]);
 
+  const savedConfig = useMemo(() => initialSnapshot ? JSON.parse(initialSnapshot) as AppConfig : null, [initialSnapshot]);
   const dirty = useMemo(() => {
     if (!formData || !initialSnapshot) {
       return false;
@@ -366,19 +152,29 @@ export default function SettingsPage() {
   }, [formData, initialSnapshot]);
 
   const loading = !formData;
+  const mcpPortError = formData?.mcp_enabled && (
+    !Number.isInteger(formData.mcp_port) || formData.mcp_port < 1 || formData.mcp_port > 65535
+      ? "请输入 1–65535 之间的整数端口。"
+      : formData.mcp_port === formData.proxy_port ? "MCP 端口不能与播放代理端口相同。" : "");
   const proxyPortError = formData && (!Number.isInteger(formData.proxy_port) || formData.proxy_port < 1 || formData.proxy_port > 65535)
     ? "请输入 1–65535 之间的整数端口。" : "";
 
   useEffect(() => {
-    if (focusProxyPort || focusPptCleanup) setActiveSection("advanced");
-    else if (requestedSection === "ai" || requestedSection === "storage" || requestedSection === "tools") setActiveSection(requestedSection);
-  }, [focusProxyPort, focusPptCleanup, requestedSection, setActiveSection]);
+    if (requestedSection) setActiveSection(requestedSection);
+  }, [requestedSection, location.key, setActiveSection]);
+
+  const appliedLink = useRef<string>();
+  useEffect(() => {
+    if (loading || !target || activeSection !== target.section || appliedLink.current === location.key) return;
+    appliedLink.current = location.key;
+    const field = target.field === "mcp_port" && !formData.mcp_enabled ? "mcp_enabled" : target.field;
+    focusSetting(activeSection, field);
+  }, [activeSection, target, location.key, loading, formData]);
 
   useEffect(() => {
-    if (loading || activeSection !== "advanced") return;
-    if (focusPptCleanup) pptCleanupFieldRef.current?.focus();
-    else if (focusProxyPort || proxyPortError) proxyPortFieldRef.current?.focus();
-  }, [loading, activeSection, focusProxyPort, focusPptCleanup, proxyPortError]);
+    if (activeSection === "advanced" && proxyPortError) proxyPortFieldRef.current?.focus();
+    if (activeSection === "ai" && mcpPortError) mcpPortFieldRef.current?.focus();
+  }, [activeSection, proxyPortError, mcpPortError]);
 
   const mcpConnectionText = useMemo(() => {
     if (!formData?.token) return "// 请先配置 Canvas Token 并保存";
@@ -386,14 +182,7 @@ export default function SettingsPage() {
       type: "streamable-http",
       url: `http://localhost:${formData.mcp_port ?? 3100}`,
     } } };
-    return [
-      "我现在在本机运行了一个 Canvas MCP 服务器。",
-      "请帮我做以下几件事：",
-      "1. 读取下面的 MCP 服务器配置，连接到 MCP Server",
-      "2. 连接成功后，调用 list_courses 工具列出我的所有 Canvas 课程",
-      "3. 检查有无临近截止的作业，并提醒我",
-      "", "MCP 配置如下：", JSON.stringify(config, null, 2),
-    ].join("\n");
+    return JSON.stringify(config, null, 2);
   }, [formData?.token, formData?.mcp_port]);
 
   const parsedRawConfig = useMemo(() => {
@@ -416,13 +205,16 @@ export default function SettingsPage() {
         }
         if (Object.is(prev[key], value)) return prev;
         const next = { ...prev, [key]: value };
-        if (key === "theme" || key === "color_primary" || key === "compact_mode" || key === "debug_mode") {
-          dispatch(updateConfig(next));
+        if (savedConfig && (key === "theme" || key === "color_primary" || key === "compact_mode")) {
+          // Theme preview must not activate draft credentials or server settings.
+          dispatch(updateConfig({
+            ...savedConfig, theme: next.theme, color_primary: next.color_primary, compact_mode: next.compact_mode,
+          }));
         }
         return next;
       });
     },
-    [dispatch]
+    [dispatch, savedConfig]
   );
 
   const toggleExternalAgent = (provider: ExternalAgentProvider, enabled: boolean) => {
@@ -433,21 +225,6 @@ export default function SettingsPage() {
     (value: string) => updateField("color_primary", value),
     [updateField]
   );
-
-  // Auto-save debug_mode immediately on toggle
-  const prevDebugModeRef = useRef(formData?.debug_mode);
-  useEffect(() => {
-    if (!formData) return;
-    if (prevDebugModeRef.current !== undefined && prevDebugModeRef.current !== formData.debug_mode) {
-      prevDebugModeRef.current = formData.debug_mode;
-      saveConfig(formData).then(
-        () => messageApi.success(formData.debug_mode ? "Debug 模式已开启" : "Debug 模式已关闭"),
-        (e) => messageApi.error("保存失败：" + e)
-      );
-    } else {
-      prevDebugModeRef.current = formData.debug_mode;
-    }
-  }, [formData?.debug_mode, formData, messageApi]);
 
   const handleLlmTemperatureChange = useCallback(
     (rawValue: string) => {
@@ -485,7 +262,7 @@ export default function SettingsPage() {
         return ok;
       } catch (error) {
         consoleLog(LOG_LEVEL_INFO, "check_extra_login_status", error);
-        setExtraLoginReady(false);
+        setExtraLoginReady(null);
         if (!silent) {
           messageApi.warning(`额外登录态检查失败：${error}`);
         }
@@ -515,8 +292,9 @@ export default function SettingsPage() {
         video_workspace_v2: config.video_workspace_v2 ?? false,
         agent_auto_title: config.agent_auto_title ?? true,
         experimental_ppt_cleanup: config.experimental_ppt_cleanup ?? false,
-        experimental_video_topics: config.experimental_video_topics ?? false,
+        experimental_video_topics: config.experimental_video_topics ?? true,
         experimental_campus_schedule: config.experimental_campus_schedule ?? false,
+        experimental_attendance: config.experimental_attendance ?? false,
         mcp_enabled: config.mcp_enabled ?? false,
         mcp_port: config.mcp_port || 3100,
         proxy_port: config.proxy_port || DEFAULT_PROXY_PORT,
@@ -631,6 +409,12 @@ export default function SettingsPage() {
       return;
     }
 
+    if (mcpPortError) {
+      setActiveSection("ai");
+      messageApi.error(mcpPortError);
+      mcpPortFieldRef.current?.focus();
+      return;
+    }
     if (proxyPortError) {
       setActiveSection("advanced");
       messageApi.error(proxyPortError);
@@ -646,9 +430,19 @@ export default function SettingsPage() {
         await getRawConfig();
       }
     } catch (e) {
-      messageApi.error(e as string);
+      const reason = String(e);
+      const mcp = reason.includes("MCP 端口");
+      if (mcp || reason.includes("播放代理端口")) {
+        setActiveSection(mcp ? "ai" : "advanced");
+        requestAnimationFrame(() => {
+          const field = (mcp ? mcpPortFieldRef : proxyPortFieldRef).current;
+          field?.focus();
+          field?.scrollIntoView?.({ block: "center" });
+        });
+      }
+      messageApi.error(reason);
     }
-  }, [formData, messageApi, rawConfig, validateForm, proxyPortError, setActiveSection]);
+  }, [formData, messageApi, rawConfig, validateForm, proxyPortError, mcpPortError, setActiveSection]);
 
   const handleTestToken = async () => {
     const token = formData?.token ?? "";
@@ -679,25 +473,19 @@ export default function SettingsPage() {
       messageApi.open({
         key: "testing",
         type: "loading",
-        content: "正在测试 LLM 连接…",
+        content: "正在测试模型连接…",
         duration: 0,
       });
       const resp = await invoke("chat", { prompt: "你好！" });
       messageApi.destroy("testing");
-      messageApi.success(`来自 LLM 的回复：${resp}`);
-    } catch (e) {
+      messageApi.success(`模型回复：${resp}`);
+    } catch {
       messageApi.destroy("testing");
-      messageApi.error("API Key 无效，请检查后重试。");
+      messageApi.error("连接失败，请检查服务地址、模型、API Key 和网络。");
     }
   };
 
-  const handleCheckBalance = async () => {
-    if (!formData) return;
-    const entry = formData.llm_api_keys.find((k) => k.name === formData.llm_active_api_key);
-    if (!entry) return;
-    const baseUrl = entry.base_url || formData.llm_base_url || "";
-    const apiKey = entry.key || formData.llm_api_key || "";
-    const provider = detectProviderKey(baseUrl) || "unknown";
+  const handleCheckBalance = async (provider: string, baseUrl: string, apiKey: string) => {
     try {
       messageApi.open({ key: "bal", type: "loading", content: "查询余额中…", duration: 0 });
       const resp = await invoke<{
@@ -787,8 +575,9 @@ export default function SettingsPage() {
 
     const selected = await openDialog({
       directory: true,
+      title: "选择新下载文件的保存目录",
       defaultPath: formData.save_path || undefined,
-    });
+    }).catch(e => { messageApi.error(String(e)); return null; });
 
     if (!selected) {
       return;
@@ -817,7 +606,7 @@ export default function SettingsPage() {
           color: "text.primary",
         }}
       >
-        <SettingsShell active={activeSection} onSectionChange={setActiveSection} dirty={dirty} onSave={() => void handleSaveConfig()}>
+        <SettingsShell active={activeSection} onSectionChange={setActiveSection} dirty={dirty} onSave={loginSaving ? undefined : () => void handleSaveConfig()}>
             <SettingsPanel id="account" active={activeSection}>
               <Stack spacing={3} sx={{ maxWidth: 950, mx: "auto", py: 1, containerType: "inline-size" }}>
                     <Stack direction="row" alignItems="center" gap={2}>
@@ -882,7 +671,7 @@ export default function SettingsPage() {
                     <Stack spacing={1.5}>
                       <Stack direction="row" alignItems="center" justifyContent="space-between">
                         <Typography variant="h6">Canvas</Typography>
-                        <Button aria-label="获取 Canvas Token" onClick={() => setShowTokenGuide(true)}>获取 Token</Button>
+                        <Button startIcon={<BookOpen size={16} />} onClick={() => setShowTokenGuide(true)}>Token 获取指南</Button>
                       </Stack>
                       <Box role="group" aria-label="Canvas Token 与校验" sx={{
                         display: "grid", gap: 1.5, alignItems: "start", gridTemplateColumns: "112px minmax(0, 1fr) auto",
@@ -956,18 +745,30 @@ export default function SettingsPage() {
                         <Typography variant="h6">jAccount</Typography>
                         <Typography variant="body2" color="text.secondary" sx={{ display: "flex", gap: 1, alignItems: "center" }}>
                           <Box component="span" sx={{ width: 7, height: 7, borderRadius: "50%", bgcolor: extraLoginReady && !checkingExtraLogin ? "success.main" : "text.disabled" }} />
-                          {checkingExtraLogin ? "检查中…" : extraLoginReady === null ? "待检测" : extraLoginReady ? "额外登录已连接" : "额外登录未连接"}
+                          {checkingExtraLogin ? "检查中…" : extraLoginReady === null ? "无法确认登录状态" : extraLoginReady ? "额外登录已连接" : "额外登录未连接"}
                         </Typography>
-                        <Button sx={{ ml: "auto" }} startIcon={<RefreshRoundedIcon />} onClick={() => void checkExtraLoginStatus()} disabled={checkingExtraLogin}>
+                        <Button sx={{ ml: "auto" }} startIcon={<RefreshIcon size={16} />} onClick={() => void checkExtraLoginStatus()} disabled={checkingExtraLogin || loginSaving || relogin}>
                           检查登录状态
                         </Button>
+                        {!checkingExtraLogin && extraLoginReady !== false && (
+                          <Button size="small" variant="outlined" disabled={loginSaving} aria-expanded={relogin}
+                            onClick={() => setRelogin(open => !open)}>
+                            {relogin ? "取消重新登录" : "重新登录"}
+                          </Button>
+                        )}
                       </Stack>
                       <Typography variant="body2" color="text.secondary">用于交大日历、云盘、课堂转录和视频备用登录。</Typography>
-                      {extraLoginReady === false && (
-                        <InlineQRCodePanel
-                          onScanSuccess={() => {
-                            messageApi.success("扫码登录成功，已保存额外登录态。", 0.8);
-                            checkExtraLoginStatus(true);
+                      {(activeSection === "account" || loginSaving) && (extraLoginReady === false || relogin) && (
+                        <LoginAlert
+                          onSavingChange={setLoginSaving}
+                          onScanSuccess={cookie => {
+                            // The login is already saved. Keep pending edits and the clean snapshot in sync.
+                            setFormData(draft => draft && { ...draft, ja_auth_cookie: cookie });
+                            setInitialSnapshot(snapshot => settingsSnapshot({ ...JSON.parse(snapshot), ja_auth_cookie: cookie }));
+                            setRelogin(false);
+                            setExtraLoginReady(true);
+                            messageApi.success("jAccount 已登录。", 0.8);
+                            void checkExtraLoginStatus(true);
                           }}
                         />
                       )}
@@ -975,62 +776,41 @@ export default function SettingsPage() {
               </Stack>
             </SettingsPanel>
             <SettingsPanel id="storage" active={activeSection}>
-              <Stack spacing={3} sx={{ maxWidth: 950, mx: "auto", py: 1, containerType: "inline-size" }}>
-                <Stack spacing={1.5}>
-                  <Stack direction="row" justifyContent="space-between" alignItems="center">
-                    <Typography variant="h6">下载文件</Typography>
-                    <Button onClick={() => setManageDownloads(true)}>管理文件</Button>
-                  </Stack>
-                  <Box sx={{ display: "grid", gap: 1.5, alignItems: "start", gridTemplateColumns: "minmax(0, 1fr) auto",
-                    "@container (max-width: 420px)": { gridTemplateColumns: "1fr" } }}>
-                      <Box ref={savePathFieldRef}>
-                        <TextField size="small" fullWidth
-                          label="下载保存目录"
-                          name="save_path"
-                          value={formData?.save_path ?? ""}
-                          onChange={(event) =>
-                            updateField("save_path", event.target.value)
-                          }
-                          placeholder="请选择下载保存目录…"
-                          error={Boolean(savePathError)}
-                          helperText={
-                            savePathError ||
-                            "按学期和课程归档。保存设置后生效，已有文件保留原位。"
-                          }
-                          autoComplete="off"
-                        />
-                      </Box>
-                      <Button
-                        variant="outlined"
-                        onClick={handleSelectSavePath}
-                        startIcon={<FolderOpenRoundedIcon />}
-                        sx={{ minHeight: 40 }}
-                      >
-                        选择目录
-                      </Button>
-                  </Box>
-                </Stack>
+              <Stack spacing={3} sx={{ containerType: "inline-size" }}>
+                <Box id="setting-save_path" ref={savePathFieldRef}>
+                  <StorageLocation title="下载文件" directory={formData.save_path}
+                    description="更改目录只影响今后的下载，已有文件留在原处。"
+                    openLabel="打开当前下载目录" openTitle={savedConfig?.save_path}
+                    onOpen={() => void invoke("open_save_dir").catch(e => messageApi.error(String(e)))}
+                    editLabel="更改目录" onEdit={() => void handleSelectSavePath()}
+                    onInput={value => { updateField("save_path", value); setSavePathError(""); }}
+                    action={<Button variant="outlined" onClick={() => setManageDownloads(true)}>管理文件</Button>} />
+                  {savePathError && <Typography variant="body2" color="error" mt={1}>{savePathError}</Typography>}
+                </Box>
                 <Divider />
-                <Box id="setting-storage-data"><AppDataSettings active={activeSection === "storage"} /></Box>
+                <Box id="setting-storage-data"><AppDataSettings key={currentAccount} active={activeSection === "storage"}
+                  conversations={<Button component={Link} size="small" to="/agent" state={{ showAgentHistory: true }}>管理会话</Button>} /></Box>
               </Stack>
-              <Dialog open={manageDownloads} onClose={() => setManageDownloads(false)} maxWidth="lg" fullWidth>
-                <DialogTitle>管理下载文件</DialogTitle>
-                <DialogContent>
+              <Dialog open={manageDownloads} onClose={() => setManageDownloads(false)} maxWidth="md" fullWidth
+                slotProps={{ paper: { sx: { height: "min(720px, 90dvh)", m: 1.5, width: "calc(100% - 24px)", maxHeight: "calc(100% - 24px)" } } }}>
+                <DialogTitle sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", py: 1.5 }}>
+                  管理下载文件
+                  <IconButton size="small" aria-label="关闭" onClick={() => setManageDownloads(false)}><X size={18} /></IconButton>
+                </DialogTitle>
+                <DialogContent sx={{ display: "flex", flexDirection: "column", pb: 1, px: { xs: 1.5, sm: 3 } }}>
                   <DownloadedFilesSettings active={manageDownloads} refreshKey={initialSnapshot} />
                 </DialogContent>
-                <DialogActions><Button onClick={() => setManageDownloads(false)}>关闭</Button></DialogActions>
               </Dialog>
             </SettingsPanel>
             <SettingsPanel id="appearance" active={activeSection}>
               <Card sx={cardSx}>
                 <CardContent sx={{ p: { xs: 2.5, md: 3 } }}>
                   <Stack spacing={2.5}>
-                    <Box>
-                      <Typography variant="h5">界面偏好</Typography>
-                      <Typography variant="body2" color="text.secondary">
-                        调整主题、主色调和预览方式，让工作区更贴近你的使用习惯。
-                      </Typography>
-                    </Box>
+                    <Typography variant="h5">界面偏好</Typography>
+                    <Stack id="setting-navigation" gap={1} sx={{ maxWidth: 300 }}>
+                      <Typography variant="subtitle1" fontWeight={650}>功能栏位置</Typography>
+                      <NavigationPlacement />
+                    </Stack>
                     <ThemeChoice value={formData?.theme ?? "light"} color={formData?.color_primary || DEFAULT_PRIMARY}
                       select={mode => updateField("theme", mode)} />
                     <Stack gap={2.5} sx={{ maxWidth: 575 }}>
@@ -1038,24 +818,32 @@ export default function SettingsPage() {
                         value={formData?.color_primary ?? DEFAULT_PRIMARY}
                         onChange={handlePrimaryColorChange}
                       />
-                      <TextField size="small" fullWidth
-                        select
-                        label="文件预览方式"
-                        name="file_preview_mode"
-                        value={formData?.file_preview_mode ?? "inline"}
-                        onChange={(event) =>
-                          updateField("file_preview_mode", event.target.value as AppConfig["file_preview_mode"])
-                        }
-                        helperText="Canvas 可在线预览 PDF、Word 和 PowerPoint。其他文件与本地生成的文件使用内联预览。"
-                      >
-                        <MenuItem value="inline">使用内置预览</MenuItem>
-                        <MenuItem value="canvas">支持的类型使用 Canvas</MenuItem>
-                      </TextField>
                     </Stack>
-                    <SettingToggle name="video_workspace_v2" label="优先显示课堂时间轴" checked={formData?.video_workspace_v2 ?? false}
-                      onChange={checked => updateField("video_workspace_v2", checked)}>
-                      进入课程时展开时间轴，播放后显示播放器。关闭后优先展示最近可播放的课堂。
-                    </SettingToggle>
+                    <Divider />
+                    <Stack sx={{ "& > .MuiTypography-subtitle1 + label": { borderTop: 0, pt: 1.25 } }}>
+                      <Typography variant="subtitle1" fontWeight={650}>文件预览</Typography>
+                      <SettingToggle name="file_preview_mode" label="优先使用 Canvas 在线预览" checked={formData?.file_preview_mode === "canvas"}
+                        onChange={checked => updateField("file_preview_mode", checked ? "canvas" : "inline")}>
+                        适用于 Canvas 上的 PDF、Word 和 PowerPoint。关闭后统一使用内置预览。
+                      </SettingToggle>
+                      <TextField size="small" fullWidth sx={{ mb: 2 }} label="始终以纯文本预览的文件扩展名"
+                        name="serve_as_plaintext" value={formData.serve_as_plaintext ?? ""}
+                        onChange={event => updateField("serve_as_plaintext", event.target.value)}
+                        placeholder="例如 md, log, json" autoComplete="off"
+                        helperText="用英文逗号分隔。例如填入 md 后，内置预览会显示 Markdown 源码。留空时自动识别文件类型。" />
+                      <Typography variant="subtitle1" fontWeight={650} sx={{ mt: 1, pt: 2.5, borderTop: 1, borderColor: "divider" }}>课堂录像</Typography>
+                      <SettingToggle name="video_workspace_v2" label="优先显示课堂时间轴" checked={formData?.video_workspace_v2 ?? false}
+                        onChange={checked => updateField("video_workspace_v2", checked)}>
+                        进入课程时展开时间轴，播放后显示播放器。关闭后优先展示最近可播放的课堂。
+                      </SettingToggle>
+                      <Box id="setting-video_composition" sx={{ pt: 2, borderTop: 1, borderColor: "divider" }}>
+                        <Typography variant="subtitle1" fontWeight={650} mb={2}>默认合成机位布局</Typography>
+                        <Box sx={{ maxWidth: 420 }}>
+                          <CompositionEditor value={formData.video_composition ?? defaultComposition}
+                            onChange={value => updateField("video_composition", value)} />
+                        </Box>
+                      </Box>
+                    </Stack>
                   </Stack>
                 </CardContent>
               </Card>
@@ -1064,460 +852,18 @@ export default function SettingsPage() {
               <Card sx={cardSx}>
                 <CardContent sx={{ p: { xs: 2.5, md: 3 } }}>
                   <Stack spacing={2.5}>
-                    <Box>
-                      <Typography variant="h5">AI 与模型</Typography>
-                      <Typography variant="body2" color="text.secondary">
-                        管理模型服务、API Key、外部 Agent。
-                      </Typography>
-                    </Box>
-
-                    <ExternalAgentSettings key={currentAccount} config={formData} onToggle={toggleExternalAgent} />
-
-                    <TextField select id="setting-send" size="small" label="Agents 发送快捷键" sx={{ alignSelf: "flex-start" }}
-                      value={formData?.agent_send_with_modifier ? "modifier" : "enter"}
-                      onChange={(event) => updateField("agent_send_with_modifier", event.target.value === "modifier")}>
-                      <MenuItem value="enter">Enter 发送，{agentSendModifier} + Enter 换行</MenuItem>
-                      <MenuItem value="modifier">{agentSendModifier} + Enter 发送，Enter 换行</MenuItem>
-                    </TextField>
-                    <SettingToggle name="agent_auto_title" label="自动生成会话标题" checked={formData?.agent_auto_title ?? true}
-                      onChange={checked => updateField("agent_auto_title", checked)}>
-                      由当前 Agent 在首轮回复时拟定标题。
-                    </SettingToggle>
-
-                    <Box>
-                      <Typography id="setting-keys" variant="subtitle1" sx={{ fontWeight: 700, mb: 1 }}>
-                        API Key 管理
-                      </Typography>
-                      <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-                        添加多个 API Key 并命名，方便在多个账号之间切换。
-                      </Typography>
-
-                      <Box sx={{ display: "grid", gridTemplateColumns: { xs: "minmax(0, 1fr)", sm: "minmax(0, 1fr) auto" }, gap: 1.5, alignItems: "start", mb: 2 }}>
-                        <TextField size="small"
-                          select
-                          fullWidth
-                          label="当前使用的 API Key"
-                          name="llm_active_api_key"
-                          value={formData?.llm_active_api_key ?? ""}
-                          onChange={async (event) => {
-                            const name = event.target.value;
-                            const entry = formData?.llm_api_keys.find((k) => k.name === name);
-                            if (!formData || !entry) return;
-                            const next = {
-                              ...formData,
-                              llm_active_api_key: name,
-                              llm_api_key: entry.key,
-                              ...(entry.base_url ? { llm_base_url: entry.base_url } : {}),
-                              ...(entry.model ? { llm_model: entry.model } : {}),
-                            };
-                            setFormData(next);
-                            setEditingName(null);
-                            setEditingKey(null);
-                            setEditingBaseUrl(null);
-                            setEditingModel(null);
-                            try {
-                              await saveConfig(next);
-                            } catch (e) {
-                              messageApi.error(e as string);
-                            }
-                          }}
-                        >
-                          {(formData?.llm_api_keys ?? []).length === 0 ? (
-                            <MenuItem value="" disabled>
-                              暂无已添加的 Key
-                            </MenuItem>
-                          ) : (
-                            (formData?.llm_api_keys ?? []).map((entry) => {
-                              const pv = detectProviderKey(entry.base_url || (formData?.llm_base_url ?? ""));
-                              return (
-                                <MenuItem key={entry.name} value={entry.name}>
-                                  <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
-                                    {pv ? <LlmProviderIcon provider={pv} size={22} /> : null}
-                                    <Typography variant="body2">{entry.name}</Typography>
-                                  </Box>
-                                </MenuItem>
-                              );
-                            })
-                          )}
-                        </TextField>
-
-                        <Button
-                          variant="outlined"
-                          onClick={() => setShowAddKeyDialog(true)}
-                          sx={{ minWidth: 100, minHeight: 40, whiteSpace: "nowrap" }}
-                        >
-                          添加 Key
-                        </Button>
+                    <Typography variant="h5">AI 与模型</Typography>
+                    <ExternalAgentSettings key={currentAccount} config={formData} onToggle={toggleExternalAgent}
+                      onTrustChange={providers => updateField("trusted_external_agents", providers)} />
+                    <Divider />
+                    <CanvasModelSettings key={"canvas-" + currentAccount} config={formData} saved={savedConfig ?? formData}
+                      onChange={setFormData} onTest={handleTestApiKey} onBalance={handleCheckBalance} />
+                    <Stack direction="row" alignItems="center" justifyContent="space-between" gap={2}>
+                      <Box>
+                        <Typography component="label" htmlFor="setting-temperature" fontWeight={600} fontSize={15}>模型温度</Typography>
+                        <Typography variant="body2" color="text.secondary" mt={0.5}>数值越低，回答通常越稳定。可填 0–2，留空沿用模型默认值。</Typography>
                       </Box>
-
-                      {(formData?.llm_api_keys ?? []).length > 0 && formData?.llm_active_api_key ? (
-                        (() => {
-                          const entry = formData.llm_api_keys.find((k) => k.name === formData.llm_active_api_key);
-                          if (!entry) return null;
-                          const pv = detectProviderKey(entry.base_url || (formData?.llm_base_url ?? ""));
-                          return (
-                            <Box
-                              sx={{
-                                p: 2,
-                                borderRadius: "16px",
-                                border: "1px solid",
-                                borderColor: "divider",
-                                bgcolor: alpha(theme.palette.primary.main, 0.025),
-                              }}
-                            >
-                              <Stack spacing={2.5}>
-                                <Box sx={{ display: "flex", alignItems: "center", gap: 1.5 }}>
-                                  {pv ? <LlmProviderIcon provider={pv} size={32} /> : null}
-                                  <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>
-                                    {entry.name}
-                                  </Typography>
-                                </Box>
-                                <Box sx={{ display: "grid", gap: 2, gridTemplateColumns: { xs: "minmax(0, 1fr)", sm: "repeat(2, minmax(0, 1fr))" } }}>
-                                  <TextField fullWidth
-                                    label="名称"
-                                    size="small"
-                                    value={editingName ?? entry.name}
-                                    onChange={(e) => setEditingName(e.target.value)}
-                                    onBlur={async () => {
-                                      if (!editingName?.trim() || !formData) return;
-                                      const updated = formData.llm_api_keys.map((k) =>
-                                        k.name === entry.name ? { ...k, name: editingName.trim() } : k
-                                      );
-                                      const newActive = formData.llm_active_api_key === entry.name ? editingName.trim() : formData.llm_active_api_key;
-                                      const next = { ...formData, llm_api_keys: updated, llm_active_api_key: newActive };
-                                      setFormData(next);
-                                      try { await saveConfig(next); } catch (e) { messageApi.error(e as string); }
-                                    }}
-                                    placeholder="Key 名称"
-                                    autoComplete="off"
-                                  />
-                                  <TextField fullWidth
-                                    label="API Key"
-                                    size="small"
-                                    type={showNewKeyValue ? "text" : "password"}
-                                    value={editingKey ?? entry.key}
-                                    onChange={(e) => setEditingKey(e.target.value)}
-                                    onBlur={async () => {
-                                      if (!formData || editingKey === null) return;
-                                      const keyName = editingName?.trim() || entry.name;
-                                      const keyVal = editingKey.trim();
-                                      if (!keyVal) return;
-                                      const updated = formData.llm_api_keys.map((k) =>
-                                        k.name === keyName ? { ...k, key: keyVal } : k
-                                      );
-                                      const next = { ...formData, llm_api_keys: updated, llm_api_key: keyVal };
-                                      setFormData(next);
-                                      try { await saveConfig(next); } catch (e) { messageApi.error(e as string); }
-                                    }}
-                                    placeholder="sk-…"
-                                    autoComplete="off"
-                                    spellCheck={false}
-                                    InputProps={{
-                                      endAdornment: (
-                                        <InputAdornment position="end">
-                                          <Tooltip title={showNewKeyValue ? "隐藏" : "显示"}>
-                                            <IconButton
-                                              size="small"
-                                              onClick={() => setShowNewKeyValue((prev) => !prev)}
-                                              edge="end"
-                                            >
-                                              {showNewKeyValue ? (
-                                                <VisibilityOffRoundedIcon fontSize="small" />
-                                              ) : (
-                                                <VisibilityRoundedIcon fontSize="small" />
-                                              )}
-                                            </IconButton>
-                                          </Tooltip>
-                                        </InputAdornment>
-                                      ),
-                                    }}
-                                  />
-                                </Box>
-                                <Box sx={{ display: "grid", gap: 2, gridTemplateColumns: { xs: "minmax(0, 1fr)", sm: "repeat(2, minmax(0, 1fr))" } }}>
-                                  <TextField fullWidth
-                                    label="Base URL"
-                                    size="small"
-                                    value={editingBaseUrl ?? (entry.base_url || (formData?.llm_base_url ?? ""))}
-                                    onChange={(e) => setEditingBaseUrl(e.target.value)}
-                                    onBlur={async () => {
-                                      if (!formData || editingBaseUrl === null) return;
-                                      const keyName = editingName?.trim() || entry.name;
-                                      const val = editingBaseUrl.trim();
-                                      const updated = formData.llm_api_keys.map((k) =>
-                                        k.name === keyName ? { ...k, base_url: val } : k
-                                      );
-                                      const next = {
-                                        ...formData,
-                                        llm_api_keys: updated,
-                                        ...(val ? { llm_base_url: val } : {}),
-                                      };
-                                      setFormData(next);
-                                      try { await saveConfig(next); } catch (e) { messageApi.error(e as string); }
-                                    }}
-                                    placeholder={formData?.llm_base_url || DEFAULT_LLM_BASE_URL}
-                                    autoComplete="off"
-                                  />
-                                  <Autocomplete
-                                    freeSolo
-                                    size="small"
-                                    loading={loadingModels}
-                                    options={modelOptions}
-                                    value={editingModel ?? (entry.model || (formData?.llm_model ?? ""))}
-                                    onInputChange={(_e, val) => setEditingModel(val)}
-                                    onChange={(_e, val) => {
-                                      const v = typeof val === "string" ? val : "";
-                                      setEditingModel(v);
-                                    }}
-                                    onOpen={() => {
-                                      const url = entry.base_url || formData?.llm_base_url || "";
-                                      if (url) fetchModels(url, entry.key || formData?.llm_api_key);
-                                    }}
-                                    onBlur={async () => {
-                                      if (!formData) return;
-                                      if (editingModel === null) return;
-                                      const keyName = editingName?.trim() || entry.name;
-                                      const val = editingModel.trim();
-                                      const updated = formData.llm_api_keys.map((k) =>
-                                        k.name === keyName ? { ...k, model: val } : k
-                                      );
-                                      const next = { ...formData, llm_api_keys: updated, ...(val ? { llm_model: val } : {}) };
-                                      setFormData(next);
-                                      try { await saveConfig(next); } catch (e) { messageApi.error(e as string); }
-                                    }}
-                                    renderInput={(params) => (
-                                      <TextField
-                                        {...params}
-                                        label="Model"
-                                        placeholder={formData?.llm_model || DEFAULT_LLM_MODEL}
-                                      />
-                                    )}
-                                  />
-                                </Box>
-                                <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap" }}>
-                                  <Button
-                                    size="small"
-                                    variant="outlined"
-                                    startIcon={<AutoAwesomeRoundedIcon />}
-                                    onClick={handleTestApiKey}
-                                  >
-                                    测试连接
-                                  </Button>
-                                  <Button
-                                    size="small"
-                                    variant="outlined"
-                                    startIcon={<AccountBalanceWalletRoundedIcon />}
-                                    onClick={handleCheckBalance}
-                                  >
-                                    查询余额
-                                  </Button>
-                                  <Button
-                                    size="small"
-                                    color="error"
-                                    variant="outlined"
-                                    startIcon={<DeleteOutlineRoundedIcon />}
-                                    onClick={() => {
-                                      const next = (formData?.llm_api_keys ?? []).filter(
-                                        (k) => k.name !== entry.name
-                                      );
-                                      updateField("llm_api_keys", next);
-                                      if (formData?.llm_active_api_key === entry.name) {
-                                        const first = next[0];
-                                        updateField("llm_active_api_key", first?.name ?? "");
-                                        updateField("llm_api_key", first?.key ?? "");
-                                        if (first?.base_url) updateField("llm_base_url", first.base_url);
-                                        if (first?.model) updateField("llm_model", first.model);
-                                      }
-                                    }}
-                                  >
-                                    删除此 Key
-                                  </Button>
-                                </Box>
-                              </Stack>
-                            </Box>
-                          );
-                        })()
-                      ) : null}
-                    </Box>
-
-                    <Dialog
-                      open={showAddKeyDialog}
-                      onClose={() => {
-                        setNewKeyName("");
-                        setNewKeyValue("");
-                        setNewKeyProvider("");
-                        setNewKeyBaseUrl("");
-                        setNewKeyModel("");
-                        setShowAddKeyDialog(false);
-                      }}
-                      fullWidth
-                      maxWidth="sm"
-                    >
-                      <DialogTitle>
-                        <Box sx={{ display: "flex", alignItems: "center", gap: 1.5 }}>
-                          {detectProviderKey(newKeyBaseUrl || formData?.llm_base_url || "") ? (
-                            <LlmProviderIcon provider={detectProviderKey(newKeyBaseUrl || formData?.llm_base_url || "")!} size={28} />
-                          ) : (
-                            <Box sx={{ width: 28, height: 28, borderRadius: "7px", bgcolor: "#6B7280", display: "flex", alignItems: "center", justifyContent: "center", color: "#fff", fontSize: "0.7rem", fontWeight: 800 }}>
-                              ?
-                            </Box>
-                          )}
-                          <span>添加 API Key</span>
-                        </Box>
-                      </DialogTitle>
-                      <DialogContent>
-                        <Stack spacing={2} sx={{ mt: 1 }}>
-                          <TextField size="small"
-                            select
-                            fullWidth
-                            label="服务商"
-                            value={newKeyProvider}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              setNewKeyProvider(val);
-                              const preset = PROVIDER_PRESETS.find((p) => p.key === val);
-                              if (preset && preset.baseUrl) {
-                                setNewKeyBaseUrl(preset.baseUrl);
-                              } else {
-                                setNewKeyBaseUrl("");
-                              }
-                              setNewKeyModel(preset?.defaultModel ?? "");
-                            }}
-                            helperText="选择主流服务商后自动填入 Base URL 和 Model 建议。"
-                          >
-                            {PROVIDER_PRESETS.map((p) => (
-                              <MenuItem key={p.key} value={p.key}>
-                                <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
-                                  {p.key ? <LlmProviderIcon provider={p.key} size={20} /> : null}
-                                  <Typography variant="body2">{p.name}</Typography>
-                                </Box>
-                              </MenuItem>
-                            ))}
-                          </TextField>
-                          <TextField size="small" fullWidth
-                            label="名称"
-                            name="new_key_name"
-                            value={newKeyName}
-                            onChange={(event) => setNewKeyName(event.target.value)}
-                            placeholder="例如：strong_model, weak_model"
-                            helperText="起一个好记的名字，方便后续在列表中切换。"
-                            autoComplete="off"
-                          />
-                          <TextField size="small" fullWidth
-                            label="API Key"
-                            name="new_key_value"
-                            type={showNewKeyValue ? "text" : "password"}
-                            value={newKeyValue}
-                            onChange={(event) => setNewKeyValue(event.target.value)}
-                            placeholder="sk-…"
-                            autoComplete="off"
-                            spellCheck={false}
-                            InputProps={{
-                              endAdornment: (
-                                <InputAdornment position="end">
-                                  <Tooltip title={showNewKeyValue ? "隐藏" : "显示"}>
-                                    <IconButton
-                                      onClick={() => setShowNewKeyValue((prev) => !prev)}
-                                      edge="end"
-                                    >
-                                      {showNewKeyValue ? (
-                                        <VisibilityOffRoundedIcon />
-                                      ) : (
-                                        <VisibilityRoundedIcon />
-                                      )}
-                                    </IconButton>
-                                  </Tooltip>
-                                </InputAdornment>
-                              ),
-                            }}
-                          />
-                          <TextField size="small" fullWidth
-                            label="Base URL"
-                            name="new_key_base_url"
-                            value={newKeyBaseUrl}
-                            onChange={(event) => {
-                              setNewKeyBaseUrl(event.target.value);
-                              setNewKeyProvider("");
-                            }}
-                            placeholder={formData?.llm_base_url || DEFAULT_LLM_BASE_URL}
-                            helperText={
-                              detectProviderKey(newKeyBaseUrl || formData?.llm_base_url || "")
-                                ? `检测到：${detectProviderKey(newKeyBaseUrl || formData?.llm_base_url || "")!}`
-                                : "留空使用全局 LLM Base URL。"
-                            }
-                            autoComplete="off"
-                          />
-                          <Autocomplete size="small"
-                            freeSolo
-                            fullWidth
-                            loading={loadingModels}
-                            options={modelOptions}
-                            value={newKeyModel}
-                            onInputChange={(_e, val) => setNewKeyModel(val)}
-                            onOpen={() => {
-                              const url = newKeyBaseUrl || formData?.llm_base_url || "";
-                              if (url) fetchModels(url, newKeyValue || formData?.llm_api_key);
-                            }}
-                            renderInput={(params) => (
-                              <TextField
-                                {...params}
-                                label="Model"
-                                placeholder={formData?.llm_model || DEFAULT_LLM_MODEL}
-                                helperText="可输入任意模型名，或从建议中选择。"
-                              />
-                            )}
-                          />
-                        </Stack>
-                      </DialogContent>
-                      <DialogActions sx={{ px: 3, pb: 2 }}>
-                        <Button onClick={() => setShowAddKeyDialog(false)}>取消</Button>
-                        <Button
-                          variant="contained"
-                          disabled={!newKeyName.trim() || !newKeyValue.trim()}
-                          onClick={async () => {
-                            const name = newKeyName.trim();
-                            const key = newKeyValue.trim();
-                            const current = formData?.llm_api_keys ?? [];
-                            if (current.some((k) => k.name === name)) {
-                              messageApi.error("名称已存在，请使用不同的名称。");
-                              return;
-                            }
-                            const baseUrl = newKeyBaseUrl.trim();
-                            const model = newKeyModel.trim();
-                            const updated = [
-                              ...current,
-                              { name, key, base_url: baseUrl, model },
-                            ];
-                            const next = {
-                              ...formData!,
-                              llm_api_keys: updated,
-                              llm_active_api_key: name,
-                              llm_api_key: key,
-                              ...(baseUrl ? { llm_base_url: baseUrl } : {}),
-                              ...(model ? { llm_model: model } : {}),
-                            };
-                            setFormData(next);
-                            setNewKeyName("");
-                            setNewKeyValue("");
-                            setNewKeyProvider("");
-                            setNewKeyBaseUrl("");
-                            setNewKeyModel("");
-                            setShowAddKeyDialog(false);
-                            try {
-                              await saveConfig(next);
-                              messageApi.success(`已添加 API Key「${name}」。`);
-                            } catch (e) {
-                              messageApi.error(e as string);
-                            }
-                          }}
-                        >
-                          添加
-                        </Button>
-                      </DialogActions>
-                    </Dialog>
-
-                    <Box sx={{ maxWidth: { sm: 320 } }}>
-                      <TextField size="small"
-                        label="Temperature"
+                      <TextField size="small" id="setting-temperature" sx={{ width: 104, flexShrink: 0 }}
                         name="llm_temperature"
                         type="number"
                         fullWidth
@@ -1525,8 +871,7 @@ export default function SettingsPage() {
                         onChange={(event) =>
                           handleLlmTemperatureChange(event.target.value)
                         }
-                        placeholder="留空使用默认值"
-                        helperText={`范围 ${MIN_LLM_TEMPERATURE}-${MAX_LLM_TEMPERATURE}，建议留空以兼容更严格的模型。`}
+                        placeholder="默认"
                         autoComplete="off"
                         spellCheck={false}
                         inputProps={{
@@ -1535,15 +880,49 @@ export default function SettingsPage() {
                           step: LLM_TEMPERATURE_STEP,
                         }}
                       />
-                    </Box>
+                    </Stack>
 
-                    <Box>
-                      <TextField size="small" id="setting-summary" label="课堂总结提示词" multiline minRows={3} maxRows={8} fullWidth
-                        value={formData?.video_summary_prompt ?? DEFAULT_VIDEO_SUMMARY_PROMPT}
-                        onChange={(event) => updateField("video_summary_prompt", event.target.value)}
-                        helperText="点击视频中心的「AI 总结」时装填到草稿。留空可关闭提示词装填。" />
-                      <Button size="small" sx={{ mt: 0.5 }} onClick={() => updateField("video_summary_prompt", null)}>恢复默认提示词</Button>
-                    </Box>
+                    <Divider />
+                    <Typography variant="subtitle1" component="h3" fontWeight={700}>通用对话设置</Typography>
+                    <TextField select id="setting-send" size="small" label="Agents 发送快捷键" sx={{ alignSelf: "flex-start" }}
+                      value={formData?.agent_send_with_modifier ? "modifier" : "enter"}
+                      onChange={(event) => updateField("agent_send_with_modifier", event.target.value === "modifier")}>
+                      <MenuItem value="enter">{shortcuts.enter} 发送，{shortcuts.modifiedEnter} 换行</MenuItem>
+                      <MenuItem value="modifier">{shortcuts.modifiedEnter} 发送，{shortcuts.enter} 换行</MenuItem>
+                    </TextField>
+                    <Stack>
+                      <SettingToggle name="agent_auto_title" label="自动生成会话标题" checked={formData?.agent_auto_title ?? true}
+                        onChange={checked => updateField("agent_auto_title", checked)}>
+                        由当前 Agent 在首轮回复时拟定标题。
+                      </SettingToggle>
+                      <SummaryPromptSetting value={formData.video_summary_prompt}
+                        onChange={value => updateField("video_summary_prompt", value)} />
+                    </Stack>
+                    <Stack spacing={1.5}>
+                      <SettingToggle name="mcp_enabled" label="启用 MCP Server" checked={formData.mcp_enabled ?? false}
+                        onChange={checked => {
+                          if (!checked && mcpPortError) updateField("mcp_port", savedConfig?.mcp_port || 3100);
+                          updateField("mcp_enabled", checked);
+                        }}>
+                        允许本机的 AI 客户端通过 MCP 访问 Canvas。仅监听本机，无需额外鉴权。
+                      </SettingToggle>
+                      {formData.mcp_enabled && <>
+                        <Stack direction="row" alignItems="center" gap={1.5} flexWrap="wrap">
+                          <TextField size="small" label="MCP 端口" sx={{ width: 160 }} name="mcp_port"
+                            type="number" inputRef={mcpPortFieldRef} value={formData.mcp_port || ""}
+                            onChange={event => updateField("mcp_port", Number(event.target.value))}
+                            error={!!mcpPortError} helperText={mcpPortError || undefined}
+                            inputProps={{ min: 1, max: 65535, step: 1 }} />
+                          <Button size="small" startIcon={<ContentCopyRoundedIcon />} disabled={!formData.token || !!mcpPortError}
+                            onClick={() => navigator.clipboard.writeText(mcpConnectionText).then(
+                              () => messageApi.success("已复制 MCP 配置"), () => messageApi.error("复制失败")
+                            )}>复制配置</Button>
+                        </Stack>
+                        <TextField size="small" label="MCP 连接配置" multiline fullWidth minRows={3} maxRows={8}
+                          sx={{ "& .MuiInputBase-root": { fontFamily: "monospace", fontSize: 13, lineHeight: 1.6 } }}
+                          value={mcpConnectionText} slotProps={{ input: { readOnly: true } }} />
+                      </>}
+                    </Stack>
                   </Stack>
                 </CardContent>
               </Card>
@@ -1554,7 +933,7 @@ export default function SettingsPage() {
                   <Stack spacing={2.5}>
                     <Box>
                       <Typography variant="h5">高级选项</Typography>
-                      <Typography variant="body2" color="text.secondary">播放代理端口、开发调试与 MCP 服务。</Typography>
+
                     </Box>
                     <TextField size="small" fullWidth
                       label="播放代理端口"
@@ -1564,93 +943,13 @@ export default function SettingsPage() {
                       value={formData?.proxy_port === 0 ? "" : formData?.proxy_port ?? DEFAULT_PROXY_PORT}
                       onChange={(event) => updateField("proxy_port", Number(event.target.value))}
                       error={Boolean(proxyPortError)}
-                      helperText={proxyPortError || "默认 3030。端口被占用或无法使用时可更换；保存后重新打开视频或重新连接直播，无需重启应用。"}
+                      helperText={proxyPortError || "默认 3030。更换端口后，请重新打开视频或重新连接直播。"}
                       inputProps={{ min: 1, max: 65535, step: 1 }}
                     />
-                    <Box
-                      sx={{
-                        display: "grid",
-                        gap: 2,
-                        gridTemplateColumns: "minmax(0, 1fr)",
-                      }}
-                    >
-                      <TextField size="small" fullWidth
-                        label="明文类型白名单"
-                        name="serve_as_plaintext"
-                        value={formData?.serve_as_plaintext ?? ""}
-                        onChange={(event) =>
-                          updateField("serve_as_plaintext", event.target.value)
-                        }
-                        placeholder="例如：md,txt,json…"
-                        helperText="用逗号分隔，用于指定以纯文本方式打开的扩展名。"
-                        autoComplete="off"
-                      />
-                    </Box>
-
                     <SettingToggle name="debug_mode" label="启用 Debug 模式" checked={formData?.debug_mode ?? false}
                       onChange={checked => updateField("debug_mode", checked)}>
-                      在顶栏的帮助菜单中显示 Debug 控制台。日常排查问题可以直接使用“日志与反馈”。
+                      在帮助菜单中显示 Debug 控制台。
                     </SettingToggle>
-                    <SettingToggle name="mcp_enabled" label="启用 MCP Server" checked={formData?.mcp_enabled ?? false}
-                      onChange={checked => updateField("mcp_enabled", checked)}>
-                      允许 AI 客户端通过本地 MCP 服务访问 Canvas 数据。监听地址为 localhost:{formData?.mcp_port ?? 3100}。
-                    </SettingToggle>
-                    <Box>
-                        <TextField size="small" fullWidth
-                          label="MCP 端口"
-                          sx={{ maxWidth: { sm: 240 } }}
-                          name="mcp_port"
-                          type="number"
-                          value={formData?.mcp_port ?? 3100}
-                          onChange={(event) => {
-                            const port = parseInt(event.target.value, 10);
-                            if (!isNaN(port) && port > 0 && port < 65536) {
-                              updateField("mcp_port", port);
-                            }
-                          }}
-                          disabled={!formData?.mcp_enabled}
-                          helperText="默认 3100"
-                          inputProps={{ min: 1024, max: 65535 }}
-                        />
-                    </Box>
-
-                    <Box
-                      sx={{
-                        p: 2,
-                        borderRadius: "10px",
-                        bgcolor: alpha(theme.palette.background.default, 0.6),
-                        border: "1px solid",
-                        borderColor: "divider",
-                      }}
-                    >
-                      <Stack spacing={1}>
-                        <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={1}>
-                          <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>MCP 连接配置</Typography>
-                          <Button size="small" startIcon={<ContentCopyRoundedIcon />} disabled={!formData?.token}
-                            onClick={() => {
-                              navigator.clipboard.writeText(mcpConnectionText).then(
-                                () => messageApi.success("已复制！"),
-                                () => messageApi.error("复制失败")
-                              );
-                            }}>复制配置</Button>
-                        </Stack>
-                        <Typography variant="caption" color="text.secondary">
-                          粘贴到 opencode / Claude Desktop / Cline 等支持 MCP 的 AI 客户端即可自动接入。MCP 服务器仅监听本机，无需额外鉴权。
-                        </Typography>
-                        <TextField size="small"
-                          label="MCP 连接配置"
-                          multiline
-                          fullWidth
-                          minRows={5}
-                          maxRows={8}
-                          sx={{
-                            "& .MuiInputBase-root": { fontFamily: "monospace", fontSize: "0.8125rem", lineHeight: 1.6 },
-                          }}
-                          value={mcpConnectionText}
-                          slotProps={{ input: { readOnly: true } }}
-                        />
-                      </Stack>
-                    </Box>
 
                   </Stack>
                 </CardContent>
@@ -1660,21 +959,22 @@ export default function SettingsPage() {
                   <Stack spacing={2.5}>
                     <Box>
                       <Typography variant="h5">实验性功能</Typography>
-                      <Typography variant="body2" color="text.secondary">
-                        默认关闭，保存后生效。
-                      </Typography>
                     </Box>
                     <Box>
+                    <SettingToggle name="experimental_attendance" label="直播签到助手" checked={formData?.experimental_attendance ?? false}
+                      onChange={checked => updateField("experimental_attendance", checked)}>
+                      在直播中开启检测后，仅在本机识别当前机位的交大签到码，发现时发送系统通知。
+                    </SettingToggle>
                     <SettingToggle name="experimental_campus_schedule" label="日程管理中显示课表和考试" checked={formData?.experimental_campus_schedule ?? false}
                       onChange={checked => updateField("experimental_campus_schedule", checked)}>
                       通过额外的 jAccount 登录读取交大日历和教务系统的安排。请先在“账号与连接”中扫码登录。
                     </SettingToggle>
-                    <SettingToggle name="experimental_video_topics" label="生成课堂主题" checked={formData?.experimental_video_topics ?? false}
+                    <SettingToggle name="experimental_video_topics" label="生成课堂主题" checked={formData?.experimental_video_topics ?? true}
                       onChange={checked => updateField("experimental_video_topics", checked)}>
                       精校字幕或从视频中心发起课堂总结时，自动生成或更新主题。
                     </SettingToggle>
                     <SettingToggle name="experimental_ppt_cleanup" label="导出 PPT 时去除无用页面" checked={formData?.experimental_ppt_cleanup ?? false}
-                      onChange={checked => updateField("experimental_ppt_cleanup", checked)} inputRef={pptCleanupFieldRef}>
+                      onChange={checked => updateField("experimental_ppt_cleanup", checked)}>
                       导出 PDF 时通过 OCR 排除桌面、签到和登录页，精简重复的动画切片。图形变化可能无法识别，关闭后可重新导出完整版本。
                     </SettingToggle>
                     </Box>
@@ -1686,41 +986,26 @@ export default function SettingsPage() {
               <Card sx={cardSx}>
                 <CardContent sx={{ p: { xs: 2.5, md: 3 } }}>
                   <Stack spacing={2}>
-                    <Box>
-                      <Typography variant="h5">实用工具</Typography>
-                      <Typography variant="body2" color="text.secondary">
-                        调试更新日志时可拖动进度或试播本地 MP4、WebM 录屏。视频仅在本机预览，不会上传或触发更新。
-                      </Typography>
-                    </Box>
-
-                    <Box
-                      sx={{
-                        display: "grid",
-                        gap: 1.25,
-                        gridTemplateColumns: { xs: "minmax(0, 1fr)", sm: "repeat(2, max-content)" },
-                      }}
-                    >
-                      <Button
-                        variant="outlined"
-                        onClick={handleOpenConfigDir}
-                        startIcon={<FolderOpenRoundedIcon />}
-                      >
-                        打开配置目录
-                      </Button>
-                      <Button
-                        variant="outlined"
-                        onClick={() => setShowLogModal(true)}
-                        startIcon={<VisibilityOutlinedIcon />}
-                      >
-                        日志与反馈
-                      </Button>
+                    <Typography variant="subtitle1" fontWeight={650}>诊断与反馈</Typography>
+                    <Stack direction="row" gap={1} flexWrap="wrap">
+                      <Button variant="outlined" onClick={() => setShowLogModal(true)} startIcon={<VisibilityOutlinedIcon />}>日志与反馈</Button>
+                      <Button variant="outlined" onClick={handleOpenConfigDir} startIcon={<FolderOpenRoundedIcon />}>打开配置目录</Button>
+                      {formData?.debug_mode && <Button component={Link} to="/debug" variant="outlined">Debug 控制台</Button>}
+                    </Stack>
+                    <Divider />
+                    <Typography variant="subtitle1" fontWeight={650}>界面预览</Typography>
+                    <Box sx={{ display: "flex", flexWrap: "wrap", gap: 1 }}>
                       <Button component={Link} to="/setup" variant="outlined" disabled={dirty} startIcon={<AutoAwesomeRoundedIcon />}>
                         预览配置向导
                       </Button>
-                      <Button variant="outlined" onClick={() => setShowUpdatePreview(true)} startIcon={<NewReleasesOutlinedIcon />}>
+                      <Button id="setting-changelog" variant="outlined" onClick={() => setShowUpdatePreview(true)} startIcon={<NewReleasesOutlinedIcon />}>
                         预览更新提示
                       </Button>
+                      {simulation && <Button variant="outlined" onClick={() => simulation.setMode(simulation.mode ? null : "prompt")}>
+                        {simulation.mode ? "结束新版模拟" : "模拟发现新版本"}
+                      </Button>}
                     </Box>
+                    {simulation?.mode && <Alert severity="info">正在模拟新版。点击功能栏的「检查更新」可重新查看提示。模拟期间不会安装更新或保存提醒偏好，重启后自动退出。</Alert>}
                   </Stack>
                 </CardContent>
               </Card>
@@ -1730,9 +1015,7 @@ export default function SettingsPage() {
                     <Stack direction={{ xs: "column", sm: "row" }} spacing={2} alignItems={{ xs: "stretch", sm: "center" }} justifyContent="space-between">
                     <Box>
                       <Typography id="setting-config" variant="h5">配置预览</Typography>
-                      <Typography variant="body2" color="text.secondary">
-                        查看最终写入的原始配置，适合排查异常或确认字段结构。
-                      </Typography>
+
                     </Box>
 
                     <Button

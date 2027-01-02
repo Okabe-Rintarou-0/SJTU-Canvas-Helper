@@ -347,7 +347,6 @@ export interface AppConfig {
     trusted_external_agents?: import("./external_agents").ExternalAgentProvider[];
     disabled_external_agents?: import("./external_agents").ExternalAgentProvider[];
     enabled_additional_external_agents?: import("./external_agents").ExternalAgentProvider[];
-    experimental_task_center_only?: boolean;
     experimental_ppt_cleanup?: boolean;
     color_primary: Option<string>;
     mcp_enabled: boolean;

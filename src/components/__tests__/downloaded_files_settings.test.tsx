@@ -38,7 +38,7 @@ it("searches legacy paths and opens registered external outputs", async () => {
 it("deletes only the selected snapshot after confirmation and refreshes the list", async () => {
   load();
   fireEvent.click(await screen.findByRole("checkbox", { name: "选择 课件.pdf" }));
-  fireEvent.click(screen.getByRole("button", { name: "删除所选（1）" }));
+  fireEvent.click(screen.getByRole("button", { name: "删除所选" }));
   expect(mocks.invoke.mock.calls.some(([, args]) => args?.request?.op === "delete")).toBe(false);
   const dialog = screen.getByRole("dialog");
   expect(within(dialog).getByText(files[0].path)).toBeVisible();
@@ -52,7 +52,7 @@ it("deletes only the selected snapshot after confirmation and refreshes the list
 it("blocks cleanup throughout queued and running download tasks", async () => {
   mocks.tasks = [{ id: "pending", status: "queued" }]; load();
   expect(await screen.findByRole("checkbox", { name: "选择 课件.pdf" })).toBeDisabled();
-  expect(screen.getByRole("button", { name: "删除所选" })).toBeDisabled();
+  expect(screen.getAllByRole("button", { name: "删除" }).every(button => button.hasAttribute("disabled"))).toBe(true);
   expect(screen.getByText(/下载或导出任务进行中/)).toBeVisible();
 });
 

@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Alert, Box, Button, Card, CardContent, Chip, CircularProgress, InputAdornment, MenuItem, Stack, Step, StepLabel, Stepper, TextField, Typography } from "@mui/material";
+import { Alert, Box, Button, CircularProgress, InputAdornment, MenuItem, Stack, TextField, Typography } from "@mui/material";
 import ArrowForwardRoundedIcon from "@mui/icons-material/ArrowForwardRounded";
 import FolderOpenRoundedIcon from "@mui/icons-material/FolderOpenRounded";
 import SchoolRoundedIcon from "@mui/icons-material/SchoolRounded";
 import { getConfig, saveConfig } from "../lib/config";
-import { useQRCode } from "../lib/hooks";
 import type { AppConfig, User } from "../lib/model";
 import { savePathValidator } from "../lib/utils";
 import { CanvasTokenGuideContent } from "./canvas_token_guide";
@@ -43,22 +42,9 @@ function ExtraLogin({ onReady, onSavingChange }: { onReady: () => void; onSaving
     {status === "checking" && <Stack direction="row" spacing={2} alignItems="center"><CircularProgress size={22} /><Typography role="status">正在检查已有登录态…</Typography></Stack>}
     {status === "ready" ? <Alert severity="success">额外登录态已连接，可以继续。</Alert> : <>
       {status === "error" && <Alert severity="warning" action={<Button onClick={() => void check()}>重试检查</Button>}>暂时无法检查登录状态。你仍可扫码登录或跳过此步。</Alert>}
-      {showScan ? <SetupQRCode onReady={() => { setStatus("ready"); onReady(); }} onSavingChange={onSavingChange} />
+      {showScan ? <LoginAlert onScanSuccess={() => { setStatus("ready"); onReady(); }} onSavingChange={onSavingChange} />
         : <Button variant="outlined" disabled={status === "checking"} onClick={() => setShowScan(true)} sx={{ alignSelf: "flex-start" }}>扫码连接额外登录态</Button>}
     </>}
-  </Stack>;
-}
-
-function SetupQRCode({ onReady, onSavingChange }: { onReady: () => void; onSavingChange: (saving: boolean) => void }) {
-  const { qrcode, showQRCode, refreshQRCode, loading, error } = useQRCode({ onScanSuccess: onReady, onSavingChange });
-  useEffect(() => { void showQRCode(); }, [showQRCode]);
-  return <Stack spacing={2}>
-    {error && <Alert severity="warning">{error}</Alert>}
-    {qrcode ? <LoginAlert qrcode={qrcode} refreshQRCode={refreshQRCode} /> : <Stack spacing={2} alignItems="center" sx={{ py: 4 }}>
-      {loading && <CircularProgress />}
-      <Typography role="status">{loading ? "正在获取登录二维码…" : "请重新获取二维码，或稍后在系统设置中连接。"}</Typography>
-      <Button onClick={() => void showQRCode()}>重新获取二维码</Button>
-    </Stack>}
   </Stack>;
 }
 
@@ -197,24 +183,25 @@ export function FirstRunSetup({ initialConfig, onComplete, replay = false, onExi
   ];
   const optionalSteps = new Map([[2, extraReady], [3, aiSaved], [EXTERNAL_AGENTS_STEP, agentsConfirmed]]);
 
-  return <Box component="main" aria-label="首次配置向导" sx={{ minHeight: "100dvh", display: "flex", flexDirection: { xs: "column", md: "row" } }}>
-    <Box component="aside" sx={{ width: { md: 280 }, flexShrink: 0, bgcolor: "action.hover", borderRight: { md: 1 }, borderBottom: { xs: 1, md: 0 }, borderColor: "divider", p: { xs: 2.5, md: 4 } }}>
-      <Stack direction="row" alignItems="center" spacing={1.5} sx={{ mb: { xs: 2, md: 7 } }}><SchoolRoundedIcon color="primary" /><Typography fontWeight={700}>Canvas Helper</Typography></Stack>
-      <Typography variant="overline" color="primary">欢迎使用</Typography>
-      <Typography variant="h4" sx={{ mt: 1, mb: 3 }}>首次配置</Typography>
-      <Stepper activeStep={step} orientation="vertical" sx={{ display: { xs: "none", md: "flex" } }}>
-        {steps.map((label, index) => <Step key={label} completed={step > index && (optionalSteps.get(index) ?? true)}>
-          <StepLabel optional={optionalSteps.has(index) ? <Typography variant="caption">{step > index && !optionalSteps.get(index) ? "已跳过" : "可跳过"}</Typography> : undefined}>{label}</StepLabel>
-        </Step>)}
-      </Stepper>
-      <Typography variant="body2" color="text.secondary" sx={{ display: { md: "none" } }} aria-live="polite">第 {step + 1} / {steps.length} 步 · {steps[step]}</Typography>
-    </Box>
-    <Box sx={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column" }}>
-      <Box sx={{ flex: 1, width: "100%", maxWidth: 920, mx: "auto", p: { xs: 2.5, sm: 4, lg: 6 } }}>
-        <Chip size="small" variant="outlined" color="primary" label={`第 ${step + 1} 步 / 共 ${steps.length} 步${optionalSteps.has(step) ? " · 可选" : ""}`} sx={{ mb: 2.5 }} />
-        <Typography component="h1" variant="h3" tabIndex={-1} ref={titleRef} sx={{ outline: "none", mb: 1.5 }}>{titles[step]}</Typography>
-        <Typography color="text.secondary" sx={{ mb: 4 }}>{descriptions[step]}</Typography>
-        <Stack spacing={3}>
+  return <Box component="main" aria-label="首次配置向导" sx={{ minHeight: "100dvh", display: "flex", flexDirection: "column", width: "100%", maxWidth: 768, mx: "auto" }}>
+    <Box sx={{ flex: 1, display: "flex", flexDirection: "column", px: { xs: 2, sm: 4 }, pt: "clamp(48px, 6vh, 64px)" }}>
+      <Box sx={{ flex: 1, pb: 3 }}>
+        <Stack direction="row" alignItems="center" gap={1}>
+          <SchoolRoundedIcon color="primary" />
+          <Typography fontWeight={700} flex={1}>Canvas Helper</Typography>
+          <Typography variant="body2" color="text.secondary" aria-live="polite">
+            第 {step + 1} / {steps.length} 步{optionalSteps.has(step) && " · 可跳过"}
+          </Typography>
+        </Stack>
+        <Stack direction="row" spacing={0.75} mt={2} mb={3}>
+          {steps.map((label, i) => <Box key={label} flex={1} title={label} aria-current={step === i ? "step" : undefined}
+            sx={{ borderTop: 3, pt: .75, borderColor: step === i ? "primary.main" : i < step && (optionalSteps.get(i) ?? true) ? "primary.light" : "divider" }}>
+            <Typography variant="caption" display={{ xs: "none", sm: "block" }} color={step === i ? "primary" : "text.secondary"}>{label}</Typography>
+          </Box>)}
+        </Stack>
+        <Typography component="h1" variant="h4" tabIndex={-1} ref={titleRef} sx={{ outline: "none", mb: 1 }}>{titles[step]}</Typography>
+        <Typography color="text.secondary" variant="body2" sx={{ mb: 3 }}>{descriptions[step]}</Typography>
+        <Stack spacing={2.5}>
           {replay && <Alert severity="info">你正在重新体验配置向导，已有配置已填入。确认或保存当前步骤后会应用该步骤的修改。</Alert>}
           {error && <Alert severity="error">{error}</Alert>}
           {step === 0 && <>
@@ -233,11 +220,11 @@ export function FirstRunSetup({ initialConfig, onComplete, replay = false, onExi
           </>}
           {step === 1 && <>
             {userName && <Alert severity="success">已连接到 {userName} 的 Canvas。</Alert>}
-            <Card variant="outlined"><CardContent><Stack spacing={2.5}>
+            <Stack spacing={2.5}>
               <FolderOpenRoundedIcon color="primary" sx={{ fontSize: 40 }} />
               <TextField fullWidth label="下载保存目录" value={draft.save_path} disabled={busy} onChange={(event) => update("save_path", event.target.value)} error={Boolean(fieldError)} helperText={fieldError || "请选择已存在的文件夹，建议使用方便查找的固定目录。"} />
               <Button variant="outlined" startIcon={<FolderOpenRoundedIcon />} disabled={busy} onClick={() => void chooseDirectory()} sx={{ alignSelf: "flex-start" }}>选择目录</Button>
-            </Stack></CardContent></Card>
+            </Stack>
           </>}
           {step === 2 && <>
             <Alert severity="info">此步可跳过，不影响课程文件、作业、成绩和日历等 Canvas 功能。以后可到「系统设置 → 账号与连接」补充登录；登录态失效时也可在那里重新扫码。</Alert>
@@ -255,16 +242,16 @@ export function FirstRunSetup({ initialConfig, onComplete, replay = false, onExi
           {step === FINISH_STEP && <>
             <Alert severity="success">Canvas 和下载目录已配置。{extraReady ? "额外登录态已连接。" : "额外登录态可稍后在系统设置中连接。"}</Alert>
             <Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr" }, gap: 2 }}>
-              {features.map(([title, description]) => <Card key={title} variant="outlined"><CardContent>
+              {features.map(([title, description]) => <Box key={title}>
                 <Typography variant="h6" sx={{ mb: 0.5 }}>{title}</Typography><Typography variant="body2" color="text.secondary">{description}</Typography>
-              </CardContent></Card>)}
+              </Box>)}
             </Box>
-            <Typography variant="body2" color="text.secondary">在左侧导航切换功能，在页面顶部选择课程。更多连接与界面选项都在「系统设置」中。</Typography>
+
           </>}
         </Stack>
       </Box>
-      <Box component="footer" sx={{ position: "sticky", bottom: 0, bgcolor: "background.paper", borderTop: 1, borderColor: "divider", p: { xs: 2, sm: 3 }, zIndex: 1 }}>
-        <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={2} sx={{ maxWidth: 820, mx: "auto" }}>
+      <Box component="footer" sx={{ position: "sticky", bottom: 0, bgcolor: "background.paper", borderTop: 1, borderColor: "divider", py: 2, zIndex: 1 }}>
+        <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={1} flexWrap="wrap" useFlexGap>
           <Stack direction="row" spacing={1}>
             {onExit && <Button disabled={busy || loginSaving || importing} onClick={() => { agentAttempt.current++; onExit(); }}>返回设置</Button>}
             <Button disabled={step === 0 || busy || loginSaving || importing} onClick={() => moveTo(step - 1)}>上一步</Button>

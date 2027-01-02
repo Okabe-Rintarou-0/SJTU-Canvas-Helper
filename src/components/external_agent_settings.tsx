@@ -1,5 +1,6 @@
+import { CircleHelp, CircleCheck, CircleAlert, RefreshCw } from "lucide-react";
 import { useId } from "react";
-import { Alert, Box, Button, Stack, Switch, Typography } from "@mui/material";
+import { Alert, Checkbox, Box, Button, IconButton, Stack, Switch, Tooltip, Typography } from "@mui/material";
 import { externalAgentEnabled, externalAgentProviders, EXTERNAL_AGENT_NAMES, type ExternalAgentProvider } from "../lib/external_agents";
 import type { AppConfig } from "../lib/model";
 import { useExternalAgentDetection } from "../lib/use_external_agent_detection";
@@ -34,27 +35,34 @@ export function ExternalAgentOptions({ detection, isSelected, onToggle, busy, in
           const enabled = isSelected(provider);
           const result = probes[provider];
           const pending = result === "pending";
-          const status = [
-            !installed ? "正在检测…" : scanError ? "安装状态未知" : available ? "已检测到" : "未检测到",
-            individualChecks && installed && !scanError && !available && provider === "claude-code" && "需要 ACP 适配器 claude-agent-acp",
-            result && !pending && result.version,
-            pending ? "正在检查连接协议…" : result
-              ? result.error ?? (result.protocolVersion ? `ACP v${result.protocolVersion} 握手通过` : "app-server 握手通过")
-              : available && "待检查连接协议",
-          ].filter(Boolean).join(" · ");
+          const problem = result && !pending && result.error;
+          const status = pending ? "连接中…" : [result && result.version, problem].filter(Boolean).join(" ") || (
+            available || !installed || scanError ? "" : "未找到 CLI"
+          );
           return (
-            <Stack key={provider} direction="row" alignItems="center" gap={1} sx={{ px: 1.5, py: 1, minHeight: 58 }}>
+            <Stack key={provider} direction="row" alignItems="center" gap={1} sx={{ px: 1.5, py: 1, minHeight: 48 }}>
               <Box aria-hidden sx={{ display: "grid", placeItems: "center", width: 28, height: 28, flexShrink: 0,
                 borderRadius: 1, bgcolor: "action.hover", color: "text.secondary" }}>
                 <AgentProviderIcon provider={provider} />
               </Box>
-              <Box sx={{ flex: 1, minWidth: 0 }}>
-                <Typography variant="body2" fontWeight={600}>{name}</Typography>
-                <Typography id={statusId} variant="caption" color={result && !pending && result.error ? "error" : "text.secondary"}
+              <Box sx={{ flex: 1, minWidth: 0, display: "flex", flexWrap: "wrap", columnGap: 1.5, alignItems: "center" }}>
+                <Stack direction="row" alignItems="center">
+                  <Typography variant="body2" fontWeight={600}>{name}</Typography>
+                  {individualChecks && provider === "claude-code" && (
+                    <Tooltip describeChild title="需安装 claude-agent-acp 适配器。Claude Console 使用 ANTHROPIC_API_KEY。兼容 HTTPS API 使用 ANTHROPIC_BASE_URL 和 ANTHROPIC_AUTH_TOKEN。配置后从同一环境启动应用。">
+                      <IconButton size="small" aria-label="Claude Code CLI 接入说明"><CircleHelp size={15} /></IconButton>
+                    </Tooltip>
+                  )}
+                </Stack>
+                <Typography id={statusId} variant="caption" color={problem ? "error" : "text.secondary"}
                   aria-live="polite" sx={{ overflowWrap: "anywhere" }}>{status}</Typography>
               </Box>
-              {individualChecks && available && <Button size="small" disabled={busy || pending} aria-label={`检测 ${name}`}
-                onClick={() => void probe(provider)} sx={{ flexShrink: 0 }}>检测连接</Button>}
+              {individualChecks && available && <Tooltip title={pending ? "连接中" : problem ? "重试连接" : result ? "连接正常，点击重新检查" : "检查连接"}>
+                <span><IconButton size="small" disabled={busy || pending} aria-label={`检测 ${name}`}
+                  color={problem ? "error" : result && !pending ? "success" : "default"} onClick={() => void probe(provider)}>
+                  {problem ? <CircleAlert size={16} /> : result && !pending ? <CircleCheck size={16} /> : <RefreshCw size={16} />}
+                </IconButton></span>
+              </Tooltip>}
               <Switch size="small" slotProps={{ input: { role: "switch", "aria-label": name, "aria-describedby": statusId } }} checked={enabled}
                 disabled={busy || pending || (!available && !enabled)} onChange={(_, next) => onToggle(provider, next)} />
             </Stack>
@@ -65,30 +73,44 @@ export function ExternalAgentOptions({ detection, isSelected, onToggle, busy, in
   );
 }
 
-export default function ExternalAgentSettings({ config, onToggle }: {
+export default function ExternalAgentSettings({ config, onToggle, onTrustChange }: {
+  onTrustChange: (providers: ExternalAgentProvider[]) => void;
   config: AppConfig;
   onToggle: (provider: ExternalAgentProvider, enabled: boolean) => void;
 }) {
   const detection = useExternalAgentDetection();
+  const trusted = config.trusted_external_agents ?? [];
+  const profiles = [
+    ["codex", "MCP 服务、应用和插件"],
+    ["opencode", "用户配置、Skills 和 MCP 服务"],
+    ["claude-code", "用户级设置和 Skills"],
+  ] as const;
 
-  return <Stack spacing={1}>
+  return <Stack id="setting-external" spacing={1}>
     <Box>
-      <Typography variant="subtitle1" component="h3" fontWeight={700}>外部 Agent</Typography>
-      <Typography variant="body2" color="text.secondary">
-        启用前会检查本机连接协议。请在各 Agent 中配置模型与凭据，确认修改后选择「保存全部设置」。
-      </Typography>
+      <Stack direction="row" alignItems="center">
+        <Typography variant="subtitle1" component="h3" fontWeight={700}>外部 Agent</Typography>
+        <Tooltip describeChild title="启用前会检查连接协议。如果未检测到已安装的 CLI 或适配器，请将其目录加入 PATH，完全退出并重新打开应用。">
+          <IconButton size="small" aria-label="外部 Agent 检测说明"><CircleHelp size={15} /></IconButton>
+        </Tooltip>
+      </Stack>
+      <Typography variant="body2" color="text.secondary">请在各自的客户端登录并配置模型，外部 Agent 不读取下方的 API Key。</Typography>
     </Box>
     <ExternalAgentOptions detection={detection} isSelected={(provider) => externalAgentEnabled(provider, config)} individualChecks
       onToggle={async (provider, enabled) => {
         if (!enabled || await detection.probe(provider)) onToggle(provider, enabled);
       }} />
-    <Typography variant="caption" color="text.secondary">
-      如果 CLI 或适配器装在自定义目录，请将该目录加入应用启动环境的 <code>PATH</code>，然后完全退出并重新打开应用。
-    </Typography>
-    <Typography variant="caption" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>
-      Claude Code CLI 通过 <code>claude-agent-acp</code> 适配器接入。使用 Claude Console 时设置 <code>ANTHROPIC_API_KEY</code>。
-      使用兼容的 HTTPS API 时，同时设置 <code>ANTHROPIC_BASE_URL</code> 与 <code>ANTHROPIC_AUTH_TOKEN</code>。
-      配置后从同一环境启动应用。
-    </Typography>
+    <Box component="details" sx={{ "& summary": { cursor: "pointer", typography: "body2", py: .75 } }}>
+      <summary>信任本机 CLI 配置{trusted.length ? ` · ${trusted.length} 项` : ""}</summary>
+      <Typography variant="caption" color="text.secondary">
+        仅勾选你信任的配置。扩展可能运行本机程序或向外部服务发送数据。新连接生效。
+      </Typography>
+      {profiles.map(([id, scope]) => <Stack key={id} component="label" direction="row" alignItems="center" gap={1} sx={{ cursor: "pointer", py: .25 }}>
+        <Checkbox size="small" checked={trusted.includes(id)} onChange={(_, checked) =>
+          onTrustChange(checked ? [...trusted, id] : trusted.filter(item => item !== id))} />
+        <Typography variant="body2">{EXTERNAL_AGENT_NAMES[id]}</Typography>
+        <Typography variant="caption" color="text.secondary">{scope}</Typography>
+      </Stack>)}
+    </Box>
   </Stack>;
 }

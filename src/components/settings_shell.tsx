@@ -1,5 +1,6 @@
 import { Autocomplete, Box, Button, InputAdornment, Stack, Tab, Tabs, TextField, Typography, useMediaQuery } from "@mui/material";
-import { Bot, Check, Circle, Database, Palette, Save, Search, SlidersHorizontal, UserRound, Wrench } from "lucide-react";
+import { focusSetting } from "../lib/focus_setting";
+import { Bot, Circle, Database, Palette, Save, Search, SlidersHorizontal, UserRound, Wrench } from "lucide-react";
 import { useLayoutEffect, useRef, useState, type PropsWithChildren } from "react";
 
 const sections = [
@@ -15,21 +16,22 @@ export type SettingsSection = typeof sections[number]["id"];
 
 // Index only stable titles. User-entered configuration values are never searched.
 const topics: [SettingsSection, string, string?][] = [
-  ["account", "选择 / 新建账号"], ["account", "Canvas Token 和账号类型", "token"],
+  ["account", "选择 / 新建账号"], ["account", "Canvas Token 获取指南和账号类型", "token"],
   ["account", "额外扫码登录 · 交大云盘 / jAccount", "login"],
-  ["appearance", "界面主题和主色调"], ["appearance", "文件预览方式", "file_preview_mode"],
+  ["appearance", "界面主题和主色调"], ["appearance", "功能栏位置", "navigation"], ["appearance", "文件预览方式 · Canvas 在线预览", "file_preview_mode"],
+  ["appearance", "合成机位 · 画中画默认布局", "video_composition"],
   ["appearance", "优先显示课堂时间轴", "video_workspace_v2"],
-  ["storage", "下载保存目录", "save_path"], ["storage", "已下载文件与应用数据", "storage-data"],
-  ["ai", "外部 Agent · Codex / Claude / OpenCode / Grok"], ["ai", "Agents 发送快捷键", "send"],
-  ["ai", "自动生成会话标题", "agent_auto_title"], ["ai", "API Key 管理 · 服务商 / Base URL / Model", "keys"],
+  ["storage", "下载保存目录", "save_path"], ["storage", "应用数据备份与迁移", "storage-data"], ["storage", "Agent 会话、总结、课堂资料与缓存", "storage-usage"],
+  ["ai", "外部 Agent · Codex / Claude / OpenCode / Grok / DeepSeek", "external"], ["ai", "Agents 发送快捷键", "send"],
+  ["ai", "自动生成会话标题", "agent_auto_title"], ["ai", "Canvas Agent · API Key 管理 · 服务商 / Base URL / Model", "keys"],
   ["ai", "Temperature · 温度", "llm_temperature"], ["ai", "课堂总结提示词", "summary"],
-  ["advanced", "播放代理端口", "proxy_port"], ["advanced", "明文类型白名单", "serve_as_plaintext"],
-  ["advanced", "Debug 模式", "debug_mode"], ["advanced", "MCP Server 与端口", "mcp_enabled"],
+  ["advanced", "播放代理端口", "proxy_port"], ["appearance", "纯文本预览 · 扩展名 / 明文类型白名单", "serve_as_plaintext"],
+  ["advanced", "Debug 模式", "debug_mode"], ["ai", "MCP Server 与端口", "mcp_enabled"],
   ["advanced", "日程管理 · 课表和考试", "experimental_campus_schedule"],
+  ["advanced", "直播签到助手 · 二维码检测", "experimental_attendance"],
   ["advanced", "生成课堂主题", "experimental_video_topics"],
-  ["advanced", "任务中心和任务列表", "experimental_task_center_only"],
   ["advanced", "导出 PPT 去除无用页面 · OCR", "experimental_ppt_cleanup"],
-  ["tools", "调试更新日志动画 · 新版预览", "changelog"],
+  ["tools", "预览更新提示 · 动画 · 模拟发现新版本", "changelog"],
   ["tools", "配置目录 · 日志与反馈 · 配置向导"], ["tools", "原始配置预览", "config"],
 ];
 
@@ -64,7 +66,7 @@ export default function SettingsShell({ active, onSectionChange, dirty, onSave, 
   active: SettingsSection;
   onSectionChange: (section: SettingsSection) => void;
   dirty: boolean;
-  onSave: () => void;
+  onSave?: () => void;
 }>) {
   const wide = useMediaQuery("(min-width: 1050px)");
   const top = useRef<HTMLDivElement>(null);
@@ -76,16 +78,7 @@ export default function SettingsShell({ active, onSectionChange, dirty, onSave, 
       previous.current = active;
     }
     if (!jump || active !== jump[0]) return;
-    const panel = document.getElementById("settings-panel-" + active);
-    const field = jump[2] && (document.getElementById("setting-" + jump[2]) ??
-      panel?.querySelector<HTMLElement>('[name="' + jump[2] + '"]'));
-    const target = field || panel;
-    if (target) {
-      const focus = target.matches("input, textarea, button") ? target :
-        target.querySelector<HTMLElement>('input:not([type="hidden"]), textarea, [role="combobox"], button') ?? target;
-      focus.focus({ preventScroll: true });
-      target.scrollIntoView?.({ block: field ? "center" : "start", behavior: "instant" });
-    }
+    focusSetting(active, jump[2]);
     setJump(undefined);
   }, [active, jump]);
 
@@ -102,12 +95,11 @@ export default function SettingsShell({ active, onSectionChange, dirty, onSave, 
         renderInput={params => <TextField {...params} size="small" placeholder="搜索设置…"
           inputProps={{ ...params.inputProps, "aria-label": "搜索设置" }}
           InputProps={{ ...params.InputProps, startAdornment: <InputAdornment position="start"><Search size={17} /></InputAdornment> }} />} />
-      <Stack component="span" direction="row" alignItems="center" role="status" gap={0.6}
-        sx={{ fontSize: 13, color: dirty ? "warning.main" : "text.secondary" }}>
-        {dirty ? <Circle fill="currentColor" size={8} /> : <Check size={15} />}
-        {dirty ? "修改尚未保存" : "所有设置已同步"}
-      </Stack>
-      <Button variant={dirty ? "contained" : "outlined"} startIcon={<Save size={16} />} onClick={onSave}>保存全部设置</Button>
+      {dirty && <Stack component="span" direction="row" alignItems="center" role="status" gap={.6}
+        sx={{ fontSize: 13, color: "warning.main" }}>
+        <Circle fill="currentColor" size={8} />修改尚未保存
+      </Stack>}
+      <Button variant={dirty ? "contained" : "outlined"} startIcon={<Save size={16} />} disabled={!onSave} onClick={onSave}>保存全部设置</Button>
     </Stack>
     <Box ref={top} sx={{ scrollMarginTop: 160, height: 1 }} />
     <Box sx={{ display: "grid", gridTemplateColumns: wide ? "194px minmax(0,1fr)" : "minmax(0,1fr)",

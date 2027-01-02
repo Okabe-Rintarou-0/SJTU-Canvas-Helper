@@ -1,3 +1,5 @@
+import { communityThreadUrl, copyFeedbackQQGroup, feedbackQQGroup } from "../lib/community";
+import { useAppMessage } from "../lib/message";
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
@@ -27,6 +29,7 @@ export default function LogModal({ onClose }: { onClose: () => void }) {
   const [loadError, setLoadError] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [savedPath, setSavedPath] = useState("");
+  const [message] = useAppMessage();
   const [notice, setNotice] = useState<{ severity: "success" | "error"; text: string } | null>(null);
 
   const refresh = useCallback(async () => {
@@ -126,12 +129,17 @@ export default function LogModal({ onClose }: { onClose: () => void }) {
       <DialogContent dividers>
         <Stack spacing={2}>
           <Typography variant="body2" color="text.secondary">
-            遇到问题时，可导出包含环境信息和近期日志的 .txt 文件，检查内容后手动附到 GitHub Issue。没有日志也可以提交。
+            可复制环境信息或导出日志，检查内容后再附到反馈中。应用不会自动上传。
           </Typography>
           <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
             <Button size="small" onClick={() => void refresh()} disabled={loading}>刷新</Button>
             <Button size="small" onClick={() => void copyEnvironment()}>复制环境信息</Button>
             <Button size="small" onClick={() => void openDirectory()}>打开日志目录</Button>
+          </Stack>
+          <Stack direction="row" spacing={1} alignItems="center" useFlexGap flexWrap="wrap">
+            <Button size="small" onClick={() => void reportIssue()}>在 GitHub 反馈</Button>
+            <Button size="small" onClick={() => void openExternal(communityThreadUrl).catch(() => message.error("无法打开水源社区"))}>水源社区</Button>
+            <Button size="small" onClick={() => void copyFeedbackQQGroup(message)}>复制 QQ 群号 {feedbackQQGroup}</Button>
             <Button size="small" onClick={() => void openMail()}>邮件反馈</Button>
           </Stack>
           {loading ? (
@@ -163,7 +171,6 @@ export default function LogModal({ onClose }: { onClose: () => void }) {
       </DialogContent>
       <DialogActions sx={{ px: 3, py: 2, flexWrap: "wrap", gap: 1 }}>
         <Button onClick={onClose}>关闭</Button>
-        <Button variant="outlined" onClick={() => void reportIssue()}>在 GitHub 反馈</Button>
         <Button variant="contained" onClick={() => void exportReport()} disabled={exporting}>
           {exporting ? "正在导出…" : "导出诊断信息"}
         </Button>

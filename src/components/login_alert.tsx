@@ -1,132 +1,30 @@
-import QrCode2RoundedIcon from "@mui/icons-material/QrCode2Rounded";
-import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
-import {
-  Box,
-  Button,
-  Card,
-  CardContent,
-  Chip,
-  Stack,
-  Typography,
-} from "@mui/material";
-import { alpha, useTheme } from "@mui/material/styles";
+import { Box, Button, CircularProgress, Stack, Typography } from "@mui/material";
 import { QRCodeSVG } from "qrcode.react";
+import { useEffect } from "react";
+import { RefreshIcon } from "../lib/action_icons";
+import { useQRCode } from "../lib/hooks";
 
-export function LoginAlert({
-  qrcode,
-  refreshQRCode,
-}: {
-  qrcode: string;
-  refreshQRCode: () => void;
+export function LoginAlert({ onScanSuccess, onSavingChange }: {
+  onScanSuccess?: (cookie: string) => void;
+  onSavingChange?: (saving: boolean) => void;
 }) {
-  const theme = useTheme();
+  const { qrcode, showQRCode, refreshQRCode, loading, saving, error } = useQRCode({ onScanSuccess, onSavingChange });
+  useEffect(() => { void showQRCode(); }, [showQRCode]);
 
-  return (
-    <Card
-      variant="outlined"
-      sx={{
-        borderRadius: "24px",
-        borderColor: alpha(theme.palette.primary.main, 0.16),
-        bgcolor: alpha(theme.palette.background.paper, 0.86),
-      }}
-    >
-      <CardContent sx={{ p: { xs: 2, md: 2.5 } }}>
-        <Stack
-          direction={{ xs: "column", md: "row" }}
-          spacing={{ xs: 2.5, md: 3 }}
-          alignItems={{ xs: "stretch", md: "center" }}
-        >
-          <Stack
-            spacing={1.5}
-            sx={{ flex: 1, minWidth: 0, justifyContent: "center" }}
-          >
-            <Stack direction="row" spacing={1.25} alignItems="center">
-              <Box
-                sx={{
-                  width: 44,
-                  height: 44,
-                  borderRadius: "14px",
-                  display: "grid",
-                  placeItems: "center",
-                  bgcolor: alpha(theme.palette.primary.main, 0.12),
-                  color: "primary.main",
-                }}
-              >
-                <QrCode2RoundedIcon />
-              </Box>
-              <Box>
-                <Typography variant="subtitle1" sx={{ fontWeight: 800 }}>
-                  使用手机扫码登录
-                </Typography>
-                <Typography variant="body2" color="text.secondary">
-                  用于交大云盘上传、课堂音频转录，以及课堂视频的备用登录。
-                </Typography>
-              </Box>
-            </Stack>
-
-            <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
-              <Chip size="small" label="1. 打开手机微信" />
-              <Chip size="small" label="2. 扫码确认" />
-              <Chip size="small" label="3. 自动完成绑定" />
-            </Stack>
-
-            <Box>
-              <Button
-                variant="outlined"
-                startIcon={<RefreshRoundedIcon />}
-                onClick={refreshQRCode}
-              >
-                刷新二维码
-              </Button>
-            </Box>
-          </Stack>
-
-          <Box
-            sx={{
-              width: { xs: "100%", md: 300 },
-              display: "flex",
-              justifyContent: "center",
-            }}
-          >
-            <Box
-              sx={{
-                p: 1.5,
-                borderRadius: "28px",
-                bgcolor: "#fff",
-                boxShadow: "0 24px 56px rgba(15, 23, 42, 0.12)",
-                border: "1px solid rgba(148, 163, 184, 0.18)",
-              }}
-            >
-              <Box
-                sx={{
-                  width: { xs: "100%", md: 268 },
-                  maxWidth: 320,
-                  aspectRatio: "1 / 1",
-                  display: "grid",
-                  placeItems: "center",
-                  borderRadius: "20px",
-                  bgcolor: "#fff",
-                  overflow: "hidden",
-                }}
-              >
-                <QRCodeSVG
-                  value={qrcode}
-                  size={268}
-                  bgColor="#ffffff"
-                  fgColor="#111827"
-                  level="M"
-                  includeMargin
-                  style={{
-                    width: "100%",
-                    height: "100%",
-                    display: "block",
-                  }}
-                />
-              </Box>
-            </Box>
-          </Box>
-        </Stack>
-      </CardContent>
-    </Card>
-  );
+  return <Stack direction="row" alignItems="center" flexWrap="wrap" gap={2} sx={{ py: 1 }}>
+    {qrcode && <Box sx={{ width: 184, maxWidth: "100%", lineHeight: 0, overflow: "hidden", borderRadius: 1 }}>
+      <QRCodeSVG value={qrcode} size={184} level="M" includeMargin role="img" aria-label="jAccount 登录二维码"
+        style={{ width: "100%", height: "auto" }} />
+    </Box>}
+    <Stack gap={0.75} alignItems="flex-start" sx={{ flex: "1 1 178px" }}>
+      {error && <Typography role="alert" variant="body2" color="error">{error}</Typography>}
+      {qrcode ? <>
+        <Typography variant="body2">使用微信扫码，在手机上确认登录</Typography>
+        <Button size="small" startIcon={<RefreshIcon size={15} />} onClick={refreshQRCode}>刷新二维码</Button>
+      </> : loading || saving ? <Stack direction="row" gap={1.5} alignItems="center" role="status">
+        <CircularProgress size={17} />
+        <Typography variant="body2" color="text.secondary">{saving ? "正在完成登录…" : "正在获取登录二维码…"}</Typography>
+      </Stack> : <Button size="small" startIcon={<RefreshIcon size={15} />} onClick={() => void showQRCode()}>重新获取二维码</Button>}
+    </Stack>
+  </Stack>;
 }

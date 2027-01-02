@@ -1,6 +1,7 @@
-import { Box, ButtonBase, Stack, Switch, Typography } from "@mui/material";
-import { Check } from "lucide-react";
-import type { ReactNode, Ref } from "react";
+import { Box, Button, ButtonBase, Stack, Switch, TextField, Typography } from "@mui/material";
+import { Check, ChevronDown, ChevronUp, RotateCcw } from "lucide-react";
+import { DEFAULT_VIDEO_SUMMARY_PROMPT } from "../lib/video_summary_prompt";
+import { useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
 
 export function SettingToggle({ name, label, checked, onChange, children, inputRef }: {
   name: string;
@@ -22,6 +23,49 @@ export function SettingToggle({ name, label, checked, onChange, children, inputR
     <Switch checked={checked} inputRef={inputRef} onChange={(_, next) => onChange(next)}
       slotProps={{ input: { "aria-label": label, "aria-describedby": "hint-" + name, role: "switch" } }} />
   </Stack>;
+}
+
+export function SummaryPromptSetting({ value, onChange }: {
+  value?: string | null;
+  onChange: (next: string | null) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const editor = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (expanded) editor.current?.scrollIntoView?.({ block: "nearest" });
+  }, [expanded]);
+  const prompt = value ?? DEFAULT_VIDEO_SUMMARY_PROMPT;
+  const isDefault = prompt === DEFAULT_VIDEO_SUMMARY_PROMPT;
+  const enabled = !!prompt.trim();
+  return <Box sx={{ borderTop: 1, borderColor: "divider" }}>
+    <ButtonBase id="setting-summary" aria-expanded={expanded} aria-controls={expanded ? "summary-editor" : undefined}
+      onClick={() => setExpanded(!expanded)} sx={{ width: "100%", textAlign: "left", py: 1.75, gap: 1.5,
+        justifyContent: "space-between", "&:hover .setting-title": { color: "primary.main" } }}>
+      <Box component="span">
+        <Typography component="span" className="setting-title" display="block" fontSize={15} fontWeight={600}>
+          课堂总结提示词
+        </Typography>
+        <Typography component="span" display="block" variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
+          {enabled ? "从视频发起总结时，自动附加到对话草稿。" : "从视频发起总结时，不附加额外要求。"}
+        </Typography>
+      </Box>
+      <Stack component="span" direction="row" alignItems="center" gap={0.75} color="text.secondary" sx={{ flexShrink: 0 }}>
+        <Typography component="span" variant="body2">{isDefault ? "默认" : enabled ? "自定义" : "已关闭"}</Typography>
+        {expanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+      </Stack>
+    </ButtonBase>
+    {expanded && <Box id="summary-editor" ref={editor} sx={{ scrollMarginBottom: 16 }}>
+      <TextField fullWidth multiline minRows={3} maxRows={10} value={prompt}
+        onChange={event => onChange(event.target.value)} placeholder="输入总结要求，留空则不附加提示词"
+        inputProps={{ "aria-label": "课堂总结提示词" }}
+        sx={{ "& .MuiOutlinedInput-root": { p: 1.75, bgcolor: "action.hover", fontSize: 14, lineHeight: 1.8 },
+          "& fieldset": { borderColor: "transparent" } }} />
+      <Stack direction="row" alignItems="center" justifyContent="flex-end" gap={1} sx={{ mt: 0.75 }}>
+        {enabled && <Button size="small" color="inherit" onClick={() => onChange("")}>不附加提示词</Button>}
+        {!isDefault && <Button size="small" startIcon={<RotateCcw size={14} />} onClick={() => onChange(null)}>恢复默认</Button>}
+      </Stack>
+    </Box>}
+  </Box>;
 }
 
 export function ThemeChoice({ value, color, select }: {

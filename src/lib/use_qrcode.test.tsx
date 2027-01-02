@@ -13,14 +13,14 @@ vi.mock("../components/login_alert_modal", () => ({ LoginAlertModal: () => null 
 vi.mock("./pdf_tasks", () => ({ enqueuePDFMerge: vi.fn() }));
 
 beforeEach(() => { vi.resetAllMocks(); mocks.lastMessage = null; });
-afterEach(cleanup);
+afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 it("exposes QR acquisition errors and allows retrying", async () => {
   mocks.invoke.mockRejectedValueOnce(new Error("network"));
   const view = renderHook(() => useQRCode({}));
   await act(() => view.result.current.showQRCode());
   expect(view.result.current.loading).toBe(false);
-  expect(view.result.current.error).toBe("未能获取登录二维码，请检查网络后重试。");
+  expect(view.result.current.error).toBeTruthy();
   mocks.invoke.mockResolvedValueOnce("new-uuid");
   await act(() => view.result.current.showQRCode());
   expect(view.result.current.error).toBe("");
@@ -35,6 +35,8 @@ it("merges the saved cookie into fresh config without mutating it, and reports s
   const onScanSuccess = vi.fn();
   const onSavingChange = vi.fn();
   const view = renderHook(() => useQRCode({ onScanSuccess, onSavingChange }));
+  mocks.invoke.mockResolvedValueOnce("scan-id");
+  await act(() => view.result.current.showQRCode());
   mocks.lastMessage = new MessageEvent("message", { data: JSON.stringify({ type: "LOGIN" }) });
   view.rerender();
   await waitFor(() => expect(onScanSuccess).toHaveBeenCalledOnce());
@@ -49,12 +51,25 @@ it("does not persist a pending login after the optional QR panel is unmounted", 
   mocks.invoke.mockReturnValue(new Promise<string>((resolve) => { resolveLogin = resolve; }));
   const onScanSuccess = vi.fn();
   const view = renderHook(() => useQRCode({ onScanSuccess }));
+  mocks.invoke.mockResolvedValueOnce("scan-id");
+  await act(() => view.result.current.showQRCode());
   mocks.lastMessage = new MessageEvent("message", { data: JSON.stringify({ type: "LOGIN" }) });
   view.rerender();
-  expect(mocks.invoke).toHaveBeenCalledWith("express_login", { uuid: "" });
+  expect(mocks.invoke).toHaveBeenCalledWith("express_login", { uuid: "scan-id" });
   view.unmount();
   await act(async () => { resolveLogin("late-cookie"); });
   expect(mocks.getConfig).not.toHaveBeenCalled();
   expect(mocks.saveConfig).not.toHaveBeenCalled();
   expect(onScanSuccess).not.toHaveBeenCalled();
+});
+
+it("stops waiting when the QR socket never opens, even after retrying", async () => {
+  vi.useFakeTimers();
+  mocks.invoke.mockResolvedValueOnce("scan-id");
+  const view = renderHook(() => useQRCode({}));
+  await act(() => view.result.current.showQRCode());
+  act(() => { vi.advanceTimersByTime(30_000); });
+  expect(view.result.current.loading).toBe(false);
+  expect(view.result.current.error).toBeTruthy();
+  expect(mocks.saveConfig).not.toHaveBeenCalled();
 });

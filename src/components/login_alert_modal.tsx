@@ -1,7 +1,4 @@
 import { Dialog, DialogContent, DialogTitle } from "@mui/material";
-import { useEffect } from "react";
-
-import { useQRCode } from "../lib/hooks";
 import { LoginAlert } from "./login_alert";
 
 export function LoginAlertModal({
@@ -13,19 +10,11 @@ export function LoginAlertModal({
   onCancelLogin?: () => void;
   onLogin?: () => void;
 }) {
-  const { qrcode, showQRCode, refreshQRCode } = useQRCode({ onScanSuccess: onLogin });
-
-  useEffect(() => {
-    if (open) {
-      showQRCode();
-    }
-  }, [open, showQRCode]);
-
   return (
-    <Dialog open={open} onClose={onCancelLogin} fullWidth maxWidth="sm">
+    <Dialog open={open} onClose={onCancelLogin} fullWidth maxWidth="xs">
       <DialogTitle>登录验证</DialogTitle>
       <DialogContent>
-        <LoginAlert qrcode={qrcode} refreshQRCode={refreshQRCode} />
+        {open && <LoginAlert onScanSuccess={() => onLogin?.()} />}
       </DialogContent>
     </Dialog>
   );

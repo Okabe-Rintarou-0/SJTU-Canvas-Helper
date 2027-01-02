@@ -2,8 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 import useWebSocket, { ReadyState } from "react-use-websocket";
 import { getConfig, saveConfig } from "./config";
-import { LOG_LEVEL_ERROR, type LoginMessage } from "./model";
-import { consoleLog } from "./utils";
+import type { LoginMessage } from "./model";
 
 const UPDATE_QRCODE_MESSAGE = '{ "type": "UPDATE_QR_CODE" }';
 const SEND_INTERVAL = 1000 * 25;
@@ -15,143 +14,133 @@ export function useQRCode({
   onScanSuccess,
   onSavingChange,
 }: {
-  onScanSuccess?: () => void;
+  onScanSuccess?: (cookie: string) => void;
   onSavingChange?: (saving: boolean) => void;
 }) {
-  const [uuid, setUuid] = useState<string>("");
-  const [qrcode, setQrcode] = useState<string>("");
-  const [wsURL, setWsURL] = useState<string>("");
+  const [uuid, setUuid] = useState("");
+  const [qrcode, setQrcode] = useState("");
   const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  const hasRetriedRef = useRef(false);
-  const uuidRef = useRef("");
-  const mountedRef = useRef(true);
-  const loginPendingRef = useRef(false);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => { mountedRef.current = false; };
+  const attempt = useRef(0);
+  const loginPending = useRef(false);
+  useEffect(() => () => { attempt.current++; }, []);
+
+  const socketUrl = uuid ? WEBSOCKET_BASE_URL + "/" + uuid : null;
+  const { sendMessage, lastMessage, readyState, getWebSocket } = useWebSocket(socketUrl);
+
+  const fail = useCallback((message: string) => {
+    setUuid("");
+    setQrcode("");
+    setLoading(false);
+    setError(message);
   }, []);
-  const { sendMessage, lastMessage, readyState } = useWebSocket(
-    wsURL,
-    undefined,
-    wsURL.length > 0
-  );
 
   const showQRCode = useCallback(async () => {
+    if (loginPending.current) return;
+    const id = ++attempt.current;
+    setUuid("");
     setLoading(true);
     setError("");
     setQrcode("");
-    hasRetriedRef.current = false;
     try {
       const nextUuid = await invoke<string | null>("get_uuid");
-      if (!mountedRef.current) return;
-      if (nextUuid) {
-        uuidRef.current = nextUuid;
-        setUuid(nextUuid);
-        setWsURL(`${WEBSOCKET_BASE_URL}/${nextUuid}`);
-        return;
-      }
-    } catch { /* Fall through to the retryable error. */ }
-    if (mountedRef.current) {
-      setLoading(false);
-      setError("未能获取登录二维码，请检查网络后重试。");
+      if (attempt.current !== id) return;
+      if (nextUuid) setUuid(nextUuid);
+      else fail("jAccount 登录页没有返回扫码信息，请重新获取。");
+    } catch {
+      if (attempt.current === id) fail("暂时无法访问 jAccount 登录页，请稍后重试。");
     }
-  }, []);
+  }, [fail]);
 
-  const handleScanSuccess = async () => {
-    if (!mountedRef.current || loginPendingRef.current) return;
-    loginPendingRef.current = true;
+  const handleScanSuccess = useCallback(async () => {
+    if (!uuid || loginPending.current) return;
+    const id = attempt.current;
+    loginPending.current = true;
+    setSaving(true);
+    setLoading(false);
+    setUuid("");
+    setQrcode("");
     onSavingChange?.(true);
     try {
-      const cookie = await invoke<string | null>("express_login", { uuid: uuidRef.current || uuid });
-      if (!mountedRef.current) return;
+      const cookie = await invoke<string | null>("express_login", { uuid });
+      if (attempt.current !== id) return;
       if (!cookie) {
-        setError("扫码登录未完成，请重新扫码。");
+        fail("扫码登录未完成，请重新扫码。");
         return;
       }
       const config = await getConfig(true);
-      if (!mountedRef.current) return;
+      if (attempt.current !== id) return;
       await saveConfig({ ...config, ja_auth_cookie: cookie });
-      if (mountedRef.current) onScanSuccess?.();
-    } catch (e) {
-      if (!mountedRef.current) return;
-      setError("扫码登录未能保存，请重新扫码或稍后重试。");
-      consoleLog(LOG_LEVEL_ERROR, e);
+      if (attempt.current === id) onScanSuccess?.(cookie);
+    } catch {
+      if (attempt.current === id) fail("未能完成 jAccount 登录，请重新扫码。");
     } finally {
-      loginPendingRef.current = false;
-      if (mountedRef.current) onSavingChange?.(false);
-    }
-  };
-
-  useEffect(() => {
-    if (readyState == ReadyState.OPEN) {
-      sendMessage(UPDATE_QRCODE_MESSAGE);
-      const handle = setInterval(() => {
-        refreshQRCode();
-      }, SEND_INTERVAL);
-      return () => {
-        clearInterval(handle);
-      };
-    }
-  }, [readyState]);
-
-  useEffect(() => {
-    if (!wsURL || readyState !== ReadyState.CLOSED || qrcode) {
-      return;
-    }
-    setLoading(false);
-    setError("二维码连接未建立成功，请重新获取。");
-  }, [readyState, wsURL, qrcode]);
-
-  useEffect(() => {
-    if (lastMessage) {
-      try {
-        const loginMessage = JSON.parse(lastMessage.data) as LoginMessage;
-        switch (loginMessage.type.toUpperCase()) {
-          case "UPDATE_QR_CODE":
-            handleUpdateQrcode(loginMessage);
-            break;
-          case "LOGIN":
-            handleScanSuccess();
-            break;
-        }
-      } catch (e) {
-        consoleLog(LOG_LEVEL_ERROR, e);
+      loginPending.current = false;
+      if (attempt.current === id) {
+        setSaving(false);
+        onSavingChange?.(false);
       }
     }
-  }, [lastMessage]);
+  }, [uuid, fail, onScanSuccess, onSavingChange]);
 
-  useEffect(() => {
-    if (!loading || qrcode || !wsURL) {
-      return;
-    }
-
-    const timeout = window.setTimeout(() => {
-      if (!hasRetriedRef.current) {
-        hasRetriedRef.current = true;
-        refreshQRCode();
-        return;
-      }
-      setLoading(false);
-      setError("二维码获取超时，请重新获取。");
-    }, QRCODE_TIMEOUT);
-
-    return () => window.clearTimeout(timeout);
-  }, [loading, qrcode, wsURL]);
-
-  const handleUpdateQrcode = (loginMessage: LoginMessage) => {
-    const payload = loginMessage.payload;
-    const qrcode = `${QRCODE_BASE_URL}?uuid=${uuidRef.current || uuid}&ts=${payload.ts}&sig=${payload.sig}`;
-    setQrcode(qrcode);
-    setLoading(false);
-    setError("");
-  };
-
-  const refreshQRCode = () => {
+  const refreshQRCode = useCallback(() => {
+    if (!uuid || readyState !== ReadyState.OPEN || loginPending.current) return;
     setLoading(true);
-    setError("");
     sendMessage(UPDATE_QRCODE_MESSAGE);
-  };
+  }, [uuid, readyState, sendMessage]);
 
-  return { qrcode, showQRCode, refreshQRCode, loading, error };
+  useEffect(() => {
+    if (!uuid || readyState !== ReadyState.OPEN) return;
+    refreshQRCode();
+    const interval = window.setInterval(refreshQRCode, SEND_INTERVAL);
+    return () => window.clearInterval(interval);
+  }, [uuid, readyState, refreshQRCode]);
+
+  // Updating the parent form changes its callbacks. Don't replay the last socket event.
+  const processed = useRef<MessageEvent | null>(null);
+  useEffect(() => {
+    if (!uuid || !lastMessage || processed.current === lastMessage) return;
+    processed.current = lastMessage;
+    try {
+      const message = JSON.parse(lastMessage.data) as LoginMessage;
+      switch (message.type.toUpperCase()) {
+        case "UPDATE_QR_CODE":
+          if (!message.payload?.sig || message.payload.ts == null) {
+            fail("二维码信息不完整，请重新获取。");
+            return;
+          }
+          setQrcode(QRCODE_BASE_URL + "?uuid=" + uuid + "&ts=" + message.payload.ts + "&sig=" + message.payload.sig);
+          setLoading(false);
+          setError("");
+          break;
+        case "LOGIN":
+          void handleScanSuccess();
+          break;
+      }
+    } catch {
+      fail("无法读取二维码信息，请重新获取。");
+    }
+  }, [lastMessage, uuid, fail, handleScanSuccess]);
+
+  useEffect(() => {
+    // On retry the library can still report CLOSED for the previous URL.
+    if (socketUrl && readyState === ReadyState.CLOSED && getWebSocket()?.url === socketUrl && !loginPending.current) {
+      fail("二维码连接已断开，请重新获取。");
+    }
+  }, [socketUrl, readyState, getWebSocket, fail]);
+
+  useEffect(() => {
+    if (!loading || !uuid) return;
+    // Retrying an already pending request doesn't change the loading state.
+    // Keep an independent deadline even when the socket never opens.
+    const retry = window.setTimeout(refreshQRCode, QRCODE_TIMEOUT);
+    const timeout = window.setTimeout(() => fail("二维码获取超时，请重新获取。"), QRCODE_TIMEOUT * 2);
+    return () => {
+      window.clearTimeout(retry);
+      window.clearTimeout(timeout);
+    };
+  }, [loading, uuid, refreshQRCode, fail]);
+
+  return { qrcode, showQRCode, refreshQRCode, loading, saving, error };
 }

@@ -27,6 +27,7 @@ pub struct Client {
     canvas_http: canvas_http::CanvasHttp,
     cli: reqwest::Client,
     jar: Arc<Jar>,
+    qr_logins: std::sync::Mutex<std::collections::VecDeque<video::QrLogin>>,
     base_url: RwLock<String>,
     token: RwLock<String>,
     video_auth: video_auth::VideoAuth,
