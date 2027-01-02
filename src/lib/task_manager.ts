@@ -32,7 +32,6 @@ export interface Task {
   batch?: number;
   unreadCompletion?: boolean;
   attempt: number;
-  data?: unknown;
   result?: { url: string; name: string };
   canOpen: boolean;
   canSave: boolean;
@@ -50,7 +49,6 @@ export interface TaskSpec {
   context?: string;
   outputPath?: string;
   outputDirectory?: string;
-  data?: unknown;
   /** Tasks sharing an event ID or destination must not execute together. */
   locks?: string[];
   pool?: { key: string; concurrency: number };
@@ -119,7 +117,7 @@ export class TaskManager {
     this.specs.set(spec.id, spec);
     const next: Task = {
       id: spec.id, name: spec.name, kind: spec.kind, source: spec.source,
-      context: spec.context, outputPath: spec.outputPath, outputDirectory: spec.outputDirectory, data: spec.data,
+      context: spec.context, outputPath: spec.outputPath, outputDirectory: spec.outputDirectory,
       status: "queued", stage: "等待执行", batch: this.currentBatch(), createdAt: Date.now(), attempt: 0,
       canOpen: !!spec.open, canSave: !!spec.save,
     };

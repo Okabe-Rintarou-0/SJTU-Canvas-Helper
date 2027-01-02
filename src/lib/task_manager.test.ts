@@ -47,7 +47,7 @@ describe("application task executor", () => {
       throw error;
     }).mockImplementationOnce(() => retried.promise);
     manager.enqueue(spec("private-file-id", run, {
-      name: "私人课程资料.pdf", outputPath: "C:/Users/private/file.pdf", context: "私人课程", data: { token: "secret" }, kind: "upload",
+      name: "私人课程资料.pdf", outputPath: "C:/Users/private/file.pdf", context: "私人课程", locks: ["secret"], kind: "upload",
     }));
     await flush();
     expect(logDiagnostic).toHaveBeenNthCalledWith(1, LOG_LEVEL_ERROR, "frontend.task.failed", {

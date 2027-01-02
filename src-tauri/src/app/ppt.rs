@@ -1121,7 +1121,7 @@ pub fn clean_up_slides(
     (slides, notes)
 }
 
-pub(super) const PPT_PENDING: &str = "PPT 切片暂未生成（交大平台通常晚于回放生成）";
+pub(super) const PPT_PENDING: &str = "平台未提供 PPT 切片，可能仍在处理或该小节没有可用切片";
 
 pub(super) fn prepare_ppt_export(
     slides: Vec<CanvasVideoPPT>,

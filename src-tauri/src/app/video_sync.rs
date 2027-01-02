@@ -149,6 +149,7 @@ pub struct VideoAsset {
 #[serde(rename_all = "camelCase")]
 pub enum AssetKind {
     Video,
+    Composite,
     Ppt,
     Subtitle,
 }
@@ -163,6 +164,7 @@ impl VideoAsset {
 
     fn kind(self) -> &'static str {
         match self.kind {
+            AssetKind::Composite => "composite",
             AssetKind::Video => "video",
             AssetKind::Ppt => "ppt",
             AssetKind::Subtitle => "subtitle",
@@ -172,6 +174,7 @@ impl VideoAsset {
     fn file_name(self) -> String {
         match self.kind {
             AssetKind::Video => format!("机位 {}.mp4", self.track),
+            AssetKind::Composite => "画中画.mp4".into(),
             AssetKind::Ppt => "PPT.pdf".into(),
             AssetKind::Subtitle => "字幕.srt".into(),
         }
@@ -228,6 +231,17 @@ pub(super) fn export_fingerprint_for_mode(request: &RecordingRequest, mode: Subt
         .first()
         .map(|video| candidate_fingerprint(video) + mode.fingerprint_suffix())
         .unwrap_or_default()
+}
+
+pub(super) fn asset_fingerprint(
+    request: &RecordingRequest, mode: SubtitleEmbedMode, asset: VideoAsset,
+    composition: Option<crate::model::VideoComposition>,
+) -> String {
+    let mut source = export_fingerprint_for_mode(request, mode);
+    if asset.kind == AssetKind::Composite {
+        source.push_str(&composition.unwrap_or_default().fingerprint());
+    }
+    source
 }
 
 fn matches_source(file: &SyncedAsset, request: &RecordingRequest, mode: SubtitleEmbedMode) -> bool {
@@ -302,6 +316,7 @@ pub struct VideoSyncRequest {
     target: VideoSyncTarget,
     recordings: Vec<RecordingRequest>,
     assets: Vec<VideoAsset>,
+    composition: Option<crate::model::VideoComposition>,
     #[serde(default)]
     dub_silent_tracks: bool,
     #[serde(default)]
@@ -368,6 +383,7 @@ fn comparison_progress(report: &VideoSyncReporter, stage: &str, done: usize, tot
         count: total,
         title: String::new(),
         progress: ExportProgress {
+            fraction: None,
             processed: done as u64,
             total: total as u64,
             stage: stage.into(),
@@ -516,7 +532,7 @@ async fn acquire_video_sync_transfer(
     cancel: &CancellationToken,
 ) -> Result<Option<tokio::sync::SemaphorePermit<'static>>> {
     check_cancelled(cancel)?;
-    if asset.kind == AssetKind::Video {
+    if matches!(asset.kind, AssetKind::Video | AssetKind::Composite) {
         let permit = unless_cancelled(cancel, async {
             Ok(VIDEO_SYNC_TRANSFERS
                 .acquire()
@@ -645,6 +661,15 @@ impl App {
             }
         }
         Ok(files)
+    }
+
+    pub(super) async fn local_video_inputs(&self, account: &str, request: &RecordingRequest, allow_soft: bool) -> Result<[Option<(PathBuf, bool)>; 2]> {
+        let files = self.manifests_for_recording(account, request).await?;
+        Ok([1, 2].map(|track| files.iter().filter(|file| {
+            file.asset == VideoAsset::video(track)
+                && [SubtitleEmbedMode::None, SubtitleEmbedMode::Soft].into_iter()
+                    .any(|mode| (allow_soft || mode == SubtitleEmbedMode::None) && matches_source(file, request, mode))
+        }).find_map(|file| file.local_path().map(|path| (path, file.needs_audio)))))
     }
 
     pub(super) async fn local_teacher_video(&self, account: &str, request: &RecordingRequest) -> Result<Option<PathBuf>> {
@@ -786,7 +811,7 @@ impl App {
             let mut local_cache = RecordingExportCache::default();
             let mut shared_cache = match &cache {
                 Some(cache)
-                    if asset.kind == AssetKind::Video
+                    if matches!(asset.kind, AssetKind::Video | AssetKind::Composite)
                         && cache.key == recording.key
                         && cache.account == request.account =>
                 {
@@ -927,6 +952,7 @@ impl App {
                 })
             });
             progress(ExportProgress {
+                fraction: None,
                 processed: 0,
                 total: 0,
                 stage: "准备资料".into(),
@@ -997,6 +1023,7 @@ impl App {
                     ExportDestination {
                         directory: display_path(&staging.as_ref().expect("staging directory").0),
                         tracks: VideoExportTracks {
+                            composition: request.composition,
                             numbers: (asset.kind == AssetKind::Video).then(|| vec![asset.track]),
                             dub_silent_tracks: request.dub_silent_tracks,
                             subtitle_embed: request.subtitle_embed,
@@ -1016,7 +1043,7 @@ impl App {
             (
                 entry.path,
                 entry.needs_audio,
-                export_fingerprint_for_mode(recording, entry.subtitle_embed),
+                asset_fingerprint(recording, entry.subtitle_embed, asset, request.composition),
                 export.notes,
             )
         };
@@ -1030,6 +1057,7 @@ impl App {
         let file = match local_dir {
             Some(dir) => {
                 progress(ExportProgress {
+                    fraction: None,
                     processed: 0,
                     total: 0,
                     stage: "正在保存到本地目录".into(),
@@ -1082,6 +1110,7 @@ impl App {
                                         cancel,
                                         report: Arc::new(move |processed, total| {
                                             report(ExportProgress {
+                                                fraction: None,
                                                 processed,
                                                 total,
                                                 stage: "正在上传交大云盘".into(),
@@ -1146,6 +1175,11 @@ impl App {
 
 impl VideoSyncRequest {
     fn accepts_copy(&self, file: &SyncedAsset, recording: &RecordingRequest) -> bool {
+        if file.asset.kind == AssetKind::Composite {
+            let suffix = self.composition.unwrap_or_default().fingerprint();
+            return file.source.strip_suffix(&suffix).is_some_and(|source|
+                recording.candidates.iter().any(|video| candidate_fingerprint(video) + self.subtitle_embed.fingerprint_suffix() == source));
+        }
         let mode = if file.asset.kind == AssetKind::Video { self.subtitle_embed } else { SubtitleEmbedMode::None };
         matches_source(file, recording, mode)
             && !(self.dub_silent_tracks && file.asset.kind == AssetKind::Video && file.asset.track > 1 && file.needs_audio)
@@ -1293,6 +1327,7 @@ mod tests {
             settings: VideoSyncSettings::default(),
             target,
             recordings,
+            composition: None,
             dub_silent_tracks: false,
             subtitle_embed: SubtitleEmbedMode::None,
             assets: vec![

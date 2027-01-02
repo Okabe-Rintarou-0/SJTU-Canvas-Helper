@@ -23,7 +23,7 @@ export default function VideoTrackDownloads({ video, course, onClose }: { video:
     <DialogTitle><Stack direction="row" justifyContent="space-between" alignItems="center">选择机位下载<Button onClick={onClose}>关闭</Button></Stack></DialogTitle>
     <DialogContent><Stack spacing={2}>
       <Typography>{video.videoName}</Typography>
-      <Typography variant="body2" color="text.secondary">保存到设置中的下载根目录，按学期、课程和资料类型归档，可在下载任务中查看进度。</Typography>
+      <Typography variant="body2" color="text.secondary">保存到设置中的下载根目录，按学期、课程和资料类型归档，可在任务中心查看进度。</Typography>
       {loading && <CircularProgress size={24} />}
       {error && <Alert severity="error" action={<Button onClick={() => setRetry((value) => value + 1)}>重试</Button>}>{error}</Alert>}
       {notice && <Alert severity="success">{notice}</Alert>}

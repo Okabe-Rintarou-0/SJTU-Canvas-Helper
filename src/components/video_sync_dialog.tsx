@@ -1,3 +1,4 @@
+import { CompositionTrack } from "./video_composition";
 import { SyncDestination, SyncHeading } from "./sync_destination";
 import { useEffect, useId, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
@@ -10,7 +11,7 @@ import ArrowForwardRoundedIcon from "@mui/icons-material/ArrowForwardRounded";
 import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import FolderOpenRoundedIcon from "@mui/icons-material/FolderOpenRounded";
-import type { CanvasVideo, VideoInfo } from "../lib/model";
+import type { CanvasVideo, VideoComposition } from "../lib/model";
 import type { DownloadCourse } from "../lib/downloads";
 import { recordingRequest } from "../lib/video_library_tasks";
 import { recordingKey, recordingTrackLabel, type SubtitleEmbedMode } from "../lib/video_library";
@@ -31,6 +32,7 @@ import VideoMaterialCard, { VideoMaterialReadiness } from "./video_material_card
 import { useVideoFfmpeg } from "../lib/use_video_ffmpeg";
 
 interface Props {
+  defaults?: VideoComposition;
   account: string;
   course: DownloadCourse;
   recordings: CanvasVideo[];
@@ -58,7 +60,7 @@ function suggestedExpansion(dates: Props["dates"], keys: Set<string>, initial = 
   return expanded;
 }
 
-export default function VideoSyncDialog({ account, course, recordings, selected, activeVideo, dates, topics, initialTarget = "local", close, visible }: Props) {
+export default function VideoSyncDialog({ defaults, account, course, recordings, selected, activeVideo, dates, topics, initialTarget = "local", close, visible }: Props) {
   const listKeys = keysFor(selected);
   const selectedDates = dates.filter((date) => date.recordings.some((video) => listKeys.has(recordingKey(video))));
   const dateRecordings = selectedDates.flatMap((date) => date.recordings);
@@ -73,13 +75,11 @@ export default function VideoSyncDialog({ account, course, recordings, selected,
   const [kinds, setKinds] = useState({ video: true, ppt: false, subtitle: false });
   const [dubSilentTracks, setDubSilentTracks] = useState(false);
   const [subtitleEmbed, setSubtitleEmbed] = useState<SubtitleEmbedMode>("none");
-  const ffmpeg = useVideoFfmpeg(visible && kinds.video);
+  const [composition, setComposition] = useState<VideoComposition>();
+  const ffmpeg = useVideoFfmpeg(visible && (kinds.video || !!composition));
   const [step, setStep] = useState(0);
   const [editingPath, setEditingPath] = useState(false);
   const [tracks, setTracks] = useState([1]);
-  const [trackOptions, setTrackOptions] = useState(defaultTracks);
-  const [trackCheck, setTrackCheck] = useState<"checking" | "done" | "failed">();
-  const lastTrackProbe = useRef<string>();
   const [cloudPicker, setCloudPicker] = useState(false);
   const [planning, setPlanning] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -102,7 +102,6 @@ export default function VideoSyncDialog({ account, course, recordings, selected,
   }, [account, id, name, term]);
 
   useEffect(() => () => {
-    lastTrackProbe.current = undefined;
     const operationId = operation.current;
     operation.current = undefined;
     if (operationId) void invoke("cancel_video_sync", { operationId }).catch(() => {});
@@ -122,6 +121,7 @@ export default function VideoSyncDialog({ account, course, recordings, selected,
   };
   const changeMaterial = (kind: keyof typeof kinds, checked: boolean) => {
     reset();
+    if (kind === "video" && !checked) setComposition(undefined);
     setKinds((previous) => ({ ...previous, [kind]: checked }));
   };
   const backToConfig = () => { reset(); setStep(0); };
@@ -139,7 +139,8 @@ export default function VideoSyncDialog({ account, course, recordings, selected,
   };
 
   const assets: VideoAsset[] = [
-    ...(kinds.video ? trackOptions.filter((track) => tracks.includes(track)).map((track): VideoAsset => ({ kind: "video", track })) : []),
+    ...(kinds.video ? defaultTracks.filter((track) => tracks.includes(track)).map((track): VideoAsset => ({ kind: "video", track })) : []),
+    ...(composition ? [{ kind: "composite", track: 0 } as const] : []),
     ...(kinds.ppt ? [{ kind: "ppt", track: 0 } as const] : []),
     ...(kinds.subtitle ? [{ kind: "subtitle", track: 0 } as const] : []),
   ];
@@ -155,27 +156,11 @@ export default function VideoSyncDialog({ account, course, recordings, selected,
   const matchingPreset = matchingPresets.find(({ label }) => label === preferredPreset) ?? matchingPresets[0];
   const items = recordings.filter((video) => selectedKeys.has(recordingKey(video)));
   const selectedDayCount = dates.filter((date) => date.recordings.some((video) => selectedKeys.has(recordingKey(video)))).length;
-  const probeVideo = items.flatMap((video) => [video, ...(video.alternatives ?? [])]).find((video) => video.playable);
-  const probeKey = probeVideo && recordingKey(probeVideo);
-  const checkTracks = async () => {
-    if (!probeVideo || !probeKey) return;
-    lastTrackProbe.current = probeKey;
-    setTrackCheck("checking");
-    try {
-      const info = await invoke<VideoInfo>("get_video_play_info", { source: probeVideo.source, videoId: probeVideo.videoId });
-      if (lastTrackProbe.current !== probeKey) return;
-      const count = Math.min(100, info.videoPlayResponseVoList.length);
-      setTrackOptions((previous) => count <= previous.length ? previous : Array.from({ length: count }, (_, index) => index + 1));
-      setTrackCheck("done");
-    } catch {
-      if (lastTrackProbe.current === probeKey) setTrackCheck("failed");
-    }
-  };
   const offerDubbing = kinds.video && tracks.some((track) => track > 1);
   const request: VideoSyncRequest | undefined = settings && {
     account, course, settings, target,
     recordings: items.map((video) => recordingRequest(video, video.courseBeginTime || video.videoName)),
-    assets, dubSilentTracks: offerDubbing && ffmpeg.available === true && dubSilentTracks,
+    assets, composition, dubSilentTracks: offerDubbing && ffmpeg.available === true && dubSilentTracks,
     subtitleEmbed: kinds.video && ffmpeg.available === true ? subtitleEmbed : "none",
   };
   const preview = async () => {
@@ -237,7 +222,7 @@ export default function VideoSyncDialog({ account, course, recordings, selected,
   };
   const dismiss = () => { if (!saving) close(); };
   const path = settings?.[target === "local" ? "localDir" : "cloudDir"] ?? "";
-  const enabled = !!settings && !!items.length && !!assets.length && (!kinds.video || !!tracks.length) && (target === "cloud" || !!settings.localDir.trim());
+  const enabled = !!settings && !!items.length && !!assets.length && (!composition || ffmpeg.available === true) && (!kinds.video || !!tracks.length || !!composition) && (target === "cloud" || !!settings.localDir.trim());
   const percentage = progress?.total ? Math.min(100, Math.floor(progress.processed / progress.total * 100)) : undefined;
   return <>
     <Dialog aria-labelledby="video-sync-title" open={visible} onClose={dismiss} maxWidth="md" fullWidth
@@ -316,19 +301,16 @@ export default function VideoSyncDialog({ account, course, recordings, selected,
           <Stack spacing={1}>
           <Typography variant="subtitle2">同步资料</Typography>
           <VideoMaterialCard kind="video" checked={kinds.video} onChange={(checked) => changeMaterial("video", checked)}
-            summary={kinds.video && tracks.length ? `已选 ${tracks.length} 个机位` : "按机位保存 MP4"}>
+            summary={composition ? (tracks.length ? "原机位 + 合成" : "仅合成") : kinds.video && tracks.length ? `已选 ${tracks.length} 个机位` : "按机位保存 MP4"}>
           <Box role="group" aria-label="视频机位">
             <Stack direction="row" gap={0.5} flexWrap="wrap">
-              {trackOptions.map((track) => <FormControlLabel key={track} label={recordingTrackLabel(track)}
+              {defaultTracks.map((track) => <FormControlLabel key={track} label={recordingTrackLabel(track)}
                 control={<Checkbox size="small" checked={tracks.includes(track)} onChange={(_, checked) => {
                   reset(); setTracks((previous) => checked ? [...previous, track] : previous.filter((value) => value !== track));
                 }} />} />)}
-              {probeKey && <Button size="small" disabled={trackCheck === "checking" || (lastTrackProbe.current === probeKey && trackCheck === "done")}
-                onClick={() => void checkTracks()}>{trackCheck === "checking" ? "正在检查机位" : "检查更多机位"}</Button>}
+              <CompositionTrack available={ffmpeg.available} value={composition} defaults={defaults} onChange={value => { reset(); setComposition(value); }} />
             </Stack>
             <Typography variant="caption" color="text.secondary">缺少所选机位的小节会自动跳过。</Typography>
-            {lastTrackProbe.current === probeKey && trackCheck === "failed" && <Typography display="block" variant="caption" color="error">机位检查失败，可重试或继续同步。</Typography>}
-            {lastTrackProbe.current === probeKey && trackCheck === "done" && <Typography display="block" variant="caption" color="text.secondary">已检查首个可播放小节。</Typography>}
           </Box>
           <VideoProcessingOptions {...ffmpeg} offerDubbing={offerDubbing} dub={dubSilentTracks} onDub={(checked) => { reset(); setDubSilentTracks(checked); }}
             subtitleEmbed={subtitleEmbed} onSubtitleEmbed={(mode) => { reset(); setSubtitleEmbed(mode); }} />

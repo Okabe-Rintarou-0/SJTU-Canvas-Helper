@@ -236,9 +236,10 @@ async fn check_minimax_balance(cli: &reqwest::Client, auth: &str) -> Result<User
 async fn run_video_aggregate<R: Runtime>(
     window: Window<R>,
     params: VideoAggregateParams,
+    on_progress: tauri::ipc::Channel<(u64, u64)>,
 ) -> Result<i32> {
     let output = APP.download_output().await?;
-    let code = App::run_video_aggregate(window, &params).await?;
+    let code = App::run_video_aggregate(window, &params, &|time, total| { let _ = on_progress.send((time, total)); }).await?;
     if code == 0 { output.register(&std::path::Path::new(&params.output_dir).join(&params.output_name)).await?; }
     Ok(code)
 }
@@ -1461,11 +1462,13 @@ async fn export_video_materials(
     name: String,
     all_tracks: bool,
     track_numbers: Option<Vec<usize>>,
+    composition: Option<model::VideoComposition>,
     dub_silent_tracks: Option<bool>,
     subtitle_embed: Option<app::video_library::SubtitleEmbedMode>,
     on_progress: tauri::ipc::Channel<app::video_library::ExportProgress>,
 ) -> Result<app::video_library::ExportResult> {
     let tracks = app::video_library::VideoExportTracks {
+        composition,
         numbers: track_numbers.or_else(|| (!all_tracks).then(|| vec![1])),
         dub_silent_tracks: dub_silent_tracks.unwrap_or_default(),
         subtitle_embed: subtitle_embed.unwrap_or_default(),

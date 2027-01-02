@@ -129,7 +129,7 @@ export function recordingMaterialAvailability(video: CanvasVideo, kind: "ppt" | 
 
 export const videoMaterialMessages = {
   legacy: "旧版课堂视频来源不提供 PPT 或字幕",
-  pptPending: "PPT 切片暂未生成（交大平台通常晚于回放生成）",
+  pptPending: "PPT 切片暂未生成，可能仍在处理或没有可用切片",
   subtitlePending: "字幕暂未生成，请稍后刷新录像列表",
 };
 
@@ -150,6 +150,8 @@ export const canSummarizeRecording = (video: CanvasVideo) => [video, ...(video.a
 export type SubtitleEmbedMode = "none" | "soft" | "hard";
 
 export interface VideoExportOptions {
+  composition?: import("./model").VideoComposition;
+  transcribeMissing?: boolean;
   dubSilentTracks?: boolean;
   subtitleEmbed?: SubtitleEmbedMode;
   video: boolean;

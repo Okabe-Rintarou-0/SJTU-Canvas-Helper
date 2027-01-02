@@ -219,6 +219,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub video_workspace_v2: bool,
     #[serde(default)]
+    pub video_composition: Option<VideoComposition>,
+    #[serde(default)]
     pub agent_send_with_modifier: bool,
     #[serde(default = "default_enabled")]
     pub agent_auto_title: bool,
@@ -229,13 +231,13 @@ pub struct AppConfig {
     #[serde(default, deserialize_with = "crate::external_agent::Provider::deserialize_config_list")]
     pub(crate) enabled_additional_external_agents: Vec<crate::external_agent::Provider>,
     #[serde(default)]
-    pub experimental_task_center_only: bool,
-    #[serde(default)]
     pub experimental_ppt_cleanup: bool,
-    #[serde(default)]
+    #[serde(default = "default_enabled")]
     pub experimental_video_topics: bool,
     #[serde(default)]
     pub experimental_campus_schedule: bool,
+    #[serde(default)]
+    pub experimental_attendance: bool,
     #[serde(default)]
     pub color_primary: Option<String>,
     #[serde(default)]
@@ -277,6 +279,7 @@ impl Default for AppConfig {
             compact_mode: Default::default(),
             file_preview_mode: Default::default(),
             video_workspace_v2: false,
+            video_composition: None,
             agent_send_with_modifier: false,
             agent_auto_title: default_enabled(),
             trusted_external_agents: Vec::new(),
@@ -285,10 +288,10 @@ impl Default for AppConfig {
                 crate::external_agent::Provider::Codex,
             ],
             enabled_additional_external_agents: Vec::new(),
-            experimental_task_center_only: false,
             experimental_ppt_cleanup: false,
-            experimental_video_topics: false,
+            experimental_video_topics: default_enabled(),
             experimental_campus_schedule: false,
+            experimental_attendance: false,
             color_primary: Default::default(),
             mcp_enabled: Default::default(),
             mcp_port: 3100,
@@ -1310,10 +1313,39 @@ pub struct VideoAggregateParams {
     pub sub_video_path: String,
     pub output_dir: String,
     pub output_name: String,
-    // 0% ~ 100%, 100% by default
-    pub sub_video_alpha: u8,
-    // 0% ~ 50%, 25% by default
-    pub sub_video_size_percentage: u8,
+    #[serde(default)]
+    pub composition: VideoComposition,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VideoCorner {
+    TopLeft, TopRight, BottomLeft, BottomRight,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoComposition {
+    pub screen_main: bool,
+    pub corner: VideoCorner,
+    pub size: u8,
+    pub opacity: u8,
+}
+
+impl Default for VideoComposition {
+    fn default() -> Self {
+        Self { screen_main: true, corner: VideoCorner::BottomRight, size: 25, opacity: 100 }
+    }
+}
+
+impl VideoComposition {
+    pub fn valid(self) -> bool {
+        (10..=50).contains(&self.size) && (10..=100).contains(&self.opacity)
+    }
+
+    pub fn fingerprint(self) -> String {
+        format!(":pip1:{}:{:?}:{}:{}", self.screen_main, self.corner, self.size, self.opacity)
+    }
 }
 
 pub enum LogLevel {

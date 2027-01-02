@@ -191,6 +191,10 @@ pub fn directory(root: &Path, kind: &str, course: Option<&DownloadCourse>) -> io
             "请设置下载目录的绝对路径",
         ));
     }
+    if kind == "course" {
+        return course.map(|course| course_directory(root, course))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "未选择课程"));
+    }
     if kind == "root" {
         fs::create_dir_all(root)?;
         return Ok(root.to_path_buf());

@@ -9,7 +9,7 @@ export function PathSegments({ target, path }: { target: VideoSyncTarget; path: 
   const windows = target === "local" && /^[a-z]:|^\\\\/i.test(path);
   const prefix = target === "cloud" ? "" : /^\\\\/.test(path) ? "\\\\" : path.startsWith("/") ? "/" : "";
   if (segments.length > 3) segments.splice(1, segments.length - 3, "…");
-  return <Typography variant="body2" title={path} noWrap>
+  return <Typography variant="body2" title={path} sx={{ overflowWrap: "anywhere" }}>
     {prefix}{segments.map((segment, index) => <Fragment key={index}>
       {index > 0 && <Box component="span" sx={{ color: "text.secondary", px: 0.5 }}>{windows ? "\\" : "/"}</Box>}
       {segment}

@@ -1,9 +1,10 @@
-import { DragDropContext, Droppable, Draggable } from "react-beautiful-dnd";
+import { DragDropContext, Droppable, Draggable, type DropResult } from "react-beautiful-dnd";
 import DraggableListItem from "./draggable_list_item";
 import { DraggableItem } from "../lib/model";
 
 export default function DraggableList({ items, onDragEnd }: { items: DraggableItem[], onDragEnd?: (newItems: DraggableItem[]) => void }) {
-    const onDragEndWrapper = (result: any) => {
+    const onDragEndWrapper = (result: DropResult) => {
+        if (!result.destination || result.destination.index === result.source.index) return;
         const newItems = Array.from(items);
         const [removed] = newItems.splice(result.source.index, 1);
         newItems.splice(result.destination.index, 0, removed);
@@ -19,6 +20,7 @@ export default function DraggableList({ items, onDragEnd }: { items: DraggableIt
                                 <DraggableListItem
                                     provided={provided}
                                     item={item}
+                                    index={index}
                                 />
                             )}
                         </Draggable>

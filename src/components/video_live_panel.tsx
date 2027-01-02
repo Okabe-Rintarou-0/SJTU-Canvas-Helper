@@ -1,3 +1,4 @@
+import type { ClassClip } from "../lib/class_audio";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Alert, AlertTitle, Box, Button, Stack, Typography } from "@mui/material";
@@ -7,7 +8,9 @@ import { formatLiveError, liveRequest, liveSessionStatus, liveStatusLabels, next
 import type { CanvasLiveList, CanvasLiveSession } from "../lib/model";
 import VideoLivePlayer from "./video_live_player";
 
-export default function VideoLivePanel({ canvasCourseId, teachingClassId, refresh, playback, joinKey, onModeChange, visible = true, enabled = true }: {
+export default function VideoLivePanel({ attendance, onAsk, canvasCourseId, teachingClassId, refresh, playback, joinKey, onModeChange, visible = true, enabled = true }: {
+  onAsk?: (session: CanvasLiveSession, clip?: ClassClip) => void;
+  attendance?: boolean;
   joinKey?: string; canvasCourseId?: number; teachingClassId?: number; refresh: number; playback: "live" | "recording"; onModeChange: (mode: "live" | "recording") => void; visible?: boolean; enabled?: boolean;
 }) {
   const [list, setList] = useState<CanvasLiveList>();
@@ -97,11 +100,11 @@ export default function VideoLivePanel({ canvasCourseId, teachingClassId, refres
   const renderSession = (session: CanvasLiveSession) => {
     const status = liveSessionStatus(session, now);
     const [date, time] = session.beginTime.split(/[ T]/);
-    const end = session.endTime.split(/[ T]/).pop()?.slice(0, 5);
+    const end = session.endTime?.split(/[ T]/).pop()?.slice(0, 5);
     return <Stack key={session.id} direction="row" alignItems="center" flexWrap="wrap" gap={1.5}
       sx={{ borderBottom: 1, borderColor: "divider", py: 1.75 }}>
       <Box sx={{ flex: "1 1 160px" }}>
-        <Typography fontWeight={650} sx={{ fontVariantNumeric: "tabular-nums" }}>{date} {time?.slice(0, 5)}–{end}</Typography>
+        <Typography fontWeight={650} sx={{ fontVariantNumeric: "tabular-nums" }}>{date} {time?.slice(0, 5)}{end && "–" + end}</Typography>
         <Typography variant="body2" color="text.secondary">{[session.teacherName, session.classroomName].filter(Boolean).join(" · ")}</Typography>
       </Box>
       {status === "live" ? <>
@@ -111,7 +114,7 @@ export default function VideoLivePanel({ canvasCourseId, teachingClassId, refres
     </Stack>;
   };
   const remaining = current.filter(session => session.id !== active?.id);
-  const join = !live && !!single;
+
   return <>
     {visible && enabled && loading && <PageActivity label="正在读取直播" />}
     <Stack direction="row" alignItems="center" gap={2.5} role="group" aria-label="课堂视图"
@@ -124,15 +127,15 @@ export default function VideoLivePanel({ canvasCourseId, teachingClassId, refres
         setActive(undefined);
         onModeChange("recording");
       }}>课堂回放</Button>
-      <Button startIcon={<Radio size={17}/>} aria-pressed={live} aria-label={join ? "观看直播" : "课堂直播"}
-        disabled={!enabled} onClick={() => { if (!live) watch(single); }}>
-        {join ? "观看直播" : "课堂直播"}
+      <Button startIcon={<Radio size={17}/>} aria-pressed={live} aria-label="课堂直播"
+        disabled={!enabled} onClick={() => { if (!live) watch(); }}>
+        课堂直播
         {!!ongoing.length && !error && <Box component="span" sx={{ ml: 1, width: 7, height: 7, borderRadius: "50%", bgcolor: "error.main" }} />}
       </Button>
       {live && error && <Button sx={{ ml: "auto" }} size="small" disabled={!enabled || loading} onClick={() => setReload(value => value + 1)}>刷新直播</Button>}
     </Stack>
     {live && <>
-      {active && <VideoLivePlayer session={active} nextSession={nextSession} canvasCourseId={canvasCourseId} teachingClassId={teachingClassId} onClose={() => setActive(undefined)} />}
+      {active && <VideoLivePlayer attendance={attendance} onAsk={onAsk} session={active} nextSession={nextSession} canvasCourseId={canvasCourseId} teachingClassId={teachingClassId} onClose={() => setActive(undefined)} />}
       {error && (error.empty
         ? <Typography variant="body2" color="text.secondary">{error.reason}</Typography>
         : <Alert severity="error"><AlertTitle>读取直播失败</AlertTitle>{error.reason}</Alert>)}

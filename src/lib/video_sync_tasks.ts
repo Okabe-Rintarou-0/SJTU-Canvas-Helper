@@ -30,9 +30,16 @@ export function selectedVideoSyncItems(request: VideoSyncRequest): VideoSyncPlan
 
 function reportTransfer(target: VideoSyncRequest["target"], update: TaskContext["update"]) {
   const phases = new Map<NonNullable<VideoSyncProgress["transfer"]>, { processed: number; total: number }>();
-  return ({ stage, processed, total, transfer }: VideoSyncProgress) => {
-    const progress = total > 0 && Number.isFinite(processed / total)
-      ? Math.min(100, Math.max(0, Math.floor(100 * processed / total))) : undefined;
+  let progress: number | undefined;
+  let preparing = false;
+  return ({ stage, processed, total, transfer, fraction }: VideoSyncProgress) => {
+    // Direct uploads have no preparation phase. For generated media reserve half for upload.
+    if (transfer !== "upload" && (fraction !== undefined || total > 0)) preparing = true;
+    const ratio = fraction ?? (total > 0 ? processed / total : undefined);
+    if (ratio !== undefined && Number.isFinite(ratio)) {
+      const completed = target === "cloud" && preparing ? (Number(transfer === "upload") + ratio) / 2 : ratio;
+      progress = Math.max(progress ?? 0, Math.min(99, Math.floor(100 * completed)));
+    }
     if (transfer) {
       phases.set(transfer, { processed: Math.max(phases.get(transfer)?.processed ?? 0, processed), total });
     }
@@ -54,23 +61,31 @@ export function enqueueVideoSyncItems(request: VideoSyncRequest, items: readonly
   const entries = items.filter((item) => item.state === "new" && recordings.has(item.key))
     .map((item, index) => ({ id: `video-sync:${batch}:${index}`, item }));
   const videos = new Map<string, string[]>();
-  if (request.dubSilentTracks) {
+  const composing = new Set(entries.filter(({ item }) => item.asset.kind === "composite").map(({ item }) => item.key));
+  if (request.dubSilentTracks || composing.size) {
     for (const { item, id } of entries) {
-      if (item.asset.kind === "video") videos.set(item.key, [...(videos.get(item.key) ?? []), id]);
+      if (!request.dubSilentTracks && !composing.has(item.key)) continue;
+      if (item.asset.kind === "video" || item.asset.kind === "composite") videos.set(item.key, [...(videos.get(item.key) ?? []), id]);
     }
   }
   const caches = new Map<string, Promise<number>>();
 
-  // Start selected teacher tracks first, with a recording-specific lock shared by the other video tracks.
-  const queue = [...entries].sort((a, b) => Number(b.item.asset.track === 1) - Number(a.item.asset.track === 1));
+  // Keep clean inputs alive until the last consumer finishes, including for cloud-only exports.
+  const rank = ({ item: { asset } }: VideoSyncTaskEntry) => asset.kind === "composite" ? 2 : asset.track === 1 ? 0 : 1;
+  const order = new Map([...recordings.keys()].map((key, i) => [key, i]));
+  const queue = [...entries].sort((a, b) => order.get(a.item.key)! - order.get(b.item.key)! || rank(a) - rank(b));
   for (const { id, item } of queue) {
     const { asset, key, title } = item;
-    const oneItem = { ...request, recordings: [recordings.get(key)!], assets: [asset] };
-    const shared = (videos.get(key)?.length ?? 0) > 1;
+    const oneItem = { ...request, composition: composing.has(key) ? request.composition : undefined, recordings: [recordings.get(key)!], assets: [asset] };
+    const shared = (asset.kind === "video" || asset.kind === "composite") && (videos.get(key)?.length ?? 0) > 1;
     const targetPath = request.target === "local" ? request.settings.localDir : request.settings.cloudDir;
     const destinationKey = JSON.stringify([request.account, request.target, targetPath, key, asset.kind, asset.track]);
     const locks = [`video-sync-destination:${destinationKey}`];
-    if (shared) locks.push(`video-sync-dub:${JSON.stringify([request.account, key])}`);
+    if (asset.kind === "composite") locks.push("ffmpeg");
+    if (oneItem.composition && request.target === "local" && (asset.kind === "video" || asset.kind === "composite")) {
+      locks.push("video-local-inputs:" + JSON.stringify([request.account, key]));
+    }
+    if (shared) locks.push(`video-sync-inputs:${JSON.stringify([request.account, key])}`);
     let operationId: string | undefined;
     let cancelled = false;
 
@@ -78,7 +93,7 @@ export function enqueueVideoSyncItems(request: VideoSyncRequest, items: readonly
       id, source: "video", kind: "video-sync", name: `${title} · ${assetLabel(asset)}`, context: request.course.name,
       outputDirectory: request.target === "local" ? targetPath : undefined,
       stage: "准备资料", locks,
-      pool: asset.kind === "video" ? { key: "video-sync", concurrency: 3 } : undefined,
+      pool: asset.kind === "video" || asset.kind === "composite" ? { key: "video-sync", concurrency: 3 } : undefined,
       cancel: () => {
         cancelled = true;
         return operationId ? invoke("cancel_video_sync", { operationId }) : Promise.resolve();
@@ -124,7 +139,7 @@ export function enqueueVideoSyncItems(request: VideoSyncRequest, items: readonly
     });
   }
 
-  // Release temporary teacher files once the recording's queued and active tracks are done.
+  // Release temporary source files once the recording's queued and active tracks are done.
   // A later retry can reuse the local manifest or obtain the teacher audio again.
   if (videos.size) {
     const release = () => {

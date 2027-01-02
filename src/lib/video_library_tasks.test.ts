@@ -94,8 +94,8 @@ describe("batch video tasks", () => {
       expect(args.trackNumbers).toEqual([2, 3]);
       expect(args.dubSilentTracks).toBe(true);
       expect(args.subtitleEmbed).toBe("soft");
-      args.onProgress.onmessage({ processed: 50, total: 100, stage: "正在下载机位 2（1/2）" });
-      expect(taskManager.getSnapshot()[0]).toMatchObject({ progress: 50, stage: "正在下载机位 2（1/2）", outputDirectory: "D:/课程/课堂" });
+      args.onProgress.onmessage({ processed: 50, total: 100, fraction: 0.25, stage: "正在下载机位 2（1/2）" });
+      expect(taskManager.getSnapshot()[0]).toMatchObject({ progress: 25, stage: "正在下载机位 2（1/2）", outputDirectory: "D:/课程/课堂" });
       reported = true;
       return { paths: ["D:/课程/课堂/video.mp4"], warnings: [], notes: ["未找到可用字幕，已导出原视频"] };
     });

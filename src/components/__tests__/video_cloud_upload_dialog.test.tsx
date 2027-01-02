@@ -12,6 +12,7 @@ const settings = { localDir: "D:/录像", cloudDir: "Canvas/课堂", conflict: "
 const course = { id: "10", name: "课程", term: "秋季" };
 
 beforeEach(() => {
+  localStorage.clear();
   vi.mocked(invoke).mockReset();
   vi.mocked(invoke).mockImplementation(async (command) => {
     if (command === "get_video_sync_settings") return settings as never;
@@ -31,8 +32,8 @@ it("probes tracks, browses a cloud directory, and directly queues the chosen mat
   const onQueued = vi.fn();
   const close = vi.fn();
   render(<VideoCloudUploadDialog account="Default" course={course} scopes={[{ id: "lesson", title: "课堂标题", videos: [recording] }]}
-    close={close} batchSync={vi.fn()} onQueued={onQueued} />);
-  expect(screen.getByRole("dialog", { name: "上传小节到交大云盘" })).toBeVisible();
+    close={close} onQueued={onQueued} />);
+  expect(screen.getByRole("dialog", { name: "小节资料存到交大云盘" })).toBeVisible();
   expect(screen.getByText("课堂标题")).toBeVisible();
   expect(await screen.findByRole("checkbox", { name: "机位 1（教师）" })).toBeChecked();
   fireEvent.click(screen.getByRole("checkbox", { name: "机位 2（屏幕）" }));
@@ -46,22 +47,23 @@ it("probes tracks, browses a cloud directory, and directly queues the chosen mat
   await waitFor(() => expect(screen.queryByRole("button", { name: "选择此目录" })).not.toBeInTheDocument());
   fireEvent.mouseDown(screen.getByRole("combobox", { name: "遇到同名文件" }));
   fireEvent.click(screen.getByRole("option", { name: "覆盖已有文件" }));
-  const upload = screen.getByRole("button", { name: "上传云盘" });
-  expect(within(upload).getByTestId("CloudUploadRoundedIcon")).toBeInTheDocument();
+  const upload = screen.getByRole("button", { name: "存到云盘" });
+  expect(upload).toBeEnabled();
   fireEvent.click(upload);
   await waitFor(() => expect(onQueued).toHaveBeenCalledExactlyOnceWith(3));
   expect(close).toHaveBeenCalledOnce();
   expect(invoke).not.toHaveBeenCalledWith("plan_video_sync", expect.anything());
-  expect(invoke).toHaveBeenCalledWith("save_video_sync_settings", { request: expect.objectContaining({
+  expect(invoke).not.toHaveBeenCalledWith("save_video_sync_settings", expect.anything());
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("run_video_sync_item", expect.objectContaining({ request: expect.objectContaining({
     target: "cloud", settings: { ...settings, cloudDir: settings.cloudDir + "/新目录", conflict: "overwrite" },
-  }) });
+  }) })));
   expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "run_video_sync_item")
     .map(([, args]) => (args as { request: { assets: unknown[] } }).request.assets[0])).toEqual([
     { kind: "video", track: 1 }, { kind: "ppt", track: 0 }, { kind: "subtitle", track: 0 },
   ]);
 });
 
-it("supports retrying the scope probe and handing the same recordings to batch sync", async () => {
+it("retries a failed probe and submits the same recordings directly", async () => {
   const original = vi.mocked(invoke).getMockImplementation()!;
   let failures = 2;
   vi.mocked(invoke).mockImplementation((command, args) => {
@@ -69,14 +71,13 @@ it("supports retrying the scope probe and handing the same recordings to batch s
     return original(command, args);
   });
   const close = vi.fn();
-  const batchSync = vi.fn();
   render(<VideoCloudUploadDialog account="Default" course={course} scopes={[{ id: "lesson", title: "课堂标题", videos: [recording, second] }]}
-    close={close} batchSync={batchSync} onQueued={vi.fn()} />);
-  expect(screen.getByRole("dialog", { name: "上传 1 堂课 · 2 小节到交大云盘" })).toBeVisible();
+    close={close} onQueued={vi.fn()} />);
+  expect(screen.getByRole("dialog", { name: "将 1 堂课 · 2 小节存到交大云盘" })).toBeVisible();
   expect(screen.getByRole("progressbar", { name: "正在读取可用机位" })).toBeInTheDocument();
   fireEvent.click(await screen.findByRole("button", { name: "重试" }));
   expect(await screen.findByRole("checkbox", { name: "机位 1（教师）" })).toBeChecked();
-  fireEvent.click(screen.getByRole("button", { name: "批量同步…" }));
-  expect(batchSync).toHaveBeenCalledExactlyOnceWith([recording, second]);
+  fireEvent.click(screen.getByRole("button", { name: "存到云盘" }));
+  await waitFor(() => expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "run_video_sync_item")).toHaveLength(4));
   expect(close).toHaveBeenCalledOnce();
 });

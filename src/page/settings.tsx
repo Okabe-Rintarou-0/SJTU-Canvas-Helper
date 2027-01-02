@@ -514,7 +514,6 @@ export default function SettingsPage() {
         file_preview_mode: config.file_preview_mode ?? "inline",
         video_workspace_v2: config.video_workspace_v2 ?? false,
         agent_auto_title: config.agent_auto_title ?? true,
-        experimental_task_center_only: config.experimental_task_center_only ?? false,
         experimental_ppt_cleanup: config.experimental_ppt_cleanup ?? false,
         experimental_video_topics: config.experimental_video_topics ?? false,
         experimental_campus_schedule: config.experimental_campus_schedule ?? false,
@@ -1673,10 +1672,6 @@ export default function SettingsPage() {
                     <SettingToggle name="experimental_video_topics" label="生成课堂主题" checked={formData?.experimental_video_topics ?? false}
                       onChange={checked => updateField("experimental_video_topics", checked)}>
                       精校字幕或从视频中心发起课堂总结时，自动生成或更新主题。
-                    </SettingToggle>
-                    <SettingToggle name="experimental_task_center_only" label="使用任务中心替代页面任务列表" checked={formData?.experimental_task_center_only ?? false}
-                      onChange={checked => updateField("experimental_task_center_only", checked)}>
-                      将任务集中到顶栏的任务中心。切换时正在执行的任务会继续运行。
                     </SettingToggle>
                     <SettingToggle name="experimental_ppt_cleanup" label="导出 PPT 时去除无用页面" checked={formData?.experimental_ppt_cleanup ?? false}
                       onChange={checked => updateField("experimental_ppt_cleanup", checked)} inputRef={pptCleanupFieldRef}>

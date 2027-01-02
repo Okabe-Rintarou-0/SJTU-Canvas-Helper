@@ -58,8 +58,6 @@ pub enum AppError {
     NotAllowedToCreateDefaultAccount,
     #[error("Mutex error")]
     MutexError,
-    #[error("Failed to open stdout")]
-    OpenStdoutError,
     #[error("Failed to open stderr")]
     OpenStderrError,
     #[error("{0}")]

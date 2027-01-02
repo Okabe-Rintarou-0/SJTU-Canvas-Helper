@@ -59,7 +59,7 @@ impl App {
         media.retain(|_, grant| grant.used.elapsed() < IDLE_TTL && grant.account == account);
         let mut urls = Vec::new();
         for file in files {
-            if !matches!(file.asset.kind, AssetKind::Video | AssetKind::Subtitle)
+            if !matches!(file.asset.kind, AssetKind::Video | AssetKind::Composite | AssetKind::Subtitle)
                 || urls.iter().any(|entry: &VideoMediaUrl| {
                     entry.asset == file.asset && entry.target == file.target
                 })
@@ -152,7 +152,7 @@ fn empty(status: StatusCode) -> Response<Body> {
 }
 
 fn mime(asset: VideoAsset) -> &'static str {
-    if asset.kind == AssetKind::Video {
+    if matches!(asset.kind, AssetKind::Video | AssetKind::Composite) {
         "video/mp4"
     } else {
         "application/x-subrip; charset=utf-8"

@@ -306,31 +306,6 @@ export interface Attachment {
     preview_url: Option<string>;
 }
 
-export interface FileDownloadTask {
-    key: string;
-    file: File;
-    outputFormat?: "original" | "pdf";
-    progress: number;
-    state: FileDownloadState;
-}
-
-export interface VideoDownloadTask {
-    key: string;
-    video: VideoPlayInfo;
-    progress: number;
-    state: DownloadState;
-}
-
-export interface DownloadTask {
-    key: string;
-    name: string;
-    outputPath?: string;
-    progress: number;
-    state: "queued" | "downloading" | "completed" | "fail" | "merging";
-}
-
-export type DownloadState = "queued" | "downloading" | "succeed" | "fail" | "wait_retry";
-export type FileDownloadState = DownloadState | "converting" | "uploading";
 export type Theme = "light" | "dark";
 
 export interface LlmApiKeyEntry {
@@ -361,10 +336,12 @@ export interface AppConfig {
     video_summary_prompt?: string | null;
     experimental_video_topics?: boolean;
     experimental_campus_schedule?: boolean;
+    experimental_attendance?: boolean;
     theme: Theme;
     compact_mode: boolean;
     file_preview_mode?: "canvas" | "inline";
     video_workspace_v2?: boolean;
+    video_composition?: VideoComposition | null;
     agent_send_with_modifier?: boolean;
     agent_auto_title?: boolean;
     trusted_external_agents?: import("./external_agents").ExternalAgentProvider[];
@@ -703,15 +680,21 @@ export interface DraggableItem {
     data: any;
 }
 
+export interface VideoComposition {
+    screenMain: boolean;
+    corner: "topLeft" | "topRight" | "bottomLeft" | "bottomRight";
+    size: number;
+    opacity: number;
+}
+
+export const defaultComposition: VideoComposition = { screenMain: true, size: 25, opacity: 100, corner: "bottomRight" };
+
 export interface VideoAggregateParams {
     mainVideoPath: string;
     subVideoPath: string;
     outputDir: string;
     outputName: string;
-    // 0% ~ 100%, 100% by default
-    subVideoAlpha: number;
-    // 0% ~ 50%, 25% by default
-    subVideoSizePercentage: number;
+    composition: VideoComposition;
 }
 
 export interface AnnualCourseStatistic {

@@ -19,6 +19,7 @@ export type VideoSyncRequest = {
   target: VideoSyncTarget;
   recordings: ReturnType<typeof recordingRequest>[];
   assets: VideoAsset[];
+  composition?: import("./model").VideoComposition;
   dubSilentTracks?: boolean;
   subtitleEmbed?: SubtitleEmbedMode;
 };
@@ -26,7 +27,8 @@ export type VideoSyncPlanItem = { key: string; title: string; asset: VideoAsset;
 export type VideoSyncPlan = { items: VideoSyncPlanItem[]; cancelled: boolean };
 export type VideoSyncProgress = {
   item: number; count: number; title: string; stage: string; processed: number; total: number;
-  transfer?: "download" | "teacher" | "upload";
+  fraction?: number;
+  transfer?: "download" | "teacher" | "screen" | "upload";
 };
 export type VideoSyncItemResult =
   | { status: "completed"; path: string; notes: string[] }
@@ -36,7 +38,7 @@ export type VideoSyncResult = { completed: number; failures: string[]; skipped: 
 
 export const playbackSources = ["local", "online", "cloud"] as const;
 export const sourceLabels = { local: "本地", online: "在线", cloud: "云盘" };
-export const assetLabel = ({ kind, track }: VideoAsset) => kind === "video" ? "机位 " + track : kind === "ppt" ? "PPT PDF" : "字幕 SRT";
+export const assetLabel = ({ kind, track }: VideoAsset) => kind === "composite" ? "合成机位" : kind === "video" ? "机位 " + track : kind === "ppt" ? "PPT PDF" : "字幕 SRT";
 
 export const videoSyncConflicts = {
   rename: "保留两份", overwrite: "覆盖已有文件", ask: "跳过并报告冲突",
@@ -56,7 +58,7 @@ export function videoSyncKeys(video: CanvasVideo): string[] {
 
 export function canPlayRecording(video: CanvasVideo, status: VideoSyncStatus = {}) {
   return video.playable || !!video.alternatives?.some((item) => item.playable)
-    || !!status[recordingKey(video)]?.some((file) => file.asset.kind === "video");
+    || !!status[recordingKey(video)]?.some((file) => file.asset.kind === "video" || file.asset.kind === "composite");
 }
 
 export function bestPlaybackSource(available: readonly PlaybackSource[], preferred?: PlaybackSource) {

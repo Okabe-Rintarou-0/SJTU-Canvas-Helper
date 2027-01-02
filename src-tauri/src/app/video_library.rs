@@ -1,4 +1,4 @@
-use super::{video_sync::{export_fingerprint_for_mode, requires_audio, AssetKind, StagingDirectory, VideoAsset}, App};
+use super::{video_sync::{asset_fingerprint, requires_audio, AssetKind, StagingDirectory, VideoAsset}, App};
 use crate::{
     client::video::VideoChapterSegment,
     error::{unless_cancelled, AppError, Result},
@@ -42,16 +42,38 @@ fn preferred_subtitles(
 pub enum TransferPhase {
     Download,
     Teacher,
+    Screen,
     Upload,
 }
 
 #[derive(Clone, Serialize)]
 pub struct ExportProgress {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fraction: Option<f64>,
     pub processed: u64,
     pub total: u64,
     pub stage: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transfer: Option<TransferPhase>,
+}
+
+type Reporter = Arc<dyn Fn(ExportProgress) + Send + Sync>;
+
+// Nest phases without losing the original byte counts used by the transfer estimator.
+fn segment(report: &Reporter, index: usize, count: usize) -> Reporter {
+    let report = report.clone();
+    Arc::new(move |mut p| {
+        let ratio = p.fraction.unwrap_or_else(|| if p.total > 0 { p.processed as f64 / p.total as f64 } else { 0.0 });
+        p.fraction = Some((index as f64 + ratio.clamp(0.0, 1.0)) / count.max(1) as f64);
+        report(p);
+    })
+}
+
+fn media_progress(report: &Reporter, stage: &str, processed: u64, total: u64) {
+    let stage = if total == 0 && processed > 0 {
+        format!("{stage} · 已处理 {} 秒", processed / 1_000_000)
+    } else { stage.into() };
+    report(ExportProgress { fraction: None, processed, total, stage, transfer: None });
 }
 
 #[derive(Clone, Deserialize)]
@@ -68,7 +90,7 @@ impl RecordingRequest {
         if self.candidates.is_empty() {
             return Some("该录像来源不提供此资料");
         }
-        if kind == AssetKind::Video {
+        if matches!(kind, AssetKind::Video | AssetKind::Composite) {
             return (!self.candidates.iter().any(|candidate| candidate.playable))
                 .then_some("该小节暂无可播放回放");
         }
@@ -81,7 +103,7 @@ impl RecordingRequest {
                 .then_some(super::ppt::PPT_PENDING),
             AssetKind::Subtitle => modern.all(|candidate| candidate.subtitle_available == Some(false))
                 .then_some("字幕暂未生成，请稍后刷新录像列表"),
-            AssetKind::Video => unreachable!(),
+            AssetKind::Video | AssetKind::Composite => unreachable!(),
         }
     }
 }
@@ -269,6 +291,7 @@ impl SubtitleEmbedMode {
 #[derive(Default)]
 pub struct VideoExportTracks {
     pub numbers: Option<Vec<usize>>,
+    pub composition: Option<crate::model::VideoComposition>,
     pub dub_silent_tracks: bool,
     pub subtitle_embed: SubtitleEmbedMode,
 }
@@ -282,6 +305,8 @@ pub(super) struct ExportDestination<'a> {
 
 #[derive(Default)]
 pub(super) struct RecordingExportCache {
+    // Keep clean frames alive through encoding, upload and removal of per-output staging files.
+    inputs: [Option<(PathBuf, Option<StagingDirectory>)>; 2],
     pub(super) teacher_audio: TeacherAudio,
     subtitle: tokio::sync::OnceCell<Option<String>>,
 }
@@ -316,7 +341,7 @@ impl TeacherAudio {
         let staging = StagingDirectory::new(&std::env::temp_dir())?;
         let path = staging.0.join("teacher.mp4");
         app.client.download_video_stream(track, &path, |p| {
-            progress(ExportProgress { processed: p.processed, total: p.total, stage: "正在下载教师机位音源".into(), transfer: Some(TransferPhase::Teacher) });
+            progress(ExportProgress { fraction: None, processed: p.processed, total: p.total, stage: "正在下载教师机位音源".into(), transfer: Some(TransferPhase::Teacher) });
         }, cancel).await?;
         self.remember(path.clone(), Some(staging));
         Ok(path)
@@ -825,7 +850,36 @@ impl App {
         tracks: VideoExportTracks,
         progress: Arc<dyn Fn(ExportProgress) + Send + Sync>,
     ) -> Result<ExportResult> {
-        self.write_video_exports(requests, kind, name, ExportDestination { directory, tracks, register: true, cache: None }, progress, &CancellationToken::new()).await
+        let cancel = CancellationToken::new();
+        if kind != "video" || tracks.composition.is_none() || requests.len() != 1 {
+            return self.write_video_exports(requests, kind, name, ExportDestination {
+                directory, tracks, register: true, cache: None,
+            }, progress, &cancel).await;
+        }
+        let mut cache = RecordingExportCache::default();
+        let composite = VideoExportTracks {
+            composition: tracks.composition, subtitle_embed: tracks.subtitle_embed, ..Default::default()
+        };
+        let originals = self.write_video_exports(requests.clone(), kind, name.clone(), ExportDestination {
+            directory: directory.clone(), tracks, register: true, cache: Some(&mut cache),
+        }, segment(&progress, 0, 2), &cancel).await;
+        let merged = self.write_video_exports(requests, "composite".into(), name, ExportDestination {
+            directory, tracks: composite, register: true, cache: Some(&mut cache),
+        }, segment(&progress, 1, 2), &cancel).await;
+        match (originals, merged) {
+            (Ok(mut result), Ok(other)) => {
+                result.paths.extend(other.paths);
+                result.warnings.extend(other.warnings);
+                result.notes.extend(other.notes);
+                result.notes.dedup();
+                Ok(result)
+            }
+            (Ok(mut result), Err(error)) | (Err(error), Ok(mut result)) => {
+                result.warnings.push(error.to_string());
+                Ok(result)
+            }
+            (Err(first), Err(second)) => Err(failure(format!("{first}；{second}"))),
+        }
     }
 
     pub(super) async fn write_video_exports(
@@ -837,7 +891,7 @@ impl App {
         progress: Arc<dyn Fn(ExportProgress) + Send + Sync>,
         cancel: &CancellationToken,
     ) -> Result<ExportResult> {
-        let ExportDestination { directory, tracks: VideoExportTracks { numbers: track_numbers, dub_silent_tracks, subtitle_embed }, register, mut cache } = destination;
+        let ExportDestination { directory, tracks: VideoExportTracks { numbers: track_numbers, dub_silent_tracks, subtitle_embed, composition }, register, mut cache } = destination;
         let account = unless_cancelled(cancel, self.video_data_account()).await?;
         let output = if register {
             Some(self.download_output_for(&account, Path::new(&Self::config_dir()?))?)
@@ -858,8 +912,11 @@ impl App {
                 let enabled = self.config.read().await.experimental_ppt_cleanup;
                 for (request_index, request) in requests.iter().enumerate() {
                     let prepared = unless_cancelled(cancel, async {
-                        if let Some(reason) = request.asset_unavailable(AssetKind::Ppt) {
-                            return Err(AppError::VideoAssetUnavailable(reason.into()));
+                        // The listing can predate slice generation. Explicit downloads check the actual list.
+                        if !register || recording_material_ids(request).is_empty() {
+                            if let Some(reason) = request.asset_unavailable(AssetKind::Ppt) {
+                                return Err(AppError::VideoAssetUnavailable(reason.into()));
+                            }
                         }
                         super::ppt::prepare_ppt_export(self.recording_slides_raw(request).await?, enabled)
                     }).await;
@@ -893,6 +950,7 @@ impl App {
                         .clone()
                         .download_ppt_pdf(&slides, &path.to_string_lossy(), move |p| {
                             report(ExportProgress {
+                                fraction: None,
                                 processed: p.processed + 1,
                                 total: p.total,
                                 stage: if p.processed + 1 >= p.total {
@@ -914,12 +972,17 @@ impl App {
                     }
                 }
             }
-            "subtitle" | "reading" => {
+            "subtitle" | "reading" | "subtitleWithTranscript" => {
+                // One pass for an opted-in download. TXT-only transcripts never enter the SRT sync index.
+                let fallback = kind == "subtitleWithTranscript" && register;
                 let mut reading = String::new();
+                let mut timed = false;
                 for (request_index, request) in requests.iter().enumerate() {
                     let selected = unless_cancelled(cancel, async {
-                        if let Some(reason) = request.asset_unavailable(AssetKind::Subtitle) {
-                            return Err(AppError::VideoAssetUnavailable(reason.into()));
+                        if !fallback || recording_material_ids(request).is_empty() {
+                            if let Some(reason) = request.asset_unavailable(AssetKind::Subtitle) {
+                                return Err(AppError::VideoAssetUnavailable(reason.into()));
+                            }
                         }
                         let selected = self.recording_subtitle(request, true).await?;
                         if selected.lines.is_empty() {
@@ -930,12 +993,14 @@ impl App {
                     match selected {
                         Ok(selected) => {
                             result.warnings.extend(selected.warnings);
-                            if kind == "subtitle" {
+                            if kind == "subtitle" || fallback {
                                 let path = reserve_output(&directory, &request.title, "srt")?;
                                 fs::write(&path, self.client.convert_to_srt(&selected.display)?)?;
                                 result.paths.push(path.to_string_lossy().into_owned());
                                 result.synced.push(ExportedAsset { key: request.key.clone(), asset: VideoAsset { kind: AssetKind::Subtitle, track: 0 }, path, needs_audio: false, subtitle_embed: SubtitleEmbedMode::None });
-                            } else {
+                            }
+                            if kind == "reading" || fallback {
+                                timed = true;
                                 reading.push_str(&format!("\n## {}\n", request.title));
                                 for line in selected.lines {
                                     reading.push_str(&format!(
@@ -943,6 +1008,28 @@ impl App {
                                         crate::utils::time::format_time(line.bg),
                                         line.res
                                     ));
+                                }
+                            }
+                        }
+                        Err(AppError::VideoAssetUnavailable(_)) if fallback => {
+                            if account != self.video_data_account().await? {
+                                return Err(failure("账号已变更，转录已停止"));
+                            }
+                            let status = |stage| progress(ExportProgress {
+                                fraction: None,
+                                processed: request_index as u64, total: requests.len() as u64,
+                                stage, transfer: None,
+                            });
+                            match self.recording_transcript(request, cancel, &status).await {
+                                Ok((text, notes)) if !text.trim().is_empty() => {
+                                    reading.push_str(&format!("\n## {}（转录 · 无时间戳）\n{}\n", request.title, text.trim()));
+                                    result.notes.extend(notes);
+                                    result.notes.push(format!("{}：缺少字幕，已保存为无时间戳 TXT", request.title));
+                                }
+                                outcome => {
+                                    let error = outcome.err().map(|e| e.to_string()).unwrap_or_else(|| "转录未返回文本".into());
+                                    error_warnings.push(format!("第 {} 小节转录失败：{error}", request_index + 1));
+                                    result.warnings.push(format!("{} 转录失败：{error}", request.title));
                                 }
                             }
                         }
@@ -954,17 +1041,103 @@ impl App {
                         }
                     }
                 }
-                if kind == "reading" && !reading.is_empty() {
+                if !reading.is_empty() {
                     let path = reserve_output(&directory, &name, "txt")?;
                     fs::write(
                         &path,
                         format!(
-                            "{name}\n时间为各小节内时间。\n{}\n{reading}",
+                            "{name}\n{}{}\n{reading}",
+                            if timed { "时间为各小节内时间。\n" } else { "" },
                             result.warnings.join("\n")
                         ),
                     )?;
                     result.paths.push(path.to_string_lossy().into_owned());
                 }
+            }
+            "composite" => {
+                let layout = composition.unwrap_or_default();
+                if !layout.valid() || requests.len() != 1 {
+                    return Err(failure("请按小节合成，并检查画中画参数"));
+                }
+                let request = &requests[0];
+                let staging = StagingDirectory::new(Path::new(&directory))?;
+                let mut own_cache = RecordingExportCache::default();
+                let cache = cache.unwrap_or(&mut own_cache);
+                let mut inputs = cache.inputs.each_ref().map(|entry| {
+                    entry.as_ref().filter(|(path, _)| path.is_file()).map(|(path, _)| path.clone())
+                });
+                if inputs.iter().any(Option::is_none) {
+                    let local = unless_cancelled(cancel, self.local_video_inputs(&account, request, true)).await?;
+                    for (input, file) in inputs.iter_mut().zip(local) {
+                        if input.is_none() { *input = file.map(|(path, _)| path); }
+                    }
+                }
+                let steps = 1 + inputs.iter().filter(|p| p.is_none()).count();
+                let mut downloaded = 0;
+                let info = if inputs.iter().any(Option::is_none) {
+                    let info = unless_cancelled(cancel, self.recording_play_info(request, 2)).await?;
+                    if info.video_play_response_vo_list.len() < 2 && inputs[1].is_none() {
+                        return Err(AppError::VideoAssetUnavailable("该小节缺少屏幕机位，无法合成".into()));
+                    }
+                    Some(info)
+                } else {
+                    None
+                };
+                let mut paths = Vec::with_capacity(2);
+                for (index, input) in inputs.into_iter().enumerate() {
+                    if let Some(path) = input {
+                        paths.push(path);
+                        continue;
+                    }
+                    let track = info.as_ref().and_then(|v| v.video_play_response_vo_list.get(index))
+                        .ok_or_else(|| AppError::VideoAssetUnavailable("该小节缺少合成所需机位".into()))?;
+                    let path = staging.0.join(format!("input{index}.mp4"));
+                    let report = segment(&progress, downloaded, steps);
+                    downloaded += 1;
+                    self.client.download_video_stream(track, &path, |p| {
+                        report(ExportProgress {
+                            fraction: None,
+                            processed: p.processed, total: p.total,
+                            transfer: Some(if index == 0 { TransferPhase::Download } else { TransferPhase::Screen }),
+                            stage: format!("正在准备合成素材 · 机位 {}", index + 1),
+                        });
+                    }, cancel).await?;
+                    paths.push(path);
+                }
+                let encoding = segment(&progress, downloaded, steps);
+                let mode = if subtitle_embed == SubtitleEmbedMode::None {
+                    SubtitleEmbedMode::None
+                } else {
+                    media_progress(&encoding, "正在读取字幕", 0, 0);
+                    if let Some(srt) = cache.subtitle.get_or_try_init(|| self.subtitle_for_embedding(request, cancel)).await?.as_deref() {
+                        tokio::fs::write(staging.0.join("sub.srt"), srt).await?;
+                        subtitle_embed
+                    } else {
+                        result.notes.push(format!("{}：未找到可用字幕，合成视频未内嵌字幕", request.title));
+                        SubtitleEmbedMode::None
+                    }
+                };
+                let stage = if mode == SubtitleEmbedMode::Hard { "正在合成双机位并烧录字幕" } else { "正在合成双机位" };
+                media_progress(&encoding, stage, 0, 0);
+                let params = crate::model::VideoAggregateParams {
+                    main_video_path: paths[0].to_string_lossy().into_owned(),
+                    sub_video_path: paths[1].to_string_lossy().into_owned(),
+                    output_dir: staging.0.to_string_lossy().into_owned(),
+                    output_name: "composite.mp4".into(),
+                    composition: layout,
+                };
+                Self::compose_recording(&params, mode, &|us, total| media_progress(&encoding, stage, us, total), cancel).await?;
+                let title: String = request.title.chars().take(90).collect();
+                let path = reserve_output(&directory, &format!("{title} 画中画"), "mp4")?;
+                if let Err(error) = fs::rename(staging.0.join(params.output_name), &path) {
+                    let _ = fs::remove_file(&path);
+                    return Err(error.into());
+                }
+                result.paths.push(path.to_string_lossy().into_owned());
+                result.synced.push(ExportedAsset {
+                    key: request.key.clone(), asset: VideoAsset { kind: AssetKind::Composite, track: 0 },
+                    path, needs_audio: false, subtitle_embed: mode,
+                });
             }
             "video" => {
                 let track_numbers = track_numbers.map(|mut numbers| {
@@ -984,10 +1157,17 @@ impl App {
                     let required_tracks = if register { 1 } else {
                         track_numbers.as_ref().and_then(|numbers| numbers.last()).copied().unwrap_or(1)
                     };
-                    let info = if let Some(reason) = request.asset_unavailable(AssetKind::Video) {
+                    let local = unless_cancelled(cancel, self.local_video_inputs(&account, request, false)).await?;
+                    let local_track = |number: usize| local.get(number - 1).and_then(Option::as_ref);
+                    let all_local = track_numbers.as_ref().is_some_and(|numbers| numbers.iter().all(|&n| {
+                        local_track(n).is_some_and(|(_, silent)| !dub_silent_tracks || !silent || local[0].is_some())
+                    }));
+                    let info = if all_local {
+                        Ok(None)
+                    } else if let Some(reason) = request.asset_unavailable(AssetKind::Video) {
                         Err(AppError::VideoAssetUnavailable(reason.into()))
                     } else {
-                        unless_cancelled(cancel, self.recording_play_info(request, required_tracks)).await
+                        unless_cancelled(cancel, self.recording_play_info(request, required_tracks)).await.map(Some)
                     };
                     let info = match info {
                         Ok(info) => info,
@@ -999,7 +1179,7 @@ impl App {
                             continue;
                         }
                     };
-                    let tracks = &info.video_play_response_vo_list;
+                    let tracks = info.as_ref().map(|v| v.video_play_response_vo_list.as_slice()).unwrap_or_default();
                     let default_numbers;
                     let numbers = if let Some(numbers) = &track_numbers {
                         numbers
@@ -1009,10 +1189,10 @@ impl App {
                     };
                     let track_count = numbers
                         .iter()
-                        .take_while(|&&number| number <= tracks.len())
+                        .filter(|&&number| number <= tracks.len() || local_track(number).is_some())
                         .count();
                     let subtitle = if track_count > 0 && subtitle_embed != SubtitleEmbedMode::None {
-                        progress(ExportProgress { processed: 0, total: 0, stage: "正在读取字幕".into(), transfer: None });
+                        progress(ExportProgress { fraction: None, processed: 0, total: 0, stage: "正在读取字幕".into(), transfer: None });
                         cache.subtitle.get_or_try_init(|| self.subtitle_for_embedding(request, cancel)).await?.as_deref()
                     } else {
                         None
@@ -1020,7 +1200,9 @@ impl App {
                     let embedded_mode = if subtitle.is_some() { subtitle_embed } else { SubtitleEmbedMode::None };
                     let mut missing_subtitle = subtitle_embed != SubtitleEmbedMode::None && subtitle.is_none();
                     for (position, &number) in numbers.iter().enumerate() {
-                        let Some(track) = tracks.get(number - 1) else {
+                        let track = tracks.get(number - 1);
+                        let saved = local_track(number);
+                        if track.is_none() && saved.is_none() {
                             if !register {
                                 return Err(AppError::VideoAssetUnavailable("该小节缺少所选机位".into()));
                             }
@@ -1041,9 +1223,14 @@ impl App {
                             &format!("{} 机位{number}", request.title),
                             "mp4",
                         )?;
-                        let report = progress.clone();
-                        let notify = move |p: crate::model::ProgressPayload| {
+                        let needs_audio = number > 1 && saved.map_or_else(|| track.is_some_and(requires_audio), |(_, silent)| *silent);
+                        let dubbing = dub_silent_tracks && needs_audio;
+                        let steps = 1 + usize::from(dubbing) + usize::from(dubbing || subtitle.is_some());
+                        let track_progress = segment(&progress, position, track_count);
+                        let report = segment(&track_progress, 0, steps);
+                        let notify = |p: crate::model::ProgressPayload| {
                             report(ExportProgress {
+                                fraction: None,
                                 processed: p.processed,
                                 total: p.total,
                                 stage: stage.clone(),
@@ -1051,19 +1238,49 @@ impl App {
                             });
                         };
                         let download = async {
-                            self.client.download_video_stream(track, &path, notify, cancel).await?;
-                            let needs_audio = number > 1 && requires_audio(track);
-                            let teacher = if let Some(teacher) = tracks.first().filter(|teacher| {
-                                dub_silent_tracks && needs_audio && !teacher.rtmp_url_hdv.trim().is_empty()
-                            }) {
-                                Some(cache.teacher_audio.resolve(self, (&account, request), teacher, &progress, cancel).await?)
+                            if let Some((source, _)) = saved {
+                                media_progress(&report, &format!("正在复用本地机位 {number}"), 0, 0);
+                                tokio::fs::copy(source, &path).await?;
+                            } else if let Some(track) = track {
+                                self.client.download_video_stream(track, &path, notify, cancel).await?;
+                            }
+                            if composition.is_some() && number <= 2 {
+                                cache.inputs[number - 1] = Some(if let Some((source, _)) = saved {
+                                    (source.clone(), None)
+                                } else if register && embedded_mode == SubtitleEmbedMode::None && !dubbing {
+                                    (path.clone(), None)
+                                } else {
+                                    let parent = if register { PathBuf::from(&directory) } else { std::env::temp_dir() };
+                                    let staging = StagingDirectory::new(&parent)?;
+                                    let raw = staging.0.join("source.mp4");
+                                    if tokio::fs::hard_link(&path, &raw).await.is_err() {
+                                        tokio::fs::copy(&path, &raw).await?;
+                                    }
+                                    (raw, Some(staging))
+                                });
+                            }
+                            let teacher = if !dubbing {
+                                None
+                            } else if let Some((path, _)) = cache.inputs[0].as_ref() {
+                                Some(path.clone())
+                            } else if let Some((path, _)) = &local[0] {
+                                Some(path.clone())
+                            } else if let Some(teacher) = tracks.first().filter(|teacher| !teacher.rtmp_url_hdv.trim().is_empty()) {
+                                let fresh = cache.teacher_audio.path.is_none();
+                                let teacher = cache.teacher_audio.resolve(self, (&account, request), teacher, &segment(&track_progress, 1, steps), cancel).await?;
+                                if composition.is_some() && fresh && cache.teacher_audio.staging.is_some() {
+                                    cache.inputs[0] = Some((teacher.clone(), None));
+                                }
+                                Some(teacher)
                             } else {
                                 None
                             };
                             if teacher.is_some() || subtitle.is_some() {
-                                let stage = if subtitle.is_some() { "正在内嵌字幕" } else { "正在为无声 PPT 机位补声" };
-                                progress(ExportProgress { processed: 0, total: 0, stage: stage.into(), transfer: None });
-                                Self::process_video_with_ffmpeg(&path, teacher.as_deref(), subtitle, embedded_mode, cancel).await?;
+                                let stage = if subtitle.is_some() { "正在内嵌字幕" } else { "正在补入教师音轨" };
+                                let encoding = segment(&track_progress, steps - 1, steps);
+                                media_progress(&encoding, stage, 0, 0);
+                                Self::process_video_with_ffmpeg(&path, teacher.as_deref(), subtitle, embedded_mode,
+                                    &|us, total| media_progress(&encoding, stage, us, total), cancel).await?;
                             }
                             if dub_silent_tracks && number == 1 && register {
                                 cache.teacher_audio.remember(path.clone(), None);
@@ -1106,7 +1323,7 @@ impl App {
             for path in &result.paths { output.register(Path::new(path)).await?; }
             for entry in &result.synced {
                 if let Some(request) = requests.iter().find(|request| request.key == entry.key) {
-                    if let Err(error) = self.record_local_video(&account, &entry.key, &export_fingerprint_for_mode(request, entry.subtitle_embed), entry.asset, &entry.path, entry.needs_audio).await {
+                    if let Err(error) = self.record_local_video(&account, &entry.key, &asset_fingerprint(request, entry.subtitle_embed, entry.asset, composition), entry.asset, &entry.path, entry.needs_audio).await {
                         result.warnings.push(format!("{}：无法登记本地同步状态：{error}", request.title));
                     }
                 }
@@ -1178,7 +1395,7 @@ mod tests {
         let teacher = directory.0.join("teacher.mp4");
         let cancel = CancellationToken::new();
         cancel.cancel();
-        assert!(matches!(App::process_video_with_ffmpeg(&screen, Some(&teacher), None, SubtitleEmbedMode::None, &cancel).await, Err(AppError::VideoSyncCancelled)));
+        assert!(matches!(App::process_video_with_ffmpeg(&screen, Some(&teacher), None, SubtitleEmbedMode::None, &|_, _| {}, &cancel).await, Err(AppError::VideoSyncCancelled)));
         if !App::is_ffmpeg_installed() {
             return;
         }
@@ -1186,9 +1403,9 @@ mod tests {
         make_mp4("sine=frequency=440:duration=1", ["-c:a", "aac"], &teacher).await;
         let original = fs::read(&screen).unwrap();
         let cancel = CancellationToken::new();
-        assert!(App::process_video_with_ffmpeg(&screen, Some(&screen), None, SubtitleEmbedMode::None, &cancel).await.is_err());
+        assert!(App::process_video_with_ffmpeg(&screen, Some(&screen), None, SubtitleEmbedMode::None, &|_, _| {}, &cancel).await.is_err());
         assert_eq!(fs::read(&screen).unwrap(), original);
-        App::process_video_with_ffmpeg(&screen, Some(&teacher), None, SubtitleEmbedMode::None, &cancel).await.unwrap();
+        App::process_video_with_ffmpeg(&screen, Some(&teacher), None, SubtitleEmbedMode::None, &|_, _| {}, &cancel).await.unwrap();
         assert!(ffmpeg_command().unwrap()
             .args(["-v", "error", "-i"]).arg(&screen)
             .args(["-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-f", "null", "-"])
@@ -1208,7 +1425,7 @@ mod tests {
             let video = directory.0.join(format!("屏幕 {dub}.mp4"));
             make_mp4("color=c=black:s=160x96:d=1", ["-c:v", "mpeg4"], &video).await;
             let encoded_video = video_stream(&video).await;
-            App::process_video_with_ffmpeg(&video, dub.then_some(teacher.as_path()), Some(SUBTITLE), SubtitleEmbedMode::Soft, &CancellationToken::new())
+            App::process_video_with_ffmpeg(&video, dub.then_some(teacher.as_path()), Some(SUBTITLE), SubtitleEmbedMode::Soft, &|_, _| {}, &CancellationToken::new())
                 .await.unwrap();
             assert_soft_subtitles(&video).await;
             if dub {
@@ -1235,7 +1452,7 @@ mod tests {
         let filters = ffmpeg_command().unwrap().arg("-filters").output().await.unwrap();
         let supports_burn_in = String::from_utf8_lossy(&filters.stdout).lines()
             .any(|line| line.split_whitespace().nth(1) == Some("subtitles"));
-        let result = App::process_video_with_ffmpeg(&video, None, Some(SUBTITLE), SubtitleEmbedMode::Hard, &CancellationToken::new()).await;
+        let result = App::process_video_with_ffmpeg(&video, None, Some(SUBTITLE), SubtitleEmbedMode::Hard, &|_, _| {}, &CancellationToken::new()).await;
         if !supports_burn_in {
             assert!(result.unwrap_err().to_string().contains("请改用软字幕模式"));
             return;
@@ -1247,6 +1464,49 @@ mod tests {
             .output().await.unwrap();
         assert!(frame.status.success(), "{}", String::from_utf8_lossy(&frame.stderr));
         assert!(frame.stdout.iter().any(|pixel| *pixel > 100), "expected visible subtitle pixels");
+    }
+
+    #[tokio::test]
+    async fn ffmpeg_composes_cached_inputs_offline_with_subtitles_and_media_progress() {
+        if !App::is_ffmpeg_installed() { return; }
+        let directory = StagingDirectory::new(&std::env::temp_dir()).unwrap();
+        let mut cache = RecordingExportCache::default();
+        for (i, input) in cache.inputs.iter_mut().enumerate() {
+            let path = directory.0.join(format!("机位 {i}.mp4"));
+            make_mp4("color=c=black:s=320x180:d=1", ["-c:v", "mpeg4"], &path).await;
+            *input = Some((path, None));
+        }
+        cache.subtitle.set(Some(SUBTITLE.into())).unwrap();
+        let filters = ffmpeg_command().unwrap().arg("-filters").output().await.unwrap();
+        let burn = String::from_utf8_lossy(&filters.stdout).lines()
+            .any(|line| line.split_whitespace().nth(1) == Some("subtitles"));
+        for mode in [SubtitleEmbedMode::Soft, SubtitleEmbedMode::Hard] {
+            if mode == SubtitleEmbedMode::Hard && !burn { continue; }
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let report = events.clone();
+            let result = offline_app().write_video_exports(
+                vec![RecordingRequest { key: "offline".into(), title: "课堂".into(), candidates: vec![] }],
+                "composite".into(), "test".into(),
+                ExportDestination {
+                    directory: directory.0.to_string_lossy().into_owned(),
+                    tracks: VideoExportTracks { subtitle_embed: mode, ..Default::default() },
+                    register: false, cache: Some(&mut cache),
+                },
+                Arc::new(move |p| report.lock().unwrap().push(p)),
+                &CancellationToken::new(),
+            ).await.unwrap();
+            assert!(events.lock().unwrap().iter().any(|p| p.total > 0 && p.processed > 0 && p.transfer.is_none()));
+            let path = &result.synced[0].path;
+            assert_eq!(result.synced[0].subtitle_embed, mode);
+            if mode == SubtitleEmbedMode::Soft {
+                assert_soft_subtitles(path).await;
+            } else {
+                let frame = ffmpeg_command().unwrap().args(["-v", "error", "-i"]).arg(path)
+                    .args(["-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "-"])
+                    .output().await.unwrap();
+                assert!(frame.status.success() && frame.stdout.iter().any(|pixel| *pixel > 100));
+            }
+        }
     }
 
     #[tokio::test]
@@ -1266,7 +1526,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let subtitle = offline_app().subtitle_for_embedding(&request, &cancel).await.unwrap();
         assert!(subtitle.is_none());
-        App::process_video_with_ffmpeg(&video, None, subtitle.as_deref(), SubtitleEmbedMode::Soft, &cancel)
+        App::process_video_with_ffmpeg(&video, None, subtitle.as_deref(), SubtitleEmbedMode::Soft, &|_, _| {}, &cancel)
             .await.unwrap();
         assert_eq!(fs::read(&video).unwrap(), original);
     }
@@ -1338,10 +1598,7 @@ mod tests {
                 ..Default::default()
             }],
         };
-        assert!(pending
-            .asset_unavailable(AssetKind::Ppt)
-            .unwrap()
-            .contains("暂未生成"));
+        assert_eq!(pending.asset_unavailable(AssetKind::Ppt), Some(super::super::ppt::PPT_PENDING));
         assert!(pending
             .asset_unavailable(AssetKind::Subtitle)
             .unwrap()
@@ -1370,6 +1627,7 @@ mod tests {
                         directory: directory.clone(),
                         tracks: VideoExportTracks {
                             numbers: Some(bad_tracks),
+                            composition: None,
                             dub_silent_tracks: false,
                             subtitle_embed: SubtitleEmbedMode::None,
                         },
@@ -1394,6 +1652,7 @@ mod tests {
                     directory,
                     tracks: VideoExportTracks {
                         numbers: Some(vec![1]),
+                        composition: None,
                         dub_silent_tracks: false,
                         subtitle_embed: SubtitleEmbedMode::None,
                     },
@@ -1541,7 +1800,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_ppt_export_reports_generation_for_batch_and_sync() {
+    async fn pending_ppt_without_lookup_id_reports_unavailable_for_batch_and_sync() {
         let app = offline_app();
         for cleanup in [false, true] {
             app.config.write().await.experimental_ppt_cleanup = cleanup;
@@ -1551,7 +1810,8 @@ mod tests {
                         key: "canvas:1".into(),
                         title: "课堂".into(),
                         candidates: vec![CanvasVideo {
-                            video_id: "1".into(),
+                            // Explicit downloads recheck the slice endpoint when an ID is available.
+                            video_id: String::new(),
                             ppt_available: Some(false),
                             subtitle_available: Some(true),
                             ..Default::default()

@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { Course } from "./model";
 
 export interface DownloadCourse { id: string; name: string; term: string }
-export type DownloadKind = "root" | "file" | "ppt" | "video" | "subtitle" | "reading" | "attachment" | "export";
+export type DownloadKind = "course" | "root" | "file" | "ppt" | "video" | "subtitle" | "reading" | "attachment" | "export";
 
 export function downloadCourseContext(course: Course & { canvasId?: number; teachingClassId?: number }): DownloadCourse {
   return {

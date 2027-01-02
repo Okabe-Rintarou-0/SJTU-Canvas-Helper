@@ -50,14 +50,6 @@ function expectPlanKeys(...keys: string[]) {
   }));
 }
 
-it("uses a height-constrained dialog and a horizontal stepper on a compact desktop", async () => {
-  await show();
-  const dialog = screen.getByRole("dialog", { name: "同步课堂录像与资料" });
-  expect(dialog).toHaveStyle({ maxHeight: "calc(100vh - 32px)" });
-  expect(dialog.querySelector(".MuiStepper-horizontal")).toBeInTheDocument();
-  expect(dialog.querySelector(".MuiStepper-alternativeLabel")).not.toBeInTheDocument();
-});
-
 it("preselects the latest date when the list and player have no selection", async () => {
   await show();
   expect(preset("最近 1 次课")).toHaveAttribute("aria-pressed", "true");
@@ -129,7 +121,7 @@ it("shows the backend reason for a pending PPT in the sync preview", async () =>
   expect(screen.getByRole("button", { name: "保存目标设置" })).toBeEnabled();
 });
 
-it("uses the current playback date without a list selection and probes extra tracks only on request", async () => {
+it("uses the current playback date without a list selection and passes audio and subtitle options", async () => {
   const original = vi.mocked(invoke).getMockImplementation()!;
   vi.mocked(invoke).mockImplementation((command, args) => command === "plan_video_sync"
     ? Promise.resolve({ ...plan, items: [{ ...plan.items[0], key: "canvas:c", title: "录像 c" }] }) as Promise<never>
@@ -141,11 +133,8 @@ it("uses the current playback date without a list selection and probes extra tra
   expect(screenTrack).not.toBeChecked();
   expect(screen.getByText(/缺少所选机位的小节会自动跳过/)).toBeVisible();
   expect(screen.queryByRole("checkbox", { name: "机位 3" })).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "检查更多机位" }));
-  expect(invoke).toHaveBeenLastCalledWith("get_video_play_info", { source: "canvas", videoId: "c" });
-  expect(await screen.findByRole("checkbox", { name: "机位 3" })).not.toBeChecked();
   fireEvent.click(screenTrack);
-  const dub = screen.getByRole("checkbox", { name: /为无声 PPT 机位补录/ });
+  const dub = screen.getByRole("checkbox", { name: /屏幕无声时使用教师音轨/ });
   expect(dub).toBeEnabled();
   expect(dub).not.toBeChecked();
   fireEvent.click(dub);

@@ -24,7 +24,6 @@ export function createCloudUploadTask(
     id: JSON.stringify(["upload", syncRecord?.account, syncRecord?.course?.id, saveDir, file.uuid, outputFormat, conflictStrategy, name]),
     name, source: "files", kind: sync ? "sync" : outputFormat === "pdf" ? "upload-pdf" : "upload",
     context, outputPath: joinCloudPath("交大云盘", saveDir, name),
-    data: { file, outputFormat },
     stage: outputFormat === "pdf" ? "正在转换 PDF 并上传" : "正在上传至云盘",
     event: { channel: "file_upload://progress", id: file.uuid },
     locks: [outputLock, ...(outputFormat === "pdf" ? ["office-pdf-convert"] : [])],

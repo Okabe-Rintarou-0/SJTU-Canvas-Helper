@@ -28,7 +28,7 @@ use std::{
     time::Duration,
 };
 use tauri::{Emitter, Runtime, Window};
-use tokio::{io::AsyncReadExt, process::Command as TokioCommand};
+use tokio::{io::AsyncBufReadExt, process::Command as TokioCommand};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 use crate::utils::download as outputs;
@@ -140,37 +140,81 @@ pub(crate) fn ffmpeg_command() -> Option<TokioCommand> {
     Some(command)
 }
 
-fn build_video_aggregate_args(params: &VideoAggregateParams) -> Vec<OsString> {
-    let scale = f64::from(params.sub_video_size_percentage.max(1)) / 100.0;
-    let opacity = if params.sub_video_alpha < 100 {
-        format!(",format=rgba,colorchannelmixer=aa={}", f64::from(params.sub_video_alpha) / 100.0)
+fn build_video_aggregate_args(params: &VideoAggregateParams, subtitles: SubtitleEmbedMode) -> Vec<OsString> {
+    use crate::model::VideoCorner::*;
+    let layout = params.composition;
+    let (base, inset) = if layout.screen_main { (1, 0) } else { (0, 1) };
+    let position = match layout.corner {
+        TopLeft => "0:0",
+        TopRight => "W-w:0",
+        BottomLeft => "0:H-h",
+        BottomRight => "W-w:H-h",
+    };
+    let scale = f64::from(layout.size) / 100.0;
+    let opacity = if layout.opacity < 100 {
+        format!("format=rgba,colorchannelmixer=aa={},", f64::from(layout.opacity) / 100.0)
     } else {
         String::new()
     };
+    // scale2ref supports older classroom installations of ffmpeg. Size is relative
+    // to the canvas, independent of the inset camera's native resolution.
+    let burn = if subtitles == SubtitleEmbedMode::Hard { ",subtitles=sub.srt" } else { "" };
     let filter = format!(
-        "[1:v]scale=trunc(iw*{scale}/2)*2:trunc(ih*{scale}/2)*2{opacity}[overlay];[0:v][overlay]overlay=W-w:H-h:format=auto,pad=ceil(iw/2)*2:ceil(ih/2)*2"
+        "[{inset}:v:0]setpts=PTS-STARTPTS[small];[{base}:v:0]setpts=PTS-STARTPTS[large];\
+         [small][large]scale2ref=w=trunc(iw*{scale}/2)*2:h=trunc(ow/mdar/2)*2[pip][base];\
+         [pip]{opacity}setsar=1[overlay];[base][overlay]overlay={position}:eof_action=pass:format=auto,pad=ceil(iw/2)*2:ceil(ih/2)*2{burn}[out]"
     );
     let output = PathBuf::from(&params.output_dir).join(&params.output_name);
-    [
-        "-nostdin", "-y", "-i", &params.main_video_path, "-i", &params.sub_video_path,
-        "-filter_complex", &filter, "-c:v", "libx264", "-c:a", "copy", "-pix_fmt", "yuv420p",
-        "-movflags", "+faststart",
-    ].into_iter().map(OsString::from).chain([output.into_os_string()]).collect()
+    let mut args = vec!["-nostdin", "-n", "-nostats", "-progress", "pipe:2",
+        "-i", &params.main_video_path, "-i", &params.sub_video_path];
+    if subtitles == SubtitleEmbedMode::Soft {
+        args.extend(["-i", "sub.srt", "-map", "[out]", "-map", "0:a:0?", "-map", "2:0",
+            "-c:s", "mov_text", "-metadata:s:s:0", "language=chi", "-disposition:s:0", "default"]);
+    } else {
+        args.extend(["-map", "[out]", "-map", "0:a:0?"]);
+    }
+    args.extend(["-filter_complex", &filter, "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+        "-c:a", "aac", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
+    args.into_iter().map(OsString::from).chain([output.into_os_string()]).collect()
 }
 
-async fn ffmpeg_stderr_tail(mut stderr: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
-    const LIMIT: usize = 8192;
-    let mut tail = Vec::with_capacity(LIMIT);
-    let mut chunk = [0; 2048];
+fn duration_us(line: &str) -> Option<u64> {
+    let mut value = line.trim_start().strip_prefix("Duration: ")?.split(',').next()?.split(':');
+    let hours = value.next()?.parse::<u64>().ok()?;
+    let minutes = value.next()?.parse::<u64>().ok()?;
+    let seconds = value.next()?.parse::<f64>().ok()?;
+    let duration = (hours as f64 * 3600.0 + minutes as f64 * 60.0 + seconds) * 1e6;
+    (duration.is_finite() && duration > 0.0).then_some(duration as u64)
+}
+
+// -progress emits encoded media time, independent of the encoder speed.
+// Keep draining stderr even if the container does not declare a duration.
+async fn ffmpeg_stderr_tail(
+    stderr: impl tokio::io::AsyncRead + Unpin, primary: usize,
+    progress: &(dyn Fn(u64, u64) + Sync), log: Option<&(dyn Fn(&str) + Sync)>,
+) -> std::io::Result<Vec<u8>> {
+    let mut reader = tokio::io::BufReader::new(stderr);
+    let mut bytes = Vec::new();
+    let mut tail = Vec::new();
+    let mut selected = false;
+    let mut total = 0;
+    let input = format!("Input #{primary},");
     loop {
-        let read = stderr.read(&mut chunk).await?;
-        if read == 0 {
-            return Ok(tail);
+        bytes.clear();
+        if reader.read_until(b'\n', &mut bytes).await? == 0 { break; }
+        let line = String::from_utf8_lossy(&bytes);
+        if line.starts_with("Input #") { selected = line.starts_with(&input); }
+        if selected {
+            if let Some(duration) = duration_us(&line) { total = duration; }
         }
-        let discard = (tail.len() + read).saturating_sub(LIMIT);
-        tail.drain(..discard);
-        tail.extend_from_slice(&chunk[..read]);
+        if let Some(us) = line.trim().strip_prefix("out_time_us=").and_then(|s| s.parse().ok()) {
+            progress(us, total);
+        }
+        if let Some(log) = log { log(&line); }
+        tail.extend_from_slice(&bytes);
+        tail.drain(..tail.len().saturating_sub(8192));
     }
+    Ok(tail)
 }
 
 const MY_CANVAS_FILES_FOLDER_NAME: &str = "我的Canvas文件";
@@ -2048,6 +2092,7 @@ try {{
         teacher: Option<&Path>,
         subtitle_srt: Option<&str>,
         subtitle_embed: SubtitleEmbedMode,
+        report: &(dyn Fn(u64, u64) + Sync),
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<()> {
         use super::video_sync::StagingDirectory;
@@ -2066,7 +2111,7 @@ try {{
         let mut command = ffmpeg_command()
             .ok_or_else(|| AppError::VideoDownloadError("未检测到 ffmpeg，请安装后重试".into()))?;
         command.current_dir(&staging.0)
-            .args(["-nostdin", "-y", "-loglevel", "error", "-i"]).arg(&video);
+            .args(["-nostdin", "-y", "-nostats", "-progress", "pipe:2", "-i"]).arg(&video);
         if let Some(teacher) = teacher {
             command.arg("-i").arg(std::path::absolute(teacher)?);
         }
@@ -2111,7 +2156,7 @@ try {{
                 let _ = child.kill().await;
                 return Err(AppError::VideoSyncCancelled);
             }
-            result = async { tokio::try_join!(child.wait(), ffmpeg_stderr_tail(stderr)) } => result?,
+            result = async { tokio::try_join!(child.wait(), ffmpeg_stderr_tail(stderr, 0, report, None)) } => result?,
         };
         if !status.success() {
             let details = String::from_utf8_lossy(&stderr);
@@ -2131,48 +2176,59 @@ try {{
         Ok(())
     }
 
-    // return execute command, whether succeeded and exit code
+    pub(super) async fn compose_recording(
+        params: &VideoAggregateParams, mode: SubtitleEmbedMode,
+        report: &(dyn Fn(u64, u64) + Sync), cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
+        let mut command = ffmpeg_command()
+            .ok_or_else(|| AppError::VideoDownloadError("未检测到 ffmpeg，请安装后重试".into()))?;
+        let mut child = command.current_dir(&params.output_dir).args(build_video_aggregate_args(params, mode))
+            .stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true).spawn()?;
+        let stderr = child.stderr.take().ok_or(AppError::OpenStderrError)?;
+        let primary = usize::from(params.composition.screen_main);
+        let (status, details) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                let _ = child.kill().await;
+                return Err(AppError::VideoSyncCancelled);
+            }
+            result = async { tokio::try_join!(child.wait(), ffmpeg_stderr_tail(stderr, primary, report, None)) } => result?,
+        };
+        if !status.success() {
+            let details = String::from_utf8_lossy(&details);
+            if mode == SubtitleEmbedMode::Hard && (details.contains("No such filter") || details.contains("libass")) {
+                return Err(AppError::VideoDownloadError("ffmpeg 缺少硬字幕支持，请使用软字幕或安装含 libass 的版本".into()));
+            }
+            return Err(AppError::VideoDownloadError("双机位合成失败，请检查视频和 ffmpeg 编码支持".into()));
+        }
+        Ok(())
+    }
+
     pub async fn run_video_aggregate<R: Runtime>(
         window: Window<R>,
         params: &VideoAggregateParams,
+        report: &(dyn Fn(u64, u64) + Sync),
     ) -> Result<i32> {
         let mut command = ffmpeg_command()
             .ok_or_else(|| AppError::VideoDownloadError("未检测到 ffmpeg，请安装后重试".into()))?;
-        command.args(build_video_aggregate_args(params))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let _ = window.emit("ffmpeg://output", format!("{:?}\n", command.as_std()));
-        let mut command = command.spawn()?;
-
-        // catch stdout
-        let mut stdout = command.stdout.take().ok_or(AppError::OpenStdoutError)?;
-        let mut stderr = command.stderr.take().ok_or(AppError::OpenStderrError)?;
-
-        let window_cloned = window.clone();
-
-        tokio::spawn(async move {
-            let mut buffer = [0; 128];
-            while let Ok(bytes_read) = stdout.read(&mut buffer).await {
-                if bytes_read == 0 {
-                    break; // EOF
-                }
-                let output = String::from_utf8_lossy(&buffer[..bytes_read]);
-                let _ = window.emit("ffmpeg://output", output.to_string());
-            }
-        });
-
-        tokio::spawn(async move {
-            let mut buffer = [0; 128];
-            while let Ok(bytes_read) = stderr.read(&mut buffer).await {
-                if bytes_read == 0 {
-                    break; // EOF
-                }
-                let output = String::from_utf8_lossy(&buffer[..bytes_read]);
-                let _ = window_cloned.emit("ffmpeg://output", output.to_string());
-            }
-        });
-
-        let status = command.wait().await?;
+        let name = Path::new(&params.output_name);
+        let dir = Path::new(&params.output_dir);
+        if !dir.is_absolute() || name.file_name() != Some(name.as_os_str())
+            || !params.output_name.to_lowercase().ends_with(".mp4") || !params.composition.valid()
+        {
+            return Err(AppError::VideoDownloadError("请检查合成参数、输出目录与文件名".into()));
+        }
+        tokio::fs::create_dir_all(dir).await?;
+        if dir.join(name).exists() {
+            return Err(AppError::VideoDownloadError("同名文件已存在，请更换文件名".into()));
+        }
+        command.args(build_video_aggregate_args(params, SubtitleEmbedMode::None))
+            .stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
+        let mut child = command.spawn()?;
+        let stderr = child.stderr.take().ok_or(AppError::OpenStderrError)?;
+        let log = |line: &str| { let _ = window.emit("ffmpeg://output", line); };
+        let (status, _) = tokio::try_join!(child.wait(),
+            ffmpeg_stderr_tail(stderr, usize::from(params.composition.screen_main), report, Some(&log)))?;
         Ok(status.code().unwrap_or(1))
     }
 
@@ -2216,19 +2272,19 @@ mod ffmpeg_tests {
         let params = VideoAggregateParams {
             main_video_path: "教师.mp4".into(), sub_video_path: "屏幕.mp4".into(),
             output_dir: "课程 01".into(), output_name: "课堂.mp4".into(),
-            sub_video_alpha: 80, sub_video_size_percentage: 25,
+            composition: crate::model::VideoComposition { opacity: 80, ..Default::default() },
         };
-        let args = build_video_aggregate_args(&params);
+        let args = build_video_aggregate_args(&params, SubtitleEmbedMode::None);
         let args: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap()).collect();
         let filter = args[args.iter().position(|arg| *arg == "-filter_complex").unwrap() + 1];
-        assert!(filter.contains("scale=trunc(iw*0.25/2)*2:trunc(ih*0.25/2)*2"));
+        assert!(filter.contains("scale2ref=w=trunc(iw*0.25/2)*2:h=trunc(ow/mdar/2)*2"));
         assert!(filter.contains("format=rgba,colorchannelmixer=aa=0.8"));
         assert!(!filter.contains("alpha="));
-        assert_eq!(&args[..2], &["-nostdin", "-y"]);
+        assert_eq!(&args[..2], &["-nostdin", "-n"]);
         assert!(args.windows(2).any(|pair| pair == ["-pix_fmt", "yuv420p"]));
         assert!(args.windows(2).any(|pair| pair == ["-movflags", "+faststart"]));
         assert_eq!(Path::new(args.last().unwrap()), Path::new("课程 01").join("课堂.mp4"));
-        let opaque = build_video_aggregate_args(&VideoAggregateParams { sub_video_alpha: 100, ..params });
+        let opaque = build_video_aggregate_args(&VideoAggregateParams { composition: Default::default(), ..params }, SubtitleEmbedMode::None);
         assert!(!opaque.iter().any(|arg| arg.to_string_lossy().contains("colorchannelmixer")));
     }
 }

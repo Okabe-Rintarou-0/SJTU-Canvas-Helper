@@ -39,9 +39,8 @@ export async function saveRecordingMaterial(video: CanvasVideo, kind: "ppt" | "s
       } else {
         const availability = recordingMaterialAvailability(video, "ppt");
         if (availability === "legacy") throw new Error(videoMaterialMessages.legacy);
-        if (availability === "pending") throw new Error(videoMaterialMessages.pptPending);
         const ids = [...new Set([video, ...(video.alternatives ?? [])]
-          .filter((candidate) => candidate.source !== "legacy" && candidate.pptAvailable !== false)
+          .filter((candidate) => candidate.source !== "legacy")
           .map((candidate) => Number(candidate.videoId))
           .filter((id) => Number.isSafeInteger(id) && id > 0))];
         if (!ids.length) throw new Error("录像来源缺少可用于获取 PPT 的小节编号");
@@ -82,7 +81,7 @@ export async function resolveRecording(video: CanvasVideo): Promise<{ info: Vide
 export async function enqueueVideoExports(scopes: VideoSession[], options: VideoExportOptions, directory: string, course: DownloadCourse) {
   const batch = crypto.randomUUID();
   const folders = new Map<string, string>();
-  const kinds = (Object.entries({ video: options.video, ppt: options.ppt, subtitle: options.subtitle }) as ["video" | "ppt" | "subtitle", boolean][]).filter(([, enabled]) => enabled).map(([kind]) => kind);
+  const kinds = (Object.entries({ video: options.video || !!options.composition, ppt: options.ppt, subtitle: options.subtitle }) as ["video" | "ppt" | "subtitle", boolean][]).filter(([, enabled]) => enabled).map(([kind]) => kind);
   // Prepare all destinations before enqueueing any transfer.
   for (const kind of kinds) {
     const root = await downloadDirectory(kind, course, directory);
@@ -93,23 +92,31 @@ export async function enqueueVideoExports(scopes: VideoSession[], options: Video
   let count = 0;
   for (const scope of scopes) {
     const requests = scope.videos.map((video) => recordingRequest(video, `${video.courseBeginTime || video.videoName} ${video.videoId}`));
-    const add = (kind: "video" | "ppt" | "subtitle" | "reading", items: typeof requests, name: string) => {
-      const folder = folders.get(`${scope.id}:${kind === "reading" ? "subtitle" : kind}`)!;
-      const labels = { video: "视频", ppt: "PPT 切片 PDF", subtitle: "字幕 SRT", reading: "整堂课字幕文本" };
+    const bundle = options.subtitle && options.transcribeMissing;
+    const add = (kind: "video" | "composite" | "ppt" | "subtitle" | "reading", items: typeof requests, name: string) => {
+      const folder = folders.get(`${scope.id}:${kind === "reading" ? "subtitle" : kind === "composite" ? "video" : kind}`)!;
+      const isVideo = kind === "video" || kind === "composite";
+      const labels = { composite: "合成机位", video: options.composition ? "原机位与合成机位" : "视频", ppt: "PPT 切片 PDF", subtitle: bundle ? "字幕与转录文本" : "字幕 SRT", reading: "整堂课字幕文本" };
       count++;
       taskManager.enqueue({
         id: `${batch}:${scope.id}:${kind}:${count}`, name: `${name} · ${labels[kind]}`,
-        source: "video", kind: kind === "video" ? "video" : kind === "ppt" ? "ppt" : "subtitle",
-        context: course.name, outputDirectory: folder, stage: "准备资料", locks: [`video-export:${folder}:${kind}`],
+        source: "video", kind: isVideo ? "video" : kind === "ppt" ? "ppt" : "subtitle",
+        context: course.name, outputDirectory: folder, stage: "准备资料", locks: [`video-export:${folder}:${kind === "composite" ? "video" : kind}`, ...(isVideo && options.composition ? ["ffmpeg"] : [])],
         run: async ({ update, setOpen }) => {
           update({ stage: `正在导出${labels[kind]}` });
-          const onProgress = new Channel<{ processed: number; total: number; stage: string }>();
-          onProgress.onmessage = (progress) => update({ stage: progress.stage, progress: progress.total > 0 && progress.stage !== "正在合并 PDF" ? Math.min(100, Math.floor(progress.processed / progress.total * 100)) : undefined });
+          const onProgress = new Channel<{ processed: number; total: number; stage: string; fraction?: number }>();
+          let progress: number | undefined;
+          onProgress.onmessage = ({ stage, fraction, processed, total }) => {
+            const ratio = fraction ?? (total > 0 ? processed / total : undefined);
+            if (ratio !== undefined) progress = Math.max(progress ?? 0, Math.min(99, Math.floor(ratio * 100)));
+            update({ stage, progress: stage === "正在合并 PDF" ? undefined : progress });
+          };
           const result = await invoke<{ paths: string[]; warnings: string[]; notes?: string[] }>("export_video_materials", {
-            requests: items, kind, directory: folder, name, onProgress, allTracks: options.tracks === "all",
+            requests: items, kind: bundle && kind === "subtitle" ? "subtitleWithTranscript" : kind, directory: folder, name, onProgress, allTracks: options.tracks === "all",
+            ...(isVideo && options.composition ? { composition: options.composition } : {}),
             ...(kind === "video" && Array.isArray(options.tracks) ? { trackNumbers: options.tracks } : {}),
             ...(kind === "video" && options.dubSilentTracks ? { dubSilentTracks: true } : {}),
-            ...(kind === "video" && options.subtitleEmbed ? { subtitleEmbed: options.subtitleEmbed } : {}),
+            ...(isVideo && options.subtitleEmbed ? { subtitleEmbed: options.subtitleEmbed } : {}),
           });
           notifyVideoSync();
           if (result.paths.length) setOpen(() => invoke("open_local_path", { path: result.paths.length === 1 ? result.paths[0] : folder }));
@@ -126,11 +133,12 @@ export async function enqueueVideoExports(scopes: VideoSession[], options: Video
     };
     for (const request of requests) {
       if (options.video) add("video", [request], request.title);
-      if (options.subtitle) add("subtitle", [request], request.title);
+      else if (options.composition) add("composite", [request], request.title);
+      if (options.subtitle && !bundle) add("subtitle", [request], request.title);
       if (options.ppt && !options.pptPerSession) add("ppt", [request], request.title);
     }
     if (options.ppt && options.pptPerSession) add("ppt", requests, scope.title);
-    if (options.subtitle) add("reading", requests, scope.title);
+    if (options.subtitle) add(bundle ? "subtitle" : "reading", requests, scope.title);
   }
   return count;
 }

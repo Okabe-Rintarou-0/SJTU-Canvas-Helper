@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import type { VideoSession } from "./video_library";
+import { useEffect, useRef, useState } from "react";
+import { recordingKey, type VideoSession } from "./video_library";
 import { resolveRecording } from "./video_library_tasks";
 
 export function withTimeout<T>(promise: Promise<T>, timeout = 30_000): Promise<T> {
@@ -9,30 +9,58 @@ export function withTimeout<T>(promise: Promise<T>, timeout = 30_000): Promise<T
   });
 }
 
+type Probe = {
+  scopes: VideoSession[]; count: number; failed: number; total: number; checked: number;
+  loading: boolean; sampled: boolean; error?: string;
+};
+
 export function useVideoTrackAvailability(scopes?: VideoSession[]) {
-  const [probe, setProbe] = useState<{ scopes: VideoSession[]; attempt: number; count: number; failed: number }>();
-  const [attempt, setAttempt] = useState(0);
+  const [probe, setProbe] = useState<Probe>();
+  const [scan, setScan] = useState(0);
+  // Only keep counts while this dialog is open. Never cache signed playback URLs.
+  const counts = useRef(new Map<string, number>());
   useEffect(() => {
-    if (!scopes) return;
+    if (!scopes) { counts.current.clear(); setProbe(undefined); return; }
     let cancelled = false;
-    const recordings = scopes.flatMap((scope) => scope.videos)
-      .filter((video) => video.playable || video.alternatives?.some((candidate) => candidate.playable));
+    const all = scopes.flatMap(scope => scope.videos)
+      .filter(video => video.playable || video.alternatives?.some(candidate => candidate.playable));
+    const sampled = all.length > 3;
+    const items = sampled ? [all[0], all[Math.floor(all.length / 2)], all[all.length - 1]] : all;
     const load = async () => {
-      let count = 0;
-      let failed = 0;
-      for (let index = 0; index < recordings.length && !cancelled; index += 4) {
-        const results = await Promise.allSettled(recordings.slice(index, index + 4).map((video) => withTimeout(resolveRecording(video))));
-        for (const result of results) {
-          if (result.status === "fulfilled") count = Math.max(count, result.value.info.videoPlayResponseVoList.length);
-          else failed++;
+      let count = 0, failed = 0, checked = 0;
+      let error: string | undefined;
+      const report = (loading: boolean) => {
+        if (!cancelled) setProbe({ scopes, loading, checked, failed, error, count, sampled, total: all.length });
+      };
+      report(true);
+      for (const video of items) {
+        if (cancelled) return;
+        const key = recordingKey(video);
+        try {
+          let size = counts.current.get(key);
+          if (size === undefined) {
+            const result = await withTimeout(resolveRecording(video), 45_000);
+            if (cancelled) return;
+            size = Math.min(100, result.info.videoPlayResponseVoList.length);
+            counts.current.set(key, size);
+          }
+          count = Math.max(count, size);
+        } catch (reason) {
+          failed++;
+          error = reason instanceof Error ? reason.message : String(reason);
         }
+        checked++;
+        if (error?.includes("频繁")) break;
       }
-      if (!cancelled) setProbe({ scopes, attempt, count: Math.min(100, count), failed });
+      report(false);
     };
     void load();
     return () => { cancelled = true; };
-  }, [scopes, attempt]);
+  }, [scopes, scan]);
 
-  const availability = probe?.scopes === scopes && probe?.attempt === attempt ? probe : undefined;
-  return { availability, retry: () => setAttempt((value) => value + 1) };
+  const availability = probe?.scopes === scopes ? probe : undefined;
+  return {
+    availability,
+    retry: () => setScan(value => value + 1),
+  };
 }
