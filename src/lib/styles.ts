@@ -3,6 +3,7 @@ export const surfaceCardSx = {
   border: 0,
   borderRadius: 0,
   boxShadow: "none",
+  overflow: "visible",
   "& > .MuiCardContent-root, & > .MuiCardContent-root:last-child": { p: 0 },
 };
 

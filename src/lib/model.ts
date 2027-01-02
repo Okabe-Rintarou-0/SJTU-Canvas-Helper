@@ -706,9 +706,11 @@ export interface AnnualCourseStatistic {
     totalPointsPossible: number;
     totalScore: number;
     submitTimeList: string[];
+    deadlineDeltas?: number[];
 }
 
 export interface AnnualReport {
+    availableYears?: number[];
     year: number;
     activeDayCount: number;
     firstSubmitAt?: Option<string>;

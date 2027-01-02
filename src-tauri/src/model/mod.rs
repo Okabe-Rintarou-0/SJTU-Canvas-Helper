@@ -1379,12 +1379,16 @@ pub struct AnnualCourseStatistic {
     pub total_points_possible: f64,
     pub total_score: f64,
     pub submit_time_list: Vec<String>,
+    #[serde(default)]
+    pub deadline_deltas: Vec<i64>,
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnnualReport {
     pub year: i32,
+    #[serde(default)]
+    pub available_years: Vec<i32>,
     pub active_day_count: i32,
     pub first_submit_at: Option<String>,
     pub last_submit_at: Option<String>,
