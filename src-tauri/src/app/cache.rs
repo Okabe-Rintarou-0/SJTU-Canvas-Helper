@@ -23,6 +23,7 @@ type FileTextEntry = (Instant, Arc<tokio::sync::OnceCell<Arc<ExtractedFile>>>);
 
 #[derive(Debug, Default)]
 pub struct Cache {
+    generation: std::sync::atomic::AtomicU64,
     inner: Mutex<HashMap<String, String>>,
     file_texts: Mutex<HashMap<String, FileTextEntry>>,
 }
@@ -120,14 +121,30 @@ impl Cache {
         )
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    // Reject a late response if a submission or a context change invalidated it.
+    pub fn set_recent_if_current<V: Serialize>(&self, generation: u64, key: &str, value: V) -> Result<()> {
+        let mut cache = self.inner.lock().map_err(|_| AppError::MutexError)?;
+        if generation == self.generation() {
+            let entry = TimedEntry { fetched_at: chrono::Utc::now().timestamp(), value };
+            cache.insert(key.into(), serde_json::to_string(&entry)?);
+        }
+        Ok(())
+    }
+
     pub fn remove_matching(&self, should_remove: impl Fn(&str) -> bool) -> Result<()> {
         let mut cache = self.inner.lock().map_err(|_| AppError::MutexError)?;
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::Release);
         cache.retain(|key, _| !should_remove(key));
         Ok(())
     }
 
     pub fn clear(&self) -> Result<()> {
         let mut cache = self.inner.lock().map_err(|_| AppError::MutexError)?;
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::Release);
         cache.clear();
         self.file_texts
             .lock()
@@ -270,4 +287,18 @@ mod tests {
         assert!(result.is_err());
         Ok(())
     }
+}
+
+#[test]
+fn stale_reads_cannot_repopulate_an_invalidated_calendar() {
+    let cache = Cache::default();
+    let first = cache.generation();
+    cache.remove_matching(|_| true).unwrap();
+    let second = cache.generation();
+    cache.set_recent_if_current(second, "event", 2).unwrap();
+    cache.set_recent_if_current(first, "event", 1).unwrap();
+    assert_eq!(cache.get_recent::<i32>("event", 60).unwrap(), Some(2));
+    cache.clear().unwrap();
+    cache.set_recent_if_current(second, "event", 2).unwrap();
+    assert!(cache.get_recent::<i32>("event", 60).unwrap().is_none());
 }

@@ -10,6 +10,7 @@ pub mod annual;
 pub mod basic;
 pub mod campus_schedule;
 mod common;
+mod canvas_http;
 mod canvas_session;
 pub mod constants;
 mod debug;
@@ -23,6 +24,7 @@ mod transcription;
 pub mod subtitle_proofread;
 
 pub struct Client {
+    canvas_http: canvas_http::CanvasHttp,
     cli: reqwest::Client,
     jar: Arc<Jar>,
     base_url: RwLock<String>,

@@ -1,7 +1,6 @@
 use super::{constants::BASE_URL, file_parser, llm, Client};
 use futures::{StreamExt, TryStreamExt};
 use reqwest::{cookie, multipart};
-use serde::de::DeserializeOwned;
 use std::{cmp::min, collections::{HashMap, HashSet}, fs, io::Write, ops::Deref, path::Path, sync::Arc};
 use tokio::{sync::RwLock, task::JoinSet};
 
@@ -17,8 +16,26 @@ use crate::{
     utils::{self, file::get_file_name},
 };
 
+pub(crate) struct SubmissionTarget {
+    pub(crate) course_id: i64,
+    url: String,
+    assignment_id: i64,
+    token: String,
+}
+
 pub(crate) const PREVIEW_FILE_LIMIT_MB: usize = 64;
 pub(crate) const PREVIEW_FILE_LIMIT: usize = PREVIEW_FILE_LIMIT_MB * 1024 * 1024;
+
+fn check_download_size(file: &File, received: u64) -> Result<()> {
+    // External module links use zero when the size is unknown.
+    if file.size != 0 && received != file.size {
+        return Err(AppError::FileDownload(format!(
+            "收到的文件大小与 Canvas 记录不符（应为 {} 字节，收到 {received} 字节），请刷新文件列表后重试",
+            file.size
+        )));
+    }
+    Ok(())
+}
 
 // Apis here are for canvas
 impl Client {
@@ -53,6 +70,7 @@ impl Client {
         .unwrap();
         let file_parser = file_parser::new_generic_file_reader();
         Self {
+            canvas_http: super::canvas_http::CanvasHttp::new(true),
             cli,
             jar,
             base_url,
@@ -101,6 +119,7 @@ impl Client {
         let llm_cli = llm::chat::LlmRuntime::new(llm_config).unwrap();
         let file_parser = file_parser::new_generic_file_reader();
         Self {
+            canvas_http: super::canvas_http::CanvasHttp::new(false),
             cli,
             jar,
             base_url,
@@ -162,10 +181,7 @@ impl Client {
             student_id,
             comment_id
         );
-        self.cli
-            .delete(url)
-            .header("Authorization", format!("Bearer {token}"))
-            .send()
+        self.canvas_write(self.canvas_http.client.delete(url).bearer_auth(token))
             .await?
             .error_for_status()?;
         Ok(())
@@ -293,10 +309,7 @@ impl Client {
             assignment_id,
             override_id
         );
-        self.cli
-            .delete(url)
-            .header("Authorization", format!("Bearer {token}"))
-            .send()
+        self.canvas_write(self.canvas_http.client.delete(url).bearer_auth(token))
             .await?
             .error_for_status()?;
         Ok(())
@@ -339,31 +352,46 @@ impl Client {
     }
 
     async fn fetch_file_response(&self, file_url: &str, token: &str) -> Result<reqwest::Response> {
-        let base_url = self.base_url.read().await.trim_end_matches('/').to_owned();
-        let base = reqwest::Url::parse(&base_url).ok();
-        let resolved = match &base {
-            Some(base) => base.join(file_url).ok(),
-            None => reqwest::Url::parse(file_url).ok(),
+        if file_url.trim().is_empty() {
+            return Err(AppError::FileDownload("Canvas 未提供下载链接".into()));
+        }
+        let base = reqwest::Url::parse(&self.base_url.read().await)
+            .map_err(|_| AppError::FileDownload("站点地址无效".into()))?;
+        let mut url = base.join(file_url).map_err(|_| AppError::FileDownload("下载链接无效".into()))?;
+        let mut auth = (!token.is_empty()).then_some(token);
+        let mut redirects = HashSet::new();
+        let response = loop {
+            if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some()
+                || redirects.len() >= 10 || !redirects.insert(url.clone()) {
+                return Err(AppError::FileDownload("下载链接或跳转无效".into()));
+            }
+            if url.origin() != base.origin() { auth = None; }
+            let response = self.canvas_get(url.as_str(), auth).await?.error_for_status()?;
+            if !matches!(response.status().as_u16(), 301..=303 | 307 | 308) {
+                break response;
+            }
+            let next = response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok())
+                .and_then(|location| url.join(location).ok())
+                .ok_or_else(|| AppError::FileDownload("下载跳转地址无效".into()))?;
+            if url.scheme() == "https" && next.scheme() != "https" {
+                return Err(AppError::FileDownload("下载跳转未使用 HTTPS".into()));
+            }
+            url = next;
         };
-        let same_origin = match (&base, &resolved) {
-            (Some(base), Some(url)) => url.origin() == base.origin(),
-            _ => false,
-        };
-        let target_url = resolved
-            .as_ref()
-            .map(reqwest::Url::as_str)
-            .unwrap_or(file_url);
-        let response = if same_origin && !token.is_empty() {
-            self.get_request_with_token(target_url, None::<&str>, token).await?
-        } else {
-            self.get_request(target_url, None::<&str>).await?
-        };
-        Ok(response.error_for_status()?)
+        // A full-file GET must not publish a partial or no-content response.
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(AppError::FileDownload(format!(
+                "未收到完整文件（HTTP {}），请刷新后重试", response.status().as_u16()
+            )));
+        }
+        Ok(response)
     }
 
     pub async fn download_file_bytes(&self, file: &File, token: &str) -> Result<Vec<u8>> {
         let response = self.fetch_file_response(&file.url, token).await?;
-        Ok(response.bytes().await?.to_vec())
+        let bytes = response.bytes().await?;
+        check_download_size(file, bytes.len() as u64)?;
+        Ok(bytes.to_vec())
     }
 
     pub async fn download_file_to_path<F: Fn(ProgressPayload) + Send>(
@@ -409,6 +437,7 @@ impl Client {
                 }
                 output.write_all(&chunk)?;
             }
+            check_download_size(file, payload.processed)?;
             output.flush()?;
             drop(output);
             fs::rename(&temp_path, target_path)?;
@@ -435,31 +464,6 @@ impl Client {
         let path = Path::new(save_path).join(crate::utils::download::safe_name(&file.display_name));
         self.download_file_to_path(file, token, &path, progress_handler)
             .await
-    }
-
-    pub async fn list_items<T: DeserializeOwned>(&self, url: &str, token: &str) -> Result<Vec<T>> {
-        let mut all_items = Vec::new();
-        for page in 1_u64.. {
-            let query = [("page", page.to_string()), ("per_page", "100".to_owned())];
-            let response = self.get_request_with_token(url, Some(&query), token).await?;
-            let links = response.headers().get_all(reqwest::header::LINK);
-            let has_link_header = links.iter().next().is_some();
-            let has_next_page = links.iter().filter_map(|value| value.to_str().ok()).any(|value| {
-                value.split('<').filter_map(|link| link.split_once('>')).any(|(_, params)| {
-                    params.split(';').filter_map(|param| param.trim().split_once('=')).any(|(name, value)| {
-                        name.eq_ignore_ascii_case("rel") && value.trim().trim_end_matches(',').trim().trim_matches('"')
-                            .split_ascii_whitespace().any(|rel| rel.eq_ignore_ascii_case("next"))
-                    })
-                })
-            });
-            let items: Vec<T> = self.parse_response_json(response).await?;
-            let empty = items.is_empty();
-            all_items.extend(items);
-            if (has_link_header && !has_next_page) || (!has_link_header && empty) {
-                break;
-            }
-        }
-        Ok(all_items)
     }
 
     pub async fn list_discussion_topics(
@@ -511,17 +515,7 @@ impl Client {
         if !sample_only && file.size > PREVIEW_FILE_LIMIT as u64 {
             return Err(AppError::PreviewFileTooLarge(PREVIEW_FILE_LIMIT_MB));
         }
-        let base = reqwest::Url::parse(&base_url)
-            .map_err(|error| AppError::FilePreview(error.to_string()))?;
-        let url = base
-            .join(&file.url)
-            .map_err(|error| AppError::FilePreview(error.to_string()))?;
-
-        let mut request = self.cli.get(url.clone());
-        if url.origin() == base.origin() {
-            request = request.bearer_auth(token);
-        }
-        let mut response = self.execute_request(request.build()?).await?.error_for_status()?;
+        let mut response = self.fetch_file_response(&file.url, token).await?;
         if sample_only {
             // Stop reading after the prefix, even when the server cannot serve ranges.
             const SAMPLE_BYTES: usize = 8192;
@@ -545,6 +539,7 @@ impl Client {
             }
             bytes.extend_from_slice(&chunk);
         }
+        check_download_size(&file, bytes.len() as u64)?;
         Ok(bytes)
     }
 
@@ -749,13 +744,19 @@ impl Client {
         let mut submissions = HashMap::new();
         let mut missing = Vec::new();
         while let Some((course_id, ids, result)) = requests.next().await {
-            if let Ok(items) = result {
-                submissions.extend(
+            match result {
+                Ok(items) => submissions.extend(
                     items
                         .into_iter()
                         .filter(|item| ids.contains(&item.assignment_id))
                         .map(|item| ((course_id, item.assignment_id), item)),
-                );
+                ),
+                // Only fall back when Canvas specifically rejects the batch.
+                // A throttle, outage or login error must not fan out per assignment.
+                Err(AppError::Network(error)) if matches!(
+                    error.status().map(|status| status.as_u16()), Some(400 | 403 | 404 | 422)
+                ) => {}
+                Err(_) => continue,
             }
             missing.extend(
                 ids.into_iter()
@@ -905,78 +906,23 @@ impl Client {
         self.get_json_with_token(&url, None::<&str>, token).await
     }
 
-    async fn get_user_submissions_url(&self, course_id: i64, student_ids: &[i64]) -> String {
-        let mut url = format!(
-            "{}/api/v1/courses/{}/students/submissions?grouped=true&per_page=50",
-            self.base_url.read().await,
-            course_id
-        );
-        for student_id in student_ids {
-            url += &format!("&student_ids[]={student_id}");
-        }
-        url
-    }
-
-    async fn list_user_submissions_inner(
-        &self,
-        course_id: i64,
-        partition_id: usize,
-        student_ids: &[i64],
-        token: &str,
-    ) -> Result<(usize, Vec<UserSubmissions>)> {
-        let url = self.get_user_submissions_url(course_id, student_ids).await;
-        let user_submissions = self.get_json_with_token(&url, None::<&str>, token).await?;
-        Ok((partition_id, user_submissions))
-    }
-
     pub async fn list_user_submissions(
-        self: Arc<Self>,
+        &self,
         course_id: i64,
         student_ids: &[i64],
         token: &str,
     ) -> Result<Vec<UserSubmissions>> {
-        const STUDENT_PER_PARITION: usize = 50;
-        let num_students = student_ids.len();
-        let num_partitions = if num_students.is_multiple_of(STUDENT_PER_PARITION) {
-            num_students / STUDENT_PER_PARITION
-        } else {
-            num_students / STUDENT_PER_PARITION + 1
-        };
-
-        let mut tasks = JoinSet::new();
-        let mut results = Vec::with_capacity(num_partitions);
-        for i in 0..num_partitions {
-            results.push(vec![]);
-            let start = i * STUDENT_PER_PARITION;
-            let end = if i == num_partitions - 1 {
-                num_students
-            } else {
-                (i + 1) * STUDENT_PER_PARITION
-            };
-
-            let sub_student_ids = student_ids[start..end].to_vec();
-            let cloned_token = token.to_owned();
-            let cloned_self = self.clone();
-            tasks.spawn(async move {
-                cloned_self
-                    .list_user_submissions_inner(course_id, i, &sub_student_ids, &cloned_token)
-                    .await
-            });
-        }
-
-        while let Some(res) = tasks.join_next().await {
-            let res = res??;
-            let partition_id = res.0;
-            let partitioned_user_submissions = res.1;
-            results[partition_id] = partitioned_user_submissions;
-        }
-
-        let mut user_submissions = vec![];
-        for partitioned_user_submissions in results {
-            user_submissions.extend(partitioned_user_submissions);
-        }
-
-        Ok(user_submissions)
+        let base = format!("{}/api/v1/courses/{course_id}/students/submissions?grouped=true", self.base_url.read().await);
+        let urls: Vec<_> = student_ids.chunks(50)
+            .map(|ids| {
+                let mut url = base.clone();
+                for id in ids { url += &format!("&student_ids[]={id}"); }
+                url
+            }).collect();
+        let batches: Vec<Vec<UserSubmissions>> = futures::stream::iter(urls)
+            .map(|url: String| async move { self.list_pages(&url, token, 50, false).await })
+            .buffered(3).try_collect().await?;
+        Ok(batches.into_iter().flatten().collect())
     }
 
     pub async fn get_me(&self, token: &str) -> Result<User> {
@@ -1010,7 +956,7 @@ impl Client {
     ) -> Result<File> {
         let upload_params = &params.upload_params;
         let file_fs = fs::read(file_path)?;
-        let file = multipart::Part::bytes(file_fs).file_name("filename.filetype");
+        let file = multipart::Part::bytes(file_fs).file_name(get_file_name(file_path));
         let form = reqwest::multipart::Form::new()
             .text("x-amz-credential", upload_params.x_amz_credential.clone())
             .text("x-amz-algorithm", upload_params.x_amz_algorithm.clone())
@@ -1027,33 +973,49 @@ impl Client {
             .text("content-type", upload_params.content_type.clone())
             .part("file", file);
 
-        let resp = self
-            .cli
-            .post(&params.upload_url)
-            .multipart(form)
-            .send()
-            .await?
-            .error_for_status()?;
-
-        let bytes = resp.bytes().await?;
-        let file = utils::json::parse_json(&bytes)?;
+        // The storage provider receives a signed form, never the browser's
+        // cookies or the Canvas bearer. Follow only a GET confirmation.
+        let client = &self.canvas_http.client;
+        let mut resp = client.post(&params.upload_url).multipart(form).send().await?;
+        for _ in 0..5 {
+            if !matches!(resp.status().as_u16(), 301..=303) {
+                break;
+            }
+            let next = resp.headers().get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|location| resp.url().join(location).ok())
+                .filter(|url| url.username().is_empty() && url.password().is_none()
+                    && (url.scheme() == "https" || (url.scheme() == "http" && resp.url().scheme() == "http")))
+                .ok_or(AppError::Canvas("上传确认地址无效"))?;
+            resp = client.get(next).send().await?;
+        }
+        if resp.status().is_redirection() {
+            return Err(AppError::Canvas("未能确认文件上传结果，请核对后重试"));
+        }
+        let file: File = self.parse_response_json(resp).await?;
+        if file.id <= 0 {
+            return Err(AppError::Canvas("上传结果缺少文件编号"));
+        }
         Ok(file)
+    }
+
+    pub(crate) async fn submission_target(&self, course_id: i64, assignment_id: i64, token: String) -> SubmissionTarget {
+        let base = self.base_url.read().await;
+        SubmissionTarget {
+            course_id,
+            url: format!("{base}/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions"),
+            assignment_id,
+            token,
+        }
     }
 
     async fn prepare_upload_submission_file(
         &self,
-        course_id: i64,
-        assignment_id: i64,
+        target: &SubmissionTarget,
         file_path: &str,
         file_name: &str,
-        token: &str,
     ) -> Result<SubmissionUploadSuccessResponse> {
-        let url = format!(
-            "{}/api/v1/courses/{}/assignments/{}/submissions/self/files",
-            self.base_url.read().await,
-            course_id,
-            assignment_id,
-        );
+        let url = format!("{}/self/files", target.url);
         let metadata = fs::metadata(file_path)?;
         if !metadata.is_file() {
             let error_message = format!("{file_path} is not a valid file!");
@@ -1062,8 +1024,9 @@ impl Client {
 
         let form = [("name", file_name), ("size", &metadata.len().to_string())];
         let resp = self
-            .post_form_with_token(&url, None::<&str>, &form, token)
-            .await?;
+            .post_form_with_token(&url, None::<&str>, &form, &target.token)
+            .await?
+            .error_for_status()?;
         let bytes = resp.bytes().await?;
         let result = match utils::json::parse_json::<SubmissionUploadResult>(&bytes)? {
             SubmissionUploadResult::Success(success_response) => success_response,
@@ -1076,27 +1039,19 @@ impl Client {
 
     pub async fn submit_assignment(
         &self,
-        course_id: i64,
-        assignment_id: i64,
+        target: &SubmissionTarget,
         file_paths: &[String],
         comment: Option<&str>,
-        token: &str,
     ) -> Result<()> {
         let mut file_ids = vec![];
         for file_path in file_paths {
             let file_name = &get_file_name(file_path);
             let file = self
-                .upload_submission_file(course_id, assignment_id, file_path, file_name, token)
+                .upload_submission_file(target, file_path, file_name)
                 .await?;
             file_ids.push(file.id);
         }
 
-        let url = format!(
-            "{}/api/v1/courses/{}/assignments/{}/submissions",
-            self.base_url.read().await,
-            course_id,
-            assignment_id,
-        );
         let mut form = vec![("submission[submission_type]", "online_upload".to_owned())];
         for file_id in file_ids {
             form.push(("submission[file_ids][]", file_id.to_string()));
@@ -1104,23 +1059,45 @@ impl Client {
         if let Some(comment) = comment {
             form.push(("comment[text_comment]", comment.to_owned()));
         }
-        self.post_form_with_token(&url, None::<&str>, &form, token)
-            .await?;
+        // A successful upload only stages the files. A locked assignment can
+        // even redirect this final POST to an HTML page with HTTP 200.
+        #[derive(serde::Deserialize)]
+        struct Receipt {
+            assignment_id: i64,
+            workflow_state: crate::model::WorkflowState,
+            submitted_at: Option<String>,
+        }
+        use crate::model::WorkflowState::{Graded, PendingReview, Submitted};
+
+        let unconfirmed = || AppError::SubmissionUpload(
+            "未能确认提交结果，请先在 Canvas 中核对提交记录。".into(),
+        );
+        let response = self.post_form_with_token(&target.url, None::<&str>, &form, &target.token)
+            .await.map_err(|_| unconfirmed())?;
+        if !response.status().is_success() {
+            return Err(AppError::SubmissionUpload(format!(
+                "Canvas 返回 HTTP {}，请先核对提交记录。", response.status().as_u16()
+            )));
+        }
+        let receipt: Receipt = self.parse_response_json(response).await.map_err(|_| unconfirmed())?;
+        let submitted = matches!(receipt.workflow_state, Submitted | PendingReview)
+            || (receipt.workflow_state == Graded && receipt.submitted_at.is_some_and(|date| !date.trim().is_empty()));
+        if receipt.assignment_id != target.assignment_id || !submitted {
+            return Err(unconfirmed());
+        }
         Ok(())
     }
 
     // Reference: https://canvas.instructure.com/doc/api/file.file_uploads.html
     pub async fn upload_submission_file(
         &self,
-        course_id: i64,
-        assignment_id: i64,
+        target: &SubmissionTarget,
         file_path: &str,
         file_name: &str,
-        token: &str,
     ) -> Result<File> {
         // Step 1: Telling Canvas about the file upload and getting a token
         let params = self
-            .prepare_upload_submission_file(course_id, assignment_id, file_path, file_name, token)
+            .prepare_upload_submission_file(target, file_path, file_name)
             .await?;
         // Step 2: Upload the file data to the URL given in the previous response
         let file = self.upload_submission_file_with(&params, file_path).await?;
@@ -1282,6 +1259,55 @@ mod mock_tests {
     }
 
 
+
+    #[tokio::test]
+    async fn absent_download_links_do_not_resolve_to_the_canvas_homepage() {
+        let server = MockServer::start();
+        let home = server.mock(|when, then| {
+            when.method(GET).path("/");
+            then.status(200).body("homepage");
+        });
+        let client = create_test_client(&server.base_url());
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("answer.pdf");
+        std::fs::write(&path, "original").unwrap();
+        for url in ["", "  "] {
+            let file = File { url: url.into(), ..Default::default() };
+            assert!(client.download_file_bytes(&file, "token").await.is_err());
+            assert!(client.download_file_to_path(&file, "token", &path, |_| {}).await.is_err());
+        }
+        home.assert_hits(0);
+        assert_eq!(std::fs::read(path).unwrap(), b"original");
+    }
+
+    #[tokio::test]
+    async fn incomplete_downloads_never_replace_a_file_or_provide_bytes_for_upload() {
+        let server = MockServer::start();
+        let client = create_test_client(&server.base_url());
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("讲义.pdf");
+        std::fs::write(&path, b"original").unwrap();
+        let file = File { url: "/slides".into(), size: 6, ..Default::default() };
+        for (status, body) in [(204, ""), (206, "abcdef"), (200, "ab"), (200, "too long")] {
+            let mut response = server.mock(|when, then| {
+                when.method(GET).path("/slides");
+                then.status(status).body(body);
+            });
+            let result = client.download_file_to_path(&file, "token", &path, |_| {}).await;
+            assert_eq!(std::fs::read(&path).unwrap(), b"original", "HTTP {status}");
+            assert!(result.is_err());
+            assert!(client.download_file_bytes(&file, "token").await.is_err());
+            assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+            response.delete();
+        }
+        server.mock(|when, then| {
+            when.method(GET).path("/slides");
+            then.status(200).body("abcdef");
+        });
+        client.download_file_to_path(&file, "token", &path, |_| {}).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"abcdef");
+        assert_eq!(client.download_file_bytes(&file, "token").await.unwrap(), b"abcdef");
+    }
 
     #[tokio::test]
     async fn canvas_pagination_stops_when_link_has_no_next_relation() {
@@ -1469,6 +1495,29 @@ mod mock_tests {
         assert_eq!(events, vec![assignment(1, None, Some(past))]);
         first.assert();
         last.assert();
+    }
+
+    #[tokio::test]
+    async fn throttled_calendar_batch_does_not_trigger_individual_requests() {
+        use crate::model::{Assignment, CalendarEvent};
+        let server = MockServer::start();
+        let batch = server.mock(|when, then| {
+            when.path("/api/v1/courses/37/students/submissions");
+            then.status(429).header("Retry-After", "0");
+        });
+        let individual = server.mock(|when, then| {
+            when.path_contains("/assignments/");
+            then.status(429);
+        });
+        let mut events = [CalendarEvent {
+            context_code: "course_37".into(),
+            assignment: Assignment { id: 1, course_id: 37, published: true, ..Default::default() },
+            ..Default::default()
+        }];
+        let client = create_test_client(&server.base_url());
+        assert!(!client.refresh_calendar_submissions("test-token", &mut events, &[37]).await);
+        batch.assert_hits(3);
+        individual.assert_hits(0);
     }
 
     #[tokio::test]
@@ -1994,6 +2043,68 @@ mod mock_tests {
             assert!(course.syllabus_body.is_empty());
             mock.assert();
         }
+    }
+
+    #[tokio::test]
+    async fn submit_assignment_requires_confirmation_after_file_upload() {
+        let server = MockServer::start();
+        let client = create_test_client(&server.base_url());
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("answer.txt");
+        std::fs::write(&path, "answer").unwrap();
+        let paths = [path.to_string_lossy().into_owned()];
+        let endpoint = "/api/v1/courses/7/assignments/8/submissions";
+        let target = client.submission_target(7, 8, "token".into()).await;
+        let other = MockServer::start();
+        let unexpected = other.mock(|_, then| { then.status(401); });
+        client.set_base_url(other.base_url()).await;
+        server.mock(|when, then| {
+            when.method(POST).path(format!("{endpoint}/self/files")).header("authorization", "Bearer token");
+            then.json_body(json!({ "upload_url": server.url("/upload") }));
+        });
+        let upload = server.mock(|when, then| {
+            when.method(POST).path("/upload");
+            then.status(303).header("Location", "/confirm");
+        });
+        server.mock(|when, then| {
+            when.method(GET).path("/confirm");
+            then.status(201).json_body_obj(&File { id: 42, ..Default::default() });
+        });
+        server.mock(|when, then| {
+            when.method(GET).path("/locked");
+            then.status(200).body("<html>Assignment locked</html>");
+        });
+
+        let date = Some("2026-12-01T01:00:00Z");
+        let cases = [
+            (201, 8, "submitted", date, true),
+            (201, 8, "pending_review", date, true),
+            (200, 8, "graded", date, true),
+            (200, 8, "graded", None, false),
+            (422, 8, "submitted", date, false),
+            (302, 8, "submitted", date, false),
+            (200, 9, "submitted", date, false),
+            (200, 8, "unsubmitted", None, false),
+        ];
+        for (status, assignment, state, submitted_at, accepted) in cases {
+            let mut submit = server.mock(|when, then| {
+                when.method(POST).path(endpoint).header("authorization", "Bearer token")
+                    .body_contains("submission%5Bfile_ids%5D%5B%5D=42");
+                if status == 302 {
+                    then.status(status).header("Location", server.url("/locked"));
+                } else {
+                    then.status(status).json_body(json!({
+                        "assignment_id": assignment, "workflow_state": state, "submitted_at": submitted_at
+                    }));
+                }
+            });
+            let result = client.submit_assignment(&target, &paths, None).await;
+            submit.assert_hits(1);
+            assert_eq!(result.is_ok(), accepted, "HTTP {status}, assignment {assignment}, {state}");
+            submit.delete();
+        }
+        upload.assert_hits(cases.len());
+        unexpected.assert_hits(0);
     }
 
     #[tokio::test]

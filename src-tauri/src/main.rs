@@ -1155,11 +1155,30 @@ async fn upload_submission_file(
 async fn submit_assignment(
     course_id: i64,
     assignment_id: i64,
-    file_paths: Vec<String>,
+    mut file_paths: Vec<String>,
     comment: Option<String>,
-) -> Result<()> {
-    APP.submit_assignment(course_id, assignment_id, &file_paths, comment.as_deref())
-        .await
+    project_files: Option<conversation_files::SubmissionFiles>,
+    account: Account,
+    account_type: model::AccountType,
+) -> std::result::Result<(), String> {
+    let _account = external_agent::ACCOUNT_CHANGE.read().await;
+    if !APP.matches_submission_account(&account, &account_type).await {
+        return Err("账号或站点已切换，请重新打开作业。".into());
+    }
+    let target = APP.submission_target(course_id, assignment_id).await;
+    let _snapshot = if let Some(project) = project_files {
+        let (temp, staged) = tauri::async_runtime::spawn_blocking(move || {
+            let temp = project.stage(course_id, &mut file_paths)?;
+            Ok::<_, String>((temp, file_paths))
+        }).await.map_err(|_| "读取课程工作区失败")??;
+        file_paths = staged;
+        Some(temp)
+    } else {
+        None
+    };
+    drop(_account);
+    APP.submit_assignment(target, &file_paths, comment.as_deref())
+        .await.map_err(|error| error.to_string())
 }
 
 #[tauri::command]

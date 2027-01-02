@@ -94,8 +94,7 @@ export default function AssignmentsPage() {
   const submissionRequests = useRef(new Map<number, symbol>());
   const [showModifyDDLModal, setShowModifyDDLModal] = useState(false);
   const [assignmentToModify, setAssignmentToModify] = useState<Assignment | undefined>();
-  const [showModal, setShowModal] = useState(false);
-  const [selectedAssignment, setSelectedAssignment] = useState<Assignment | undefined>();
+  const [submissionTarget, setSubmissionTarget] = useState<{ courseId: number; assignment: Assignment }>();
   const [searchParams, setSearchParams] = useSearchParams();
   const location = useLocation();
   const agentDock = useCanvasAgentDock();
@@ -104,6 +103,7 @@ export default function AssignmentsPage() {
   const appliedLink = useRef<string>();
   const assignmentRequest = useRef(0);
   const requestedCourse = useRef<number>();
+  useEffect(() => () => { requestedCourse.current = undefined; }, []);
   const viewKey = "assignments:" + selectedCourseId;
   const [onlyShowUnfinished, setOnlyShowUnfinished] = usePageState(viewKey + ":pending", false);
   const [focusedAssignmentId, setFocusedAssignmentId] = usePageState<number | undefined>(viewKey + ":focus", undefined);
@@ -555,8 +555,7 @@ export default function AssignmentsPage() {
               variant="contained"
               startIcon={<SendRoundedIcon />}
               onClick={() => {
-                setSelectedAssignment(assignment);
-                setShowModal(true);
+                setSubmissionTarget({ courseId: selectedCourseId, assignment });
               }}
             >
               提交作业
@@ -655,8 +654,7 @@ export default function AssignmentsPage() {
                   sx={{ mt: 1 }}
                   startIcon={<SendRoundedIcon />}
                   onClick={() => {
-                    setSelectedAssignment(assignment);
-                    setShowModal(true);
+                    setSubmissionTarget({ courseId: selectedCourseId, assignment });
                   }}
                 >
                   重新提交
@@ -694,21 +692,22 @@ export default function AssignmentsPage() {
             courseId={selectedCourseId}
           />
         ) : null}
-        {selectedAssignment ? (
+        {submissionTarget && (
           <SubmitModal
-            open={showModal}
-            allowed_extensions={selectedAssignment.allowed_extensions}
-            courseId={selectedCourseId}
-            assignmentId={selectedAssignment.id}
-            onCancel={() => setShowModal(false)}
+            open
+            allowed_extensions={submissionTarget.assignment.allowed_extensions ?? []}
+            courseId={submissionTarget.courseId}
+            assignmentId={submissionTarget.assignment.id}
+            assignmentName={submissionTarget.assignment.name}
+            onCancel={() => setSubmissionTarget(undefined)}
             onSubmit={() => {
-              setShowModal(false);
-              setSelectedAssignment(undefined);
-              messageApi.success("提交成功", 0.5);
-              void loadSubmissionDetails(selectedAssignment.id, true);
+              setSubmissionTarget(current => current === submissionTarget ? undefined : current);
+              if (requestedCourse.current === submissionTarget.courseId) {
+                void loadSubmissionDetails(submissionTarget.assignment.id, true);
+              }
             }}
           />
-        ) : null}
+        )}
 
         <Stack spacing={2} sx={{ width: "100%", maxWidth: 1320, mx: "auto" }}>
           <WorkspaceHero

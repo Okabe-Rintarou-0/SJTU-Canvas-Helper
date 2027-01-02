@@ -785,6 +785,53 @@ pub fn definition() -> Tool {
     Tool::new(NAME,"List project files, read text/PDF/DOCX/PPTX or first XLSX sheet, write Markdown, text, code, CSV or XLSX. Paths are relative to the workspace. For replacements read first; provide revision and replace=true.",schema.as_object().unwrap().clone())
 }
 
+#[derive(Deserialize)]
+pub struct SubmissionFiles {
+    account: String,
+    files: Vec<SubmissionFile>,
+}
+
+#[derive(Deserialize)]
+struct SubmissionFile {
+    name: String,
+    revision: String,
+}
+
+// Only the user-facing submit command can stage files. No upload capability
+// is registered with MCP or Rig. Freeze selected versions before any network IO.
+impl SubmissionFiles {
+    pub fn stage(self, course: i64, paths: &mut Vec<String>) -> Res<tempfile::TempDir> {
+        if course <= 0 || self.files.is_empty() || self.files.len() > 20 {
+            return Err("请选择同一课程的 1 至 20 个工作区文件".into());
+        }
+        let folder = Scope {
+            account: self.account,
+            conversation_id: "submission".into(),
+            workspace_course_id: Some(course as u64),
+            course_instructions: None,
+            attachments: Vec::new(),
+        }.folder()?;
+        let temp = tempfile::tempdir().map_err(io)?;
+        let mut total = 0;
+        for selected in self.files {
+            let original = folder.checked(&selected.name, Some(&selected.revision))?;
+            let bytes = read_file(&original)?;
+            folder.checked(&selected.name, Some(&selected.revision))?;
+            total += bytes.len();
+            if total > 128 * 1024 * 1024 {
+                return Err("所选工作区文件合计超过 128 MB".into());
+            }
+            let copy = temp.path().join(original.file_name().ok_or("无效文件名")?);
+            if copy.exists() {
+                return Err("所选工作区文件重名，请先重命名".into());
+            }
+            fs::write(&copy, bytes).map_err(io)?;
+            paths.push(copy.to_str().ok_or("临时目录路径无效")?.to_owned());
+        }
+        Ok(temp)
+    }
+}
+
 #[tauri::command]
 #[expect(clippy::too_many_arguments, reason = "Keep the file action and optional IPC fields individually addressable")]
 pub async fn conversation_files(

@@ -789,6 +789,10 @@ impl App {
         let mut proxy_handle = self.handle.write().await;
         let mut current = self.config.write().await;
         let port_changed = current.proxy_port != config.proxy_port;
+        if current.account_type != config.account_type {
+            // Readers must never see the old token paired with a new site.
+            self.client.set_base_url(Self::get_base_url(&config.account_type)).await;
+        }
         if current.token != config.token || current.account_type != config.account_type
             || current.ja_auth_cookie != config.ja_auth_cookie
             || current.experimental_campus_schedule != config.experimental_campus_schedule
@@ -829,13 +833,8 @@ impl App {
         course_id: i64,
         student_ids: &[i64],
     ) -> Result<Vec<UserSubmissions>> {
-        let token = self.config.read().await.token.clone();
-        let user_submissions = self
-            .client
-            .clone()
-            .list_user_submissions(course_id, student_ids, &token)
-            .await?;
-        Ok(user_submissions)
+        let config = self.config.read().await;
+        self.client.list_user_submissions(course_id, student_ids, &config.token).await
     }
 
     pub async fn get_single_course_assignment_submission(
@@ -1320,6 +1319,7 @@ impl App {
         student_course_ids: &[i64],
     ) -> Result<Vec<CalendarEvent>> {
         let config = self.config.read().await;
+        let generation = self.cache.generation();
         let mut codes = context_codes.to_vec();
         codes.sort_unstable();
         codes.dedup();
@@ -1345,7 +1345,7 @@ impl App {
                 .refresh_calendar_submissions(&config.token, &mut events, &student_courses)
                 .await
         {
-            self.cache.set_recent(&key, &events)?;
+            self.cache.set_recent_if_current(generation, &key, &events)?;
         }
         Ok(events)
     }
@@ -1356,6 +1356,7 @@ impl App {
         student_course_ids: Vec<i64>,
     ) -> CalendarLockDates {
         let config = self.config.read().await;
+        let generation = self.cache.generation();
         let token = &config.token;
         let calendar_events = async {
             let mut result = CalendarLockDates::default();
@@ -1372,7 +1373,7 @@ impl App {
                     Ok(events) => {
                         for code in &missing {
                             let matching: Vec<_> = events.iter().filter(|event| &event.context_code == code).cloned().collect();
-                            let _ = self.cache.set_recent(&format!("calendar_lock_other:{code}"), &matching);
+                            let _ = self.cache.set_recent_if_current(generation, &format!("calendar_lock_other:{code}"), &matching);
                         }
                         result.events.extend(events);
                     }
@@ -1416,7 +1417,7 @@ impl App {
             let code = format!("course_{id}");
             let events: Vec<_> = uncached_events.iter().filter(|event| event.context_code == code).cloned().collect();
             if events.iter().all(|event| event.assignment.submission.is_some()) {
-                let _ = self.cache.set_recent(&format!("calendar_lock_student:{id}"), &events);
+                let _ = self.cache.set_recent_if_current(generation, &format!("calendar_lock_student:{id}"), &events);
             }
         }
         result.events.extend(uncached_events);
@@ -1532,22 +1533,29 @@ impl App {
         false
     }
 
+    pub(crate) async fn matches_submission_account(&self, account: &Account, site: &AccountType) -> bool {
+        *self.current_account.read().await == *account && self.config.read().await.account_type == *site
+    }
+
+    // Caller holds ACCOUNT_CHANGE while capturing the target and any workspace files.
+    pub(crate) async fn submission_target(&self, course_id: i64, assignment_id: i64) -> crate::client::basic::SubmissionTarget {
+        let config = self.config.read().await;
+        self.client.submission_target(course_id, assignment_id, config.token.clone()).await
+    }
+
     pub async fn submit_assignment(
         &self,
-        course_id: i64,
-        assignment_id: i64,
+        target: crate::client::basic::SubmissionTarget,
         file_paths: &[String],
         comment: Option<&str>,
     ) -> Result<()> {
-        let token = self.config.read().await.token.clone();
-        self.client
-            .submit_assignment(course_id, assignment_id, file_paths, comment, &token)
-            .await?;
-        let lock_key = format!("calendar_lock_student:{course_id}");
+        let result = self.client.submit_assignment(&target, file_paths, comment).await;
+        // A lost receipt does not prove that Canvas discarded the submission.
+        let lock_key = format!("calendar_lock_student:{}", target.course_id);
         let _ = self.cache.remove_matching(|key| {
             key.starts_with("calendar_events:") || key == lock_key
         });
-        Ok(())
+        result
     }
 
     pub async fn upload_submission_file(
@@ -1557,12 +1565,11 @@ impl App {
         file_path: &str,
         file_name: &str,
     ) -> Result<File> {
-        let token = self.config.read().await.token.clone();
-        let file = self
-            .client
-            .upload_submission_file(course_id, assignment_id, file_path, file_name, &token)
-            .await?;
-        Ok(file)
+        let target = {
+            let _account = crate::external_agent::ACCOUNT_CHANGE.read().await;
+            self.submission_target(course_id, assignment_id).await
+        };
+        self.client.upload_submission_file(&target, file_path, file_name).await
     }
 
     pub async fn collect_relationship(&self) -> Result<RelationshipTopo> {
@@ -2811,10 +2818,10 @@ pub(super) mod live_proxy_tests {
         let submit = server.mock(|when, then| {
             when.method(POST)
                 .path("/api/v1/courses/20/assignments/20/submissions");
-            then.status(200).json_body(json!({}));
+            then.status(201).json_body(json!({"assignment_id": 20, "workflow_state": "submitted"}));
         });
         app.cache.set_recent("calendar_events:sample", 1).unwrap();
-        app.submit_assignment(20, 20, &[], Some("sample"))
+        app.submit_assignment(app.submission_target(20, 20).await, &[], Some("sample"))
             .await
             .unwrap();
         submit.assert_hits(1);

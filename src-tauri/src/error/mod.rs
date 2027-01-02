@@ -3,6 +3,8 @@ use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum AppError {
+    #[error("{0}")]
+    Canvas(&'static str),
     #[error("Network error: {0}")]
     Network(#[from] reqwest::Error),
     #[error("Json deserialization error, object type: {1}, context: {2}")]
@@ -34,6 +36,8 @@ pub enum AppError {
     DocumentConversion(String),
     #[error("File preview failed: {0}")]
     FilePreview(String),
+    #[error("文件下载失败：{0}")]
+    FileDownload(String),
     #[error("文件过大（超过 {0} MB），请下载到本地查看")]
     PreviewFileTooLarge(usize),
     #[error("Canvas 引用：{0}")]

@@ -57,18 +57,18 @@ impl Client {
         query: Option<&T>,
         token: &str,
     ) -> Result<Response> {
-        let mut req = self
-            .cli
-            .get(url)
-            .header("Authorization", format!("Bearer {token}"));
-
+        let mut request = self.canvas_http.client.get(url);
         if let Some(query) = query {
-            req = req.query(query)
+            request = request.query(query);
         }
-
-        let req = req.build()?;
-        let res = self.execute_request(req).await?;
-        Ok(res)
+        let request = request.build()?;
+        let response = self.canvas_get(request.url().as_str(), Some(token)).await?;
+        if response.status().is_redirection() {
+            return Err(crate::error::AppError::Canvas(
+                "Canvas 接口发生跳转，请检查登录状态",
+            ));
+        }
+        Ok(response)
     }
 
     pub async fn get_json_with_token<T: Serialize + ?Sized, D: DeserializeOwned>(
@@ -81,6 +81,20 @@ impl Client {
         self.parse_response_json(response).await
     }
 
+    pub(super) async fn canvas_write(&self, request: reqwest::RequestBuilder) -> Result<Response> {
+        let request = request.build()?;
+        let response = self
+            .debug_store
+            .send(&self.canvas_http.client, request)
+            .await?;
+        if response.status().is_redirection() {
+            return Err(crate::error::AppError::Canvas(
+                "Canvas 返回跳转，请核对操作结果",
+            ));
+        }
+        Ok(response)
+    }
+
     pub async fn post_form_with_token<T: Serialize + ?Sized, Q: Serialize + ?Sized>(
         &self,
         url: &str,
@@ -89,16 +103,15 @@ impl Client {
         token: &str,
     ) -> Result<Response> {
         let mut request = self
-            .cli
+            .canvas_http
+            .client
             .post(url)
-            .header("Authorization".to_owned(), format!("Bearer {token}"))
+            .bearer_auth(token)
             .form(form);
         if let Some(query) = query {
             request = request.query(query);
         }
-        let request = request.build()?;
-        let response = self.execute_request(request).await?;
-        Ok(response)
+        self.canvas_write(request).await
     }
 
     pub async fn put_form_with_token<T: Serialize + ?Sized, Q: Serialize + ?Sized>(
@@ -109,16 +122,15 @@ impl Client {
         token: &str,
     ) -> Result<Response> {
         let mut request = self
-            .cli
+            .canvas_http
+            .client
             .put(url)
-            .header("Authorization".to_owned(), format!("Bearer {token}"))
+            .bearer_auth(token)
             .form(form);
         if let Some(query) = query {
             request = request.query(query);
         }
-        let request = request.build()?;
-        let response = self.execute_request(request).await?;
-        Ok(response)
+        self.canvas_write(request).await
     }
 
     pub async fn post_request<D: DeserializeOwned, B: Into<Body>>(
