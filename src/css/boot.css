@@ -1,0 +1,9 @@
+html[data-theme="dark"] { background: #17191d; color: #eceef1 }
+.boot { display: flex; align-items: center; gap: 12px; font: 600 20px system-ui, sans-serif; letter-spacing: -.5px }
+#root > .boot { min-height: 100vh; justify-content: center }
+.boot span { width: 34px; height: 34px; border-radius: 9px; background: #008450; animation: boot-pulse 1.5s ease-in-out infinite alternate }
+.boot span::before { content: ""; display: block; margin: 8px; width: 18px; height: 18px;
+  background: linear-gradient(white, white) center/100% 2px no-repeat, linear-gradient(white, white) center/2px 100% no-repeat;
+  border: 2px solid white; border-radius: 4px; box-sizing: border-box }
+@keyframes boot-pulse { to { opacity: .6 } }
+@media (prefers-reduced-motion: reduce) { .boot span { animation: none } }

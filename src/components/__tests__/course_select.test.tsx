@@ -113,7 +113,7 @@ it("displays a summer term in Chinese and finds it by its original name", () => 
   const summerCourse = { ...courses[0], term: { ...courses[0].term, name: "2026-2027 Summer" } };
   render(<CourseSelect courses={[summerCourse, courses[1]]} value={summerCourse.id} />);
   const input = screen.getByRole("combobox");
-  expect(input).toHaveValue("课程 1（2026-2027 夏 · 未知教师）");
+  expect(input).toHaveValue("课程 1");
   fireEvent.mouseDown(input);
   fireEvent.change(input, { target: { value: "summer" } });
   expect(screen.getByRole("option", { name: /课程 1 2026-2027 夏/ })).toBeVisible();

@@ -1,3 +1,4 @@
+import { hasModifier } from "../lib/shortcuts";
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { useContext, useState, type KeyboardEvent, type MutableRefObject } from "react";
@@ -75,7 +76,7 @@ export function previewShortcut(event: KeyboardEvent<HTMLElement>, toggleSize?: 
   if (event.defaultPrevented || event.nativeEvent.isComposing || event.altKey) return;
   const target = event.target as HTMLElement;
   if (!event.currentTarget.contains(target) || target.closest('[contenteditable="true"],textarea,video,audio,[role="tree"],[role="separator"],[role="tablist"]')) return;
-  const modifier = event.ctrlKey || event.metaKey;
+  const modifier = hasModifier(event);
   const input = target.closest("input,select,[role=combobox],[role=slider]");
   const control = target.closest('button,a,[role="button"],[role="switch"],[role="checkbox"]');
   const key = event.key;

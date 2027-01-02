@@ -1,92 +1,119 @@
 import { invoke } from "@tauri-apps/api/core";
-import { Alert, Autocomplete, Button, CircularProgress, Dialog, DialogContent, DialogTitle,
-  List, ListItem, ListItemButton, ListItemText, MenuItem, Stack, TextField, Typography } from "@mui/material";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { REFERENCE_KINDS, type AgentReference, type AgentReferenceKind, type CanvasResourceReference } from "../lib/agent_references";
 import { useAgentCourses } from "../lib/use_agent_courses";
+import { loadVideoCourse, mergeVideoCourses, standardVideoTerm } from "../lib/video_courses";
+import { groupSessionsByDate, groupVideoSessions, recordingKey, recordingTime } from "../lib/video_library";
+import { loadAcademicCalendar } from "../lib/academic_calendar";
+import { videoDateHeading, videoTermYear, videoWeekResolver } from "../lib/video_weeks";
+import { readVideoTopics, recordingTopic } from "../lib/video_topics";
+import { withTimeout } from "../lib/use_video_track_availability";
+import type { CanvasVideo, Course } from "../lib/model";
+import { ReferenceChoices, type Choice, type PickerProps } from "./agent_conversation_picker";
 
-type PickerKind = AgentReferenceKind | "videoSpace";
-type ReferenceResult = { key: string } & ({ items: CanvasResourceReference[] } | { error: string });
+const kinds: AgentReferenceKind[] = ["file", "video", "assignment", "discussion", "syllabus"];
+type Item = { ref: CanvasResourceReference; label: string; hint?: string };
+type Result = { items: Item[]; error?: string };
 
-export default function AgentReferencePicker({ initialQuery, courseId, onSelect, onClose, disableScrollLock }: {
-  initialQuery: string; courseId?: number | null; onSelect: (reference: AgentReference) => void; onClose: () => void; disableScrollLock?: boolean;
+async function recordings(courses: Course[], id: number, account?: string): Promise<Result> {
+  const topics = account ? readVideoTopics(account).catch(() => ({})) : {};
+  let error: string | undefined;
+  const space = await withTimeout(invoke<Course[]>("list_video_space_courses")).catch(() => {
+    error = "视频空间暂不可用"; return [];
+  });
+  const course = mergeVideoCourses(courses, space).find(option => option.canvasId === id);
+  if (!course) throw new Error("课程不可用");
+  const term = course.term.name;
+  const year = standardVideoTerm(term)?.startYear;
+  const calendar = year && loadAcademicCalendar(year).catch(() => undefined);
+  const load = (method: string, args: Record<string, unknown>) => withTimeout(invoke<CanvasVideo[]>(method, args));
+  const videos = await loadVideoCourse(course,
+    courseId => load("get_canvas_videos", { courseId }),
+    teachingClassId => load("get_video_space_videos", { teachingClassId }),
+    courseId => load("get_legacy_videos", { courseId, courseName: course.name, termName: term, teacherNames: course.teachers.map(t => t.display_name) }));
+  const resolve = videoWeekResolver(videos, term, await calendar || undefined);
+  const values = await topics;
+  const days = groupSessionsByDate(groupVideoSessions(videos).map(session => ({ session })));
+  const items: Item[] = [];
+  for (const day of days) {
+    const sections = day.items.flatMap(item => item.session.videos).sort((a,b) => (recordingTime(a.courseBeginTime) ?? 0) - (recordingTime(b.courseBeginTime) ?? 0));
+    const { heading, date } = videoDateHeading(day.title, sections, resolve, videoTermYear(term));
+    sections.forEach((video, index) => {
+      const source = video.source === "videoSpace" ? "videoSpace" : "canvas";
+      const scopeId = source === "videoSpace" ? course.teachingClassId : id;
+      if (scopeId == null) return;
+      const key = recordingKey(video);
+      const time = video.courseBeginTime.match(/\d{1,2}:\d{2}/)?.[0];
+      const label = [heading, `第${index + 1}节`, recordingTopic(video, values)].filter(Boolean).join(" · ");
+      items.push({ label, hint: [date, time].filter(Boolean).join(" "),
+        ref: { id: "ui-video-" + key, kind: "video", label, recordingKey: key, scope: { source, id: scopeId },
+          ...(source === "videoSpace" && { canvasCourseId: id }) } });
+    });
+  }
+  return { items, error };
+}
+
+async function resources(canvas: Course[], id: number, kind: AgentReferenceKind, account?: string): Promise<Result> {
+  if (kind === "video") return recordings(canvas, id, account);
+  const refs = await withTimeout(invoke<CanvasResourceReference[]>("list_agent_references", {
+    scope: { source: "canvas", id }, kind,
+  }));
+  if (kind === "file") refs.sort((a,b) => a.label.localeCompare(b.label, "zh-CN", { numeric: true }));
+  return { items: refs.map(ref => ({ ref, label: kind === "syllabus" ? "教学大纲" : ref.label })) };
+}
+
+export default function AgentReferencePicker({ anchor, initialQuery, courseId, account, onSelect, onClose, onBack, conversations }: PickerProps & {
+  account?: string; onSelect: (references: AgentReference[]) => void; conversations: (query: string) => void;
 }) {
-  const { options, loadingCanvas, loadingVideo, videoError, reloadVideo } = useAgentCourses(true);
-  const [selectedCourseId, setSelectedCourseId] = useState<number>();
-  const [kind, setKind] = useState<PickerKind>("file");
+  const { options, canvas, loadingCanvas } = useAgentCourses();
+  const [course, setCourse] = useState<number>();
+  const [kind, setKind] = useState<AgentReferenceKind>();
   const [query, setQuery] = useState(initialQuery);
-  const [result, setResult] = useState<ReferenceResult>();
+  const [cursor, setCursor] = useState<string>();
   const [retry, setRetry] = useState(0);
-  const chosenCourse = options.find(({ id }) => id === (selectedCourseId ?? courseId));
-  const waitingForCourse = courseId != null && loadingCanvas;
-  const selected = chosenCourse ?? (waitingForCourse ? undefined : options[0]);
-  const videoSpace = kind === "videoSpace";
-  const source = videoSpace ? "videoSpace" : "canvas";
-  const scopeId = videoSpace ? selected?.teachingClassId : selected?.id;
-  const resourceKind = videoSpace ? "video" : kind;
-  const requestKey = scopeId === undefined ? undefined : `${source}:${scopeId}:${resourceKind}:${retry}`;
+  const [result, setResult] = useState<Result>();
+  const cache = useRef(new Map<string, Promise<Result>>());
+  const selected = options.find(item => item.id === course);
+  const key = JSON.stringify([account, course, kind]);
 
   useEffect(() => {
-    if (scopeId === undefined || requestKey === undefined) return;
+    if (!kind || course == null) return;
     let active = true;
-    void invoke<CanvasResourceReference[]>("list_agent_references", { scope: { source, id: scopeId }, kind: resourceKind }).then(
-      (items) => { if (active) setResult({ key: requestKey, items }); },
-      (error) => { if (active) setResult({ key: requestKey, error: String(error) }); },
-    );
+    let request = cache.current.get(key);
+    if (!request) {
+      request = resources(canvas, course, kind, account);
+      cache.current.set(key, request);
+    }
+    request.then(value => { if (active) setResult(value); }, () => {
+      if (active) setResult({ items: [], error: `${REFERENCE_KINDS[kind]}暂时无法读取` });
+    });
     return () => { active = false; };
-  }, [source, scopeId, resourceKind, requestKey]);
+  }, [account, canvas, course, key, kind, retry]);
 
-  const current = result?.key === requestKey ? result : undefined;
-  const references = current && "items" in current ? current.items : undefined;
-  const referenceError = current && "error" in current ? current.error : undefined;
-  const error = (videoSpace ? videoError : undefined) ?? referenceError;
-  const loading = !!selected && !error && ((videoSpace && loadingVideo) || (requestKey !== undefined && !current));
-  const missingVideoCourse = videoSpace && !!selected && !loadingVideo && !videoError && scopeId === undefined;
   const needle = query.trim().toLowerCase();
-  const matches = references?.filter(({ label }) => label.toLowerCase().includes(needle)) ?? [];
-
-  return (
-    <Dialog open onClose={onClose} disableScrollLock={disableScrollLock} fullWidth maxWidth="sm">
-      <DialogTitle>添加 Canvas 引用</DialogTitle>
-      <DialogContent>
-        <Stack gap={1} sx={{ pt: 0.75 }}>
-          <Stack direction={{ xs: "column", sm: "row" }} gap={1}>
-            <Autocomplete size="small" options={options} value={selected ?? null} disableClearable={!!selected}
-              getOptionKey={({ id }) => id}
-              isOptionEqualToValue={(a, b) => a.id === b.id}
-              onChange={(_, value) => setSelectedCourseId(value?.id)}
-              renderInput={(params) => <TextField {...params} label="课程" />} sx={{ flex: 1 }} />
-            <TextField select size="small" label="类型" value={kind}
-              onChange={(event) => setKind(event.target.value as PickerKind)} sx={{ minWidth: 118 }}>
-              {Object.entries(REFERENCE_KINDS).filter(([key]) => key !== "videoLesson")
-                .flatMap(([key, title]) => [
-                  <MenuItem key={key} value={key}>{title}</MenuItem>,
-                  ...(key === "video" ? [<MenuItem key="videoSpace" value="videoSpace">视频空间</MenuItem>] : []),
-                ])}
-            </TextField>
-          </Stack>
-          <TextField autoFocus size="small" label="搜索名称"
-            value={query} onChange={(event) => setQuery(event.target.value)} />
-          {!selected && <Typography color="text.secondary">请选择可访问的课程。</Typography>}
-          {loading && <CircularProgress size={20} aria-label="正在查询引用" />}
-          {selected && error && <Alert severity="error" action={
-            <Button onClick={videoSpace && videoError ? reloadVideo : () => setRetry((value) => value + 1)}>重试</Button>
-          }>{error}</Alert>}
-          {missingVideoCourse && <Typography color="text.secondary">没有找到与这门课匹配的视频空间教学班。</Typography>}
-          {references && !matches.length && <Typography color="text.secondary">没有匹配的资料。</Typography>}
-          <List dense disablePadding sx={{ maxHeight: 360, overflow: "auto" }}>
-            {matches.slice(0, 100).map((item) => (
-              <ListItem key={item.id} disablePadding>
-                <ListItemButton onClick={() => onSelect(item.kind === "video" && item.scope.source === "videoSpace"
-                  ? { ...item, canvasCourseId: selected?.id } : item)} sx={{ minWidth: 0 }}>
-                  <ListItemText primary={item.label} />
-                </ListItemButton>
-              </ListItem>
-            ))}
-          </List>
-          {matches.length > 100 && <Typography variant="caption" color="text.secondary">显示前 100 项，可继续搜索缩小范围。</Typography>}
-        </Stack>
-      </DialogContent>
-    </Dialog>
-  );
+  const matches = (text: string) => text.toLowerCase().includes(needle);
+  const back = () => {
+    setQuery("");
+    if (kind) { setCursor(kind); setKind(undefined); setResult(undefined); }
+    else if (course != null) { setCursor(String(course)); setCourse(undefined); }
+    else onBack();
+  };
+  const matchesHere = (result?.items ?? []).filter(item => matches(item.label + " " + (item.hint ?? "")));
+  const rows: Choice[] = kind ? matchesHere
+    .map(({ ref, label, hint }) => ({ key: ref.id, label, hint, choose: () => onSelect([ref]) }))
+    : selected ? kinds.filter(type => matches(REFERENCE_KINDS[type])).map(type => ({
+      key: type, label: REFERENCE_KINDS[type], next: true,
+      choose: () => { setQuery(""); setCursor(undefined); setKind(type); },
+    })) : options.filter(item => matches(item.label + " " + item.searchText))
+      .sort((a,b) => Number(b.id === courseId) - Number(a.id === courseId))
+      .map(item => ({ key: String(item.id), label: item.label, hint: item.id === courseId ? "已绑定" : "", next: true,
+        choose: () => { setQuery(""); setCursor(undefined); setCourse(item.id); } }));
+  return <ReferenceChoices key={key} anchor={anchor} title="添加 Canvas 引用" initialKey={cursor}
+    selectRange={kind ? (from, to) => onSelect(matchesHere.slice(from, to + 1).map(item => item.ref)) : undefined}
+    breadcrumb={selected && [selected.name, kind && REFERENCE_KINDS[kind]].filter(Boolean).join("  /  ")}
+    label={kind ? "搜索课程资料" : selected ? "选择资料类型" : "搜索课程"} query={query}
+    change={text => !selected && text.startsWith("@") ? conversations(text.slice(1)) : setQuery(text)}
+    back={back} close={onClose} rows={rows.slice(0, 150)} loading={kind ? !result : loadingCanvas}
+    error={result?.error} retry={() => { cache.current.delete(key); setResult(undefined); setRetry(value => value + 1); }}
+    footer={rows.length > 150 ? "显示前 150 项，可继续输入筛选" : !selected ? "↑ ↓ 选课　Enter 确认　再按 @ 引用会话" : undefined} />;
 }

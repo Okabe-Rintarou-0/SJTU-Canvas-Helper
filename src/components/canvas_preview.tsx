@@ -79,8 +79,8 @@ function mountCanvasPreview(fileId: number, slot: HTMLElement, previousClose?: P
   };
 }
 
-export default function CanvasPreview({ file, attempt, expanded, onExpand, onFallback, onFailed, onReady, ready, notice }: {
-  file: File; attempt: number; expanded: boolean; onExpand: () => void; onFallback: () => void;
+export default function CanvasPreview({ inset, file, attempt, expanded, onExpand, onFallback, onFailed, onReady, ready, notice }: {
+  inset?: boolean; file: File; attempt: number; expanded: boolean; onExpand: () => void; onFallback: () => void;
   onFailed: () => void; onReady: () => void; ready: boolean; notice?: string;
 }) {
   const slot = useRef<HTMLDivElement>(null);
@@ -137,14 +137,14 @@ export default function CanvasPreview({ file, attempt, expanded, onExpand, onFal
 
   return <>
     <Stack direction="row" alignItems="center" gap={1} role="status"
-      sx={{ px: 1.75, minHeight: 30, flexShrink: 0, borderBottom: 1, borderColor: "divider", bgcolor: "background.paper" }}>
+      sx={ready && !recovery ? { position: "absolute", width: 1, height: "1px", clipPath: "inset(50%)", pointerEvents: "none" } : { px: 1.75, minHeight: 30, flexShrink: 0, borderBottom: 1, borderColor: "divider", bgcolor: "background.paper" }}>
       <Typography variant="caption" noWrap color="text.secondary" sx={{ flex: 1 }}>
         {recovery ?? (ready ? "已连接 Canvas" : "正在连接 Canvas…")}
       </Typography>
       {recovery && <Button size="small" onClick={onFallback}>切换到内置预览</Button>}
     </Stack>
     <Box sx={{ position: "relative", flex: 1, minHeight: 0, display: "grid", placeItems: "center" }}>
-      <Box ref={slot} aria-label="Canvas 在线预览" sx={{ position: "absolute", inset: "12px", pointerEvents: "none" }} />
+      <Box ref={slot} aria-label="Canvas 在线预览" sx={{ position: "absolute", inset: inset ? "0 0 12px" : 0, pointerEvents: "none" }} />
       {!ready && <CircularProgress size={28} aria-label="正在连接 Canvas 在线预览" />}
     </Box>
   </>;

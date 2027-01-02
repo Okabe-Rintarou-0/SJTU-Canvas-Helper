@@ -7,7 +7,7 @@ import type { recordingRequest } from "./video_library_tasks";
 
 export type VideoSyncTarget = "local" | "cloud";
 export type PlaybackSource = VideoSyncTarget | "online";
-export type VideoAsset = { kind: "video" | "ppt" | "subtitle"; track: number };
+export type VideoAsset = { kind: "video" | "composite" | "ppt" | "subtitle"; track: number };
 export type SyncedAsset = { asset: VideoAsset; target: VideoSyncTarget; path: string; size: number; modifiedAt: string };
 export type VideoMediaUrl = Pick<SyncedAsset, "asset" | "target"> & { url: string; needsAudio: boolean };
 export type VideoSyncStatus = Record<string, SyncedAsset[]>;

@@ -1,3 +1,4 @@
+import { hasModifier } from "./shortcuts";
 import { insertNewlineKeepIndent } from "@codemirror/commands";
 import { insertNewlineContinueMarkupCommand } from "@codemirror/lang-markdown";
 import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
@@ -75,7 +76,7 @@ function moveListItem(view: EditorView, item: MarkdownNode, outdent: boolean) {
 export function editMarkdownOnKeyDown(event: KeyboardEvent, view: EditorView, sendWithModifier: boolean, send: () => void) {
   if (view.state.readOnly || view.composing || event.isComposing || event.keyCode === 229 || event.altKey) return false;
   if (!["Enter", "Tab", "Backspace"].includes(event.key)) return false;
-  const modified = event.ctrlKey || event.metaKey;
+  const modified = hasModifier(event);
   if (modified && event.key !== "Enter") return false;
 
   const { state } = view;

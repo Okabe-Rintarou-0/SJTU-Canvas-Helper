@@ -1,5 +1,9 @@
 import { createContext, useContext, useState } from "react";
 
+export const NavigationContext = createContext<{ side: boolean; onSide: (side: boolean) => void }>({
+  side: false, onSide: () => {},
+});
+
 export type WorkspaceRole = "student" | "teaching";
 export type WorkspaceLayout = "main" | "equal" | "reverse";
 export interface WorkspacePreferences {

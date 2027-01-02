@@ -1,3 +1,4 @@
+import { hasModifier } from "./shortcuts";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useEffect } from "react";
@@ -14,7 +15,7 @@ export function useAppZoom() {
     const onKeyDown = (event: KeyboardEvent) => {
       if (
         event.defaultPrevented || event.isComposing || event.altKey ||
-        !(event.ctrlKey || event.metaKey)
+        !hasModifier(event)
       ) return;
 
       const direction = event.key === "-" ? -1 :

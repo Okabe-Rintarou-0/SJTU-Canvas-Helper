@@ -1,15 +1,19 @@
+import { hasModifier, shortcuts } from "../lib/shortcuts";
+import NavigationPlacement from "./navigation_placement";
 import SidebarGrip from "./sidebar_grip";
 import { useWorkspace, type WorkspaceRole } from "../lib/workspace_preferences";
 import { Box, Button, ButtonBase, Dialog, IconButton, InputBase, Popover, Stack, Tooltip, Typography } from "@mui/material";
 import {
-  Columns2, PanelTop, PanelLeft, PanelRight, Presentation, ChevronDown, ArrowUpToLine,
-  GraduationCap, LayoutGrid, Pin, PinOff,
+  Columns2, PanelLeft, PanelRight, Presentation, ChevronDown, ArrowUpToLine,
+  GraduationCap, LayoutGrid, Pin, PinOff, House,
   Search, X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { Link, useLocation, useNavigate } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
+import { usePanes } from "../lib/split_context";
+import { canOpenTwice, current as paneLocation, entry } from "../lib/pane_navigation";
 
-import { pages } from "../lib/workspace_pages";
+import { pages, reviewSeason, startupKey, startupPage } from "../lib/workspace_pages";
 import { SplitButton } from "./split_view";
 
 const defaultPins = {
@@ -20,7 +24,7 @@ const storageKey = (role: WorkspaceRole) => role === "student" ? "canvas-workspa
 function readPins(role: WorkspaceRole): string[] {
   try {
     const keys = JSON.parse(localStorage.getItem(storageKey(role)) ?? "null");
-    if (Array.isArray(keys)) return [...new Set(keys.filter(key => pages.some(page => page.key === key)))];
+    if (Array.isArray(keys)) return [...new Set(keys.filter(key => key !== "settings" && pages.some(page => page.key === key)))];
   } catch { /* Preferences are optional. */ }
   return defaultPins[role];
 }
@@ -31,10 +35,9 @@ const layoutOptions = [
   { key: "reverse", label: "左右互换", Icon: PanelLeft },
 ] as const;
 
-type Placement = { side?: boolean; onSide?: (side: boolean) => void };
-
-function WorkspaceMenu({ side, onSide }: Placement) {
+function WorkspaceMenu() {
   const { role, setRole, layout, setLayout, hasTeaching } = useWorkspace();
+  const split = usePanes().panes.length > 1;
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const { Icon } = layoutOptions.find(item => item.key === layout)!;
   const roleName = role === "student" ? "学生" : "助教";
@@ -62,14 +65,11 @@ function WorkspaceMenu({ side, onSide }: Placement) {
           <Typography variant="caption" color="text.secondary" mb={1}>学生和助教分别记住固定的入口，课程权限不变。</Typography>
         </>}
         <Typography variant="subtitle2">功能栏位置</Typography>
-        <Stack role="group" aria-label="功能栏位置" direction="row" gap={.5} sx={{ p: .5, borderRadius: 2, bgcolor: "action.hover" }}>
-          {[{ value: false, label: "顶部", icon: PanelTop }, { value: true, label: "左侧", icon: PanelLeft }].map(({ value, label, icon: Position }) =>
-            <Button key={label} fullWidth color={side === value ? "primary" : "inherit"} aria-pressed={side === value}
-              sx={{ bgcolor: side === value ? "background.paper" : undefined, borderRadius: 1.5 }}
-              onClick={() => onSide?.(value)} startIcon={<Position size={17}/>}>{label}</Button>)}
-        </Stack>
-        <Typography variant="subtitle2">窗口布局</Typography>
-        <SplitButton expanded onPick={() => setAnchor(null)} />
+        <NavigationPlacement />
+        {!split && <>
+          <Typography variant="subtitle2">窗口布局</Typography>
+          <SplitButton expanded onPick={() => setAnchor(null)} />
+        </>}
         <Typography variant="caption" color="text.secondary">页面内部布局</Typography>
         <Stack direction="row" gap={1}>
           {layoutOptions.map(({ key, label, Icon: Symbol }) => (
@@ -80,34 +80,41 @@ function WorkspaceMenu({ side, onSide }: Placement) {
             }}><Symbol size={27} strokeWidth={1.5} />{label}</ButtonBase>
           ))}
         </Stack>
-        <Typography variant="caption" color="text.secondary">应用于作业、讨论、课堂、日历和 Agents 引用或侧栏。窄窗口自动适配。</Typography>
+        <Typography variant="caption" color="text.secondary">应用于作业、讨论、课堂、日历和 Agents 引用。窄窗口自动适配。</Typography>
       </Stack>
     </Popover>
   </>;
 }
 
-// A pinned link may already be open in the other pane. Preserve its player, reader and drafts.
-function focusSecondary(key: string) {
-  const pane = document.querySelector<HTMLElement>('[data-pane="secondary"]');
-  if (!pane || pane.dataset.page !== key) return false;
-  const target = pane.querySelector<HTMLElement>('[aria-label="文件预览"][role="region"], [data-pane-scroll]:not([inert])');
-  requestAnimationFrame(() => target?.focus({ preventScroll: true }));
-  return true;
-}
 
-export default function WorkspaceNavigation({ side = false, onSide, collapsed, collapse }: Placement & { collapsed?: boolean; collapse?: () => void }) {
+export default function WorkspaceNavigation({ side = false, collapsed, collapse }: { side?: boolean; collapsed?: boolean; collapse?: () => void }) {
   const { pathname } = useLocation();
-  const [open, setOpen] = useState(false);
+  const { panes, active, picker, setPicker, positions, dispatch } = usePanes();
+  const split = panes.length > 1;
+  const target = panes.find(pane => pane.id === picker);
+  const peer = panes.find(pane => pane !== target);
+  const open = () => setPicker(active);
   const { role } = useWorkspace();
   const [saved, setPins] = useState(() => ({ student: readPins("student"), teaching: readPins("teaching") }));
-  const pins = saved[role];
+  const [season, setSeason] = useState(() => reviewSeason());
+  useEffect(() => {
+    const check = () => setSeason(reviewSeason());
+    const timer = window.setInterval(check, 60000);
+    window.addEventListener("focus", check);
+    return () => { window.clearInterval(timer); window.removeEventListener("focus", check); };
+  }, []);
+  const hiddenKey = storageKey(role) + "-hide-annual";
+  const [hidden, setHidden] = useState<Record<string, number>>({});
+  const seasonal = season && !saved[role].includes("annual") && hidden[role] !== season &&
+    (() => { try { return localStorage.getItem(hiddenKey) !== String(season); } catch { return true; } })();
+  const pins = seasonal ? [...saved[role], "annual"] : saved[role];
   const pinned = pins.map(key => pages.find(page => page.key === key)!);
   const current = pages.find(page => pathname === "/" + page.key);
   const activeLink = useRef<HTMLAnchorElement>(null);
 
   useEffect(() => {
-    setOpen(false);
-  }, [pathname]);
+    setPicker(undefined);
+  }, [pathname, split, setPicker]);
   useEffect(() => {
     const link = activeLink.current;
     const nav = link?.parentElement;
@@ -127,35 +134,65 @@ export default function WorkspaceNavigation({ side = false, onSide, collapsed, c
     observer.observe(nav);
     observer.observe(link);
     return () => observer.disconnect();
-  }, [pathname, pins, side, collapsed]);
+  }, [pathname, saved, seasonal, role, side, collapsed, split]);
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
-      if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "k" ||
+      if (!hasModifier(event) || event.key.toLowerCase() !== "k" ||
         event.altKey || event.shiftKey || event.defaultPrevented || event.isComposing) return;
       if (document.querySelector(".MuiModal-root:not([aria-hidden=true])") ||
         (event.target instanceof Element && event.target.closest("input,textarea,[contenteditable=true]"))) return;
       event.preventDefault();
-      setOpen(true);
+      setPicker(active);
     }
     window.addEventListener("keydown", shortcut);
     return () => window.removeEventListener("keydown", shortcut);
-  }, []);
+  }, [active, setPicker]);
 
   function save(next: string[]) {
+    if (season && !next.includes("annual") && pins.includes("annual")) {
+      setHidden(previous => ({ ...previous, [role]: season }));
+      try { localStorage.setItem(hiddenKey, String(season)); } catch { /* session only */ }
+    }
+    if (seasonal && next[0] !== "annual") next = next.filter(k => k !== "annual");
     setPins(previous => ({ ...previous, [role]: next }));
     try { localStorage.setItem(storageKey(role), JSON.stringify(next)); } catch { /* Session only. */ }
   }
+  const pickerDialog = target && <PagePicker side={side} pins={pins} save={save}
+    scope={split ? positions[target.id] : undefined} pathname={paneLocation(target).pathname}
+    peer={peer && { path: paneLocation(peer).pathname, label: positions[peer.id] }}
+    go={key => {
+      setPicker(undefined);
+      const path = "/" + key;
+      if (peer && paneLocation(peer).pathname === path && !canOpenTwice(path)) {
+        // The dialog restores its trigger on close. Move DOM and keyboard
+        // focus together afterwards so the next shortcut reaches the peer.
+        requestAnimationFrame(() => {
+          document.querySelector<HTMLElement>('[data-pane="' + peer.id + '"] [data-pane-scroll]')?.focus({ preventScroll: true });
+        });
+      } else if (paneLocation(target).pathname !== path) {
+        dispatch({ type: "open", id: target.id, location: entry(path) });
+      }
+    }} close={() => setPicker(undefined)} />;
+  if (split) return <>
+    <Stack direction="row" alignItems="center" gap={1} data-tauri-drag-region="" sx={{ px: .5, fontSize: 16, fontWeight: 600 }}>
+      <Box sx={{ display: "grid", placeItems: "center", bgcolor: "primary.main", color: "primary.contrastText",
+        borderRadius: "8px", width: 29, height: 29 }}><LayoutGrid size={18} /></Box>
+      <Box data-tauri-drag-region="" sx={{ display: { xs: "none", sm: "block" } }}>Canvas Helper</Box>
+    </Stack>
+    <WorkspaceMenu />
+    {pickerDialog}
+  </>;
   return <>
-    <Tooltip title="全部页面 · Ctrl+K">
-      <Button color="inherit" aria-label="全部页面" aria-haspopup="dialog" aria-keyshortcuts="Control+k Meta+k"
-        onClick={() => setOpen(true)}
+    <Tooltip title={"全部页面  " + shortcuts.pages.label}>
+      <Button color="inherit" aria-label="全部页面" aria-haspopup="dialog" aria-keyshortcuts={shortcuts.pages.aria}
+        onClick={open}
         sx={{ flexShrink: 0, minWidth: 34, p: 0.5, gap: 1, fontSize: 16, letterSpacing: "-.03em" }}>
         <Box sx={{ display: "grid", placeItems: "center", bgcolor: "primary.main", color: "primary.contrastText",
           borderRadius: "8px", width: 29, height: 29 }}><LayoutGrid size={18} /></Box>
         <Box component="span" sx={{ display: "none", "@media (min-width: 1340px)": { display: "inline" } }}>Canvas Helper</Box>
       </Button>
     </Tooltip>
-    <WorkspaceMenu side={side} onSide={onSide}/>
+    <WorkspaceMenu />
     <Box sx={!side ? { display: "contents" } : {
       display: collapsed ? "none" : "block", position: "fixed", top: "var(--bar-height)", bottom: 0, left: 0,
       width: "var(--navigation-width)", containerType: "inline-size", bgcolor: "background.paper",
@@ -179,42 +216,45 @@ export default function WorkspaceNavigation({ side = false, onSide, collapsed, c
       "& a:hover": { color: "text.primary", bgcolor: "action.hover" },
       "& a[aria-current]": { color: "primary.main", fontWeight: 650, bgcolor: "action.selected" },
     }}>
-      {pinned.map(({ key, label, short, icon: Icon }) => <Link key={key} to={"/" + key} aria-label={label} title={label}
-        onClick={event => { if (focusSecondary(key)) event.preventDefault(); }}
+      {pinned.map(({ key, label, short, icon: Icon }) => <Link key={key} to={"/" + key} aria-label={label} title={key === "annual" && season ? season + " 年度总结" : short}
         ref={current?.key === key ? activeLink : null} aria-current={current?.key === key ? "page" : undefined}>
         <Icon size={side ? 20 : 17} /><Box component="span" sx={side ? { display: { xs: "none", sm: "block" } } : { "@media (max-width: 1079px)": { display: "none" } }}>{short}</Box>
       </Link>)}
     </Box>
     {side && collapse && <SidebarGrip label="功能栏" preference="canvas-nav-width" min={60} max={204} left from="sm" close={collapse} />}
     </Box>
-    <Button color="inherit" aria-label="查找页面" onClick={() => setOpen(true)}
+    <Button color="inherit" aria-label="查找页面" onClick={open}
       sx={{ flexShrink: 0, gap: 1, minWidth: 32, px: 1, color: "text.secondary", fontSize: 13, whiteSpace: "nowrap" }}>
       <Search size={16} />
       <Box component="span" sx={{ display: { xs: "none", lg: "inline" } }}>全部页面</Box>
       <Box component="kbd" sx={{ display: { xs: "none", xl: "inline" }, font: "inherit", fontSize: 11,
-        px: 0.6, border: 1, borderColor: "divider", borderRadius: "4px" }}>Ctrl K</Box>
+        px: 0.6, border: 1, borderColor: "divider", borderRadius: "4px" }}>{shortcuts.pages.label}</Box>
     </Button>
-    {open && <PagePicker side={side} pins={pins} save={save} close={() => setOpen(false)} />}
+    {pickerDialog}
   </>;
 }
 
-function PagePicker({ side, pins, save, close }: { side: boolean; pins: string[]; save: (keys: string[]) => void; close: () => void }) {
+function PagePicker({ side, pins, save, close, pathname, scope, peer, go }: {
+  side: boolean; pins: string[]; save: (keys: string[]) => void; close: () => void;
+  pathname: string; scope?: string; peer?: { path: string; label: string }; go: (key: string) => void;
+}) {
   const { role } = useWorkspace();
-  const navigate = useNavigate();
-  const { pathname } = useLocation();
+
+  const [home, setHome] = useState(startupPage);
+  const chooseHome = (key: string) => {
+    setHome(key);
+    try { localStorage.setItem(startupKey, key); } catch { /* unavailable */ }
+  };
   const [query, setQuery] = useState("");
   const [cursor, setCursor] = useState(0);
-  const results = [...pages].sort((a, b) => {
+  const results = pages.filter(page => page.key !== "settings").sort((a, b) => {
     const rank = (key: string) => pins.includes(key) ? pins.indexOf(key) : pages.length;
     return rank(a.key) - rank(b.key);
   }).filter(page => [page.label, page.short, page.key, ...page.aliases]
     .some(name => name.toLowerCase().includes(query.trim().toLowerCase())));
-  function go(key: string) {
-    close();
-    if (!focusSecondary(key) && pathname !== "/" + key) navigate("/" + key);
-  }
-  return <Dialog open onClose={close} aria-label="全部页面" fullWidth maxWidth="xs" transitionDuration={0}>
+  return <Dialog open onClose={close} slotProps={{ paper: { "aria-label": scope ? "切换" + scope + "页面" : "全部页面" } }} fullWidth maxWidth="xs" transitionDuration={0}>
     <Stack direction="row" alignItems="center" gap={1.5} sx={{ px: 2, py: 1, borderBottom: 1, borderColor: "divider" }}>
+      {scope && <Typography variant="body2" color="primary" fontWeight={650} noWrap sx={{ flexShrink: 0 }}>{scope}</Typography>}
       <Search size={18} />
       <InputBase fullWidth autoFocus placeholder="查找页面…" value={query}
         inputProps={{ "aria-label": "查找页面" }}
@@ -245,12 +285,19 @@ function PagePicker({ side, pins, save, close }: { side: boolean; pins: string[]
         const action = pinned ? "取消固定" : side ? "固定到侧栏" : "固定到顶栏";
         return <Stack key={key} direction="row" alignItems="center" id={"jump-" + key}
           sx={{ pr: 1, borderRadius: 1, bgcolor: index === cursor ? "action.hover" : undefined,
+            "@media (hover: hover)": { "&:not(:hover):not(:focus-within) .page-tools": { opacity: 0 } },
             "&:hover, &:focus-within": { bgcolor: "action.hover" } }}>
           <Button color={pathname === "/" + key ? "primary" : "inherit"} onClick={() => go(key)}
             aria-current={pathname === "/" + key ? "page" : undefined}
             sx={{ flex: 1, justifyContent: "start", px: 1.5, py: 1, gap: 1.5, fontWeight: 500 }}>
             <Icon size={17} />{label}
+            {peer?.path === "/" + key && !canOpenTwice(peer.path) &&
+              <Typography component="span" variant="caption" color="text.secondary" sx={{ ml: "auto" }}>转到{peer.label}</Typography>}
           </Button>
+          <Tooltip title={home === key ? "当前启动页" : "设为启动页"}>
+            <IconButton className="page-tools" size="small" aria-pressed={home === key} aria-label={"启动时打开" + label}
+              color={home === key ? "primary" : "default"} onClick={() => chooseHome(key)}><House size={16}/></IconButton>
+          </Tooltip>
           {pinned && pins[0] !== key && <Tooltip title="移到最前">
             <IconButton size="small" aria-label={"置顶" + label} onClick={() => save([key, ...remaining])}><ArrowUpToLine size={15} /></IconButton>
           </Tooltip>}
@@ -264,7 +311,7 @@ function PagePicker({ side, pins, save, close }: { side: boolean; pins: string[]
     </Box>
     <Stack direction="row" alignItems="center" justifyContent="space-between" sx={{ px: 2, py: 1, borderTop: 1, borderColor: "divider" }}>
       <Typography variant="caption" color="text.secondary">用图钉自定义{role === "teaching" ? "助教" : "学生"}{side ? "侧栏" : "顶栏"}</Typography>
-      <Button size="small" onClick={() => save(defaultPins[role])}>恢复默认</Button>
+      <Button size="small" onClick={() => { save(defaultPins[role]); chooseHome("today"); }}>恢复默认</Button>
     </Stack>
   </Dialog>;
 }

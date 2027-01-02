@@ -79,6 +79,7 @@ it("opens a separate window only when requested from the embedded preview", asyn
   mocks.invoke.mockResolvedValue(undefined);
   const file = { id: 71, url: "https://example.test/window.pdf", display_name: "课程.pdf" } as File;
   render(<PreviewModal open files={[file]} />);
+  fireEvent.click(screen.getByRole("button", { name: "预览选项" }));
   fireEvent.click(await screen.findByRole("button", { name: "在独立窗口打开" }));
   await waitFor(() => expect(mocks.invoke).toHaveBeenLastCalledWith("open_file_preview_window", { fileId: 71, title: file.display_name }));
 });
@@ -152,6 +153,7 @@ it("keeps sidebar file previews local even when Canvas is preferred or rendering
   render(<FilePreviewContent files={files} />);
   expect(await screen.findByText(file.url)).toBeInTheDocument();
   expect(screen.queryByRole("group", { name: "预览方式" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "预览选项" }));
   expect(screen.queryByRole("button", { name: "Canvas 预览" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "模拟渲染失败" }));
   expect(await screen.findByText("文件预览失败")).toBeInTheDocument();
@@ -165,6 +167,7 @@ it("opens a cited file in the ordinary modal with its preview mode controls", as
   const pdfSource = { fileId: 57, courseId: 7 };
   const view = render(<PreviewModal open files={files} pdfSource={pdfSource} />);
   expect(await screen.findByText(file.url)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "预览选项" }));
   expect(screen.getByRole("button", { name: "内置预览" })).toHaveAttribute("aria-pressed", "true");
   fireEvent.click(screen.getByRole("button", { name: "Canvas 预览" }));
   expect(await screen.findByText("已连接 Canvas")).toBeInTheDocument();
@@ -172,6 +175,7 @@ it("opens a cited file in the ordinary modal with its preview mode controls", as
   expect(mocks.invoke).not.toHaveBeenCalledWith("open_file_preview_window", expect.anything());
   view.rerender(<PreviewModal open files={files} pdfSource={pdfSource} pageRequest={{ page: 4, key: "citation" }} />);
   expect(await screen.findByText(file.url)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "预览选项" }));
   expect(screen.getByRole("button", { name: "内置预览" })).toHaveAttribute("aria-pressed", "true");
 });
 
@@ -207,6 +211,7 @@ it("starts PPTX in the local viewer without invoking Office conversion or Canvas
   render(<PreviewModal open files={[file]} />);
   expect(await screen.findByText(file.url)).toBeInTheDocument();
   expect(mocks.invoke).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "预览选项" }));
   expect(screen.getByRole("button", { name: "Canvas 预览" })).toBeEnabled();
 });
 
@@ -320,6 +325,7 @@ it("uses a synchronized disk copy without creating another blob or fetching remo
   mocks.invoke.mockResolvedValueOnce(bytes);
   const view = render(<PreviewModal open files={[file]} syncedSource={{ format: "original" }} />);
 
+  fireEvent.click(screen.getByRole("button", { name: "预览选项" }));
   expect(await screen.findByText("本地缓存")).toBeVisible();
   expect(screen.getByRole("button", { name: "内置预览" })).toHaveAttribute("aria-pressed", "true");
   expect(screen.getByRole("button", { name: "Canvas 预览" })).toBeEnabled();
@@ -340,6 +346,7 @@ it.each(["文件已修改", "文件过大"])("falls back to the original preview
 
   render(<PreviewModal open files={[file]} syncedSource={{ format: "original" }} />);
   expect(await screen.findByText(file.url)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "预览选项" }));
   expect(screen.queryByText("本地缓存")).not.toBeInTheDocument();
 });
 
@@ -360,8 +367,6 @@ it("keeps the native preview inside its inset and resizes on idle and online rec
   expect(await screen.findByText("已连接 Canvas")).toBeVisible();
   const opened = calls("open_embedded_file_preview")[0][1];
   expect(opened.bounds).toEqual({ x: 38, y: 127, width: 750, height: 373 });
-  const slot = screen.getByLabelText("Canvas 在线预览");
-  expect(getComputedStyle(slot).inset).toBe("12px");
   expect(getComputedStyle(screen.getByRole("dialog")).borderRadius).toBe("12px");
 
   fireEvent(window, new Event("blur"));

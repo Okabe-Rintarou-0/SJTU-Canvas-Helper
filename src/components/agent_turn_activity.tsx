@@ -4,7 +4,9 @@ import LightbulbOutlinedIcon from "@mui/icons-material/LightbulbOutlined";
 import AccountTreeOutlinedIcon from "@mui/icons-material/AccountTreeOutlined";
 import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
 import { Box, Stack, Typography } from "@mui/material";
-import type { CanvasAgentActivity, CanvasAgentChatMessage, CanvasAgentSubagent, CanvasAgentToolCall } from "../lib/model";
+import { Fragment } from "react";
+import AgentInteractionCard from "./agent_interaction_card";
+import type { AgentInteraction, CanvasAgentActivity, CanvasAgentChatMessage, CanvasAgentSubagent, CanvasAgentToolCall } from "../lib/model";
 
 const disclosure = {
   display: "flex", alignItems: "center", gap: 0.75, py: 0.5,
@@ -42,6 +44,11 @@ function ToolDetails({ tool }: { tool: CanvasAgentToolCall }) {
           <Box component="dd" sx={{ m: 0 }}>{entries.map(([key, value]) => `${paramNames[key] ?? key} ${value}`).join(" · ")}</Box>
         </Stack>
       )}
+      {tool.detail && <Box component="dd" sx={{ m: 0, minWidth: 0 }}>
+        <Box component="pre" dir="ltr" sx={{ maxHeight: 280, m: 0, overflow: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere", userSelect: "text" }}>
+          {tool.detail}
+        </Box>
+      </Box>}
       {tool.status !== "running" && (
         <Stack component="div" direction="row" spacing={1.25}>
           <Box component="dt" sx={{ flexShrink: 0 }}>结果</Box>
@@ -125,25 +132,38 @@ function ActivityEntry({ activity, live, thinking }: { activity: CanvasAgentActi
   );
 }
 
-export default function AgentTurnActivity({ message }: { message: CanvasAgentChatMessage }) {
+export default function AgentTurnActivity({ message, agent, pending }: {
+  message: CanvasAgentChatMessage; agent?: string; pending?: AgentInteraction[];
+}) {
   const activities = (message.activities ?? []).filter((item) => item.kind !== "plan" || item.steps.length);
-  if (!activities.length) return null;
+  const history = message.interactions ?? [];
+  if (!activities.length && !history.length && !pending?.length) return null;
+  const records = (id?: string) => history.filter(request => id ? request.afterActivityId === id :
+    !activities.some(step => step.id === request.afterActivityId)).map(request =>
+      <AgentInteractionCard key={request.id} request={request} response={request.response} agent={agent} />);
   const calls = activities.filter(({ kind }) => kind === "tool").length;
   const subagents = activities.filter(({ kind }) => kind === "subagent").length;
   return (
-    <Box component="details" open={!!message.pending} sx={{ mb: 1.5, color: "text.secondary" }}>
+    <Box sx={{ mb: 1.5 }}>
+    {(!!activities.length || !!history.length) && <Box component="details" open={!!message.pending} sx={{ color: "text.secondary" }}>
       <Box component="summary" sx={disclosure}>
         <ChevronRightRoundedIcon className="agent-chevron" aria-hidden />
         <Typography variant="body2" component="span" fontWeight={600}>工作过程</Typography>
         <Typography variant="caption" component="span" sx={{ ml: 0.5 }}>
-          {activities.length} 个步骤{calls > 0 && ` · ${calls} 次工具调用`}{subagents > 0 && ` · ${subagents} 个子 Agent`}
+          {activities.length + history.length} 个步骤{calls > 0 && ` · ${calls} 次工具调用`}{subagents > 0 && ` · ${subagents} 个子 Agent`}
         </Typography>
       </Box>
       <Box sx={{ ml: 1, mt: 0.25, pl: 1.25, borderLeft: 1, borderColor: "divider" }}>
         {activities.map((activity, index) => (
-          <ActivityEntry key={activity.id} activity={activity} live={!!message.pending} thinking={!!message.pending && index === activities.length - 1} />
+          <Fragment key={activity.id}>
+            <ActivityEntry activity={activity} live={!!message.pending} thinking={!!message.pending && index === activities.length - 1} />
+            {records(activity.id)}
+          </Fragment>
         ))}
+        {records()}
       </Box>
+    </Box>}
+    {pending?.map(request => <AgentInteractionCard key={request.id} request={request} agent={agent} />)}
     </Box>
   );
 }

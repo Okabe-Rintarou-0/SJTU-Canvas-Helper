@@ -4,7 +4,7 @@ import { assetLabel, videoSyncConflicts, videoSyncItemKey, type VideoSyncPlanIte
 import { PathSegments } from "./video_sync_fields";
 
 const states = [["new", "待同步"], ["current", "已最新"], ["unavailable", "不可用"]] as const;
-const materialLabels = { video: "视频", ppt: "PPT PDF", subtitle: "字幕 SRT" };
+const materialLabels = { composite: "合成机位", video: "视频", ppt: "PPT PDF", subtitle: "字幕 SRT" };
 
 export default function VideoSyncReview({ request, path, plan, selected, onSelect }: {
   request: VideoSyncRequest;

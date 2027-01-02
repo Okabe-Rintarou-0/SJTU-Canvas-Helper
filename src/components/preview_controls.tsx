@@ -1,14 +1,18 @@
+import { shortcuts } from "../lib/shortcuts";
 import { Box, CircularProgress, IconButton, InputBase, Stack, Tooltip, Typography } from "@mui/material";
 import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, Minus, Plus, Search, WrapText, X } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import type { PreviewZoom } from "./use_preview_zoom";
 
 export function PreviewButton({ label, children, onClick, disabled, action, pressed, hint }: {
   label: string; children: ReactNode; onClick: () => void; disabled?: boolean; action?: string; pressed?: boolean; hint?: string;
 }) {
-  return <Tooltip title={hint ?? label} enterDelay={450}>
+  const shortcut = action && action in shortcuts ? shortcuts[action as keyof typeof shortcuts] : undefined;
+  const key = typeof shortcut === "object" ? shortcut : undefined;
+  return <Tooltip title={key ? (hint ?? label) + "  " + key.label : hint ?? label} enterDelay={450}>
     <span style={{ display: "inline-flex", flexShrink: 0 }}>
-      <IconButton size="small" aria-label={label} aria-pressed={pressed} data-preview-action={action}
+      <IconButton size="small" aria-label={label} aria-keyshortcuts={key?.aria} aria-pressed={pressed} data-preview-action={action}
         onClick={onClick} disabled={disabled} sx={{
           width: 30, height: 30, borderRadius: "7px", color: pressed ? "primary.main" : "text.secondary",
           bgcolor: pressed ? "action.selected" : undefined, "& svg": { width: 17, height: 17 },
@@ -23,7 +27,15 @@ export function WrapButton({ wrap, onToggle }: { wrap: boolean; onToggle: () => 
     hint={wrap ? "关闭自动换行" : "开启自动换行"}><WrapText /></PreviewButton>;
 }
 
+export const PreviewToolsHost = createContext<HTMLDivElement | null>(null);
+
 export function PreviewToolbar({ children }: { children: ReactNode }) {
+  const host = useContext(PreviewToolsHost);
+  if (host) return createPortal(
+    <Stack role="group" aria-label="阅读工具" direction="row" alignItems="center"
+      sx={{ gap: .25, flexWrap: "nowrap", width: "max-content", fontVariantNumeric: "tabular-nums" }}>
+      {children}
+    </Stack>, host);
   return <Stack role="group" aria-label="阅读工具" direction="row" alignItems="center" justifyContent="center"
     sx={{ minHeight: 38, flexShrink: 0, flexWrap: "wrap", px: 0.75, py: 0.5, gap: 0.75,
       borderBottom: 1, borderColor: "divider", bgcolor: "background.paper", fontVariantNumeric: "tabular-nums" }}>
@@ -67,17 +79,17 @@ export function PageControls({ page, count, onJump }: { page: number; count: num
 export function ZoomControls({ zoom, resetLabel = "适应宽度" }: { zoom: PreviewZoom; resetLabel?: string }) {
   const { scale, change, min, max } = zoom;
   return <Stack direction="row" alignItems="center">
-    <PreviewButton label="缩小" action="zoom-out" hint="缩小 (Ctrl/⌘ −)" disabled={scale <= min}
+    <PreviewButton label="缩小" action="zoom-out" disabled={scale <= min}
       onClick={() => change(scale - 0.1)}><Minus /></PreviewButton>
-    <Tooltip title={resetLabel + " (Ctrl/⌘ 0)"}>
-      <Box component="button" type="button" aria-label={resetLabel} data-preview-action="reset"
+    <Tooltip title={resetLabel + "  " + shortcuts.reset.label}>
+      <Box component="button" type="button" aria-label={resetLabel} aria-keyshortcuts={shortcuts.reset.aria} data-preview-action="reset"
         onClick={() => change(1)}
         sx={{ minWidth: 48, height: 27, border: 0, bgcolor: "transparent", color: "text.primary", borderRadius: "6px",
           font: "inherit", fontSize: 13, cursor: "pointer", "&:hover": { bgcolor: "action.hover" } }}>
         {Math.round(scale * 100)}%
       </Box>
     </Tooltip>
-    <PreviewButton label="放大" action="zoom-in" hint="放大 (Ctrl/⌘ +)" disabled={scale >= max}
+    <PreviewButton label="放大" action="zoom-in" disabled={scale >= max}
       onClick={() => change(scale + 0.1)}><Plus /></PreviewButton>
   </Stack>;
 }
@@ -114,7 +126,7 @@ export function FindControls({ query, onChange, index, count, onMove, searching,
     onChange("");
   };
   return <>
-    <PreviewButton label="搜索" hint="搜索 (Ctrl/⌘ F)" action="find" pressed={open}
+    <PreviewButton label="搜索" action="find" pressed={open}
       onClick={() => { setOpen(true); input.current?.focus(); input.current?.select(); }}>
       <Search />
     </PreviewButton>

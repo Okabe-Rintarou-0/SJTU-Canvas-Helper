@@ -15,6 +15,7 @@ function displayAnswer(field: AgentInteractionField, value: AgentInteractionValu
 
 export default function AgentInteractionCard({ request, agent, response }: { request: AgentInteraction; agent?: string; response?: AgentInteractionResponse }) {
   const fields = request.schema?.properties ?? {};
+  const decisions = request.approval ? fields.decision?.oneOf : undefined;
   const [values, setValues] = useState<Record<string, AgentInteractionValue>>(() => initialValues(fields));
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string>();
@@ -24,9 +25,9 @@ export default function AgentInteractionCard({ request, agent, response }: { req
       : response.action === "accept" ? request.approval ? "已授权" : "已回答"
       : response.action === "decline" ? request.approval ? "已拒绝" : "已跳过" : "已取消";
     const answers = response.action === "accept" ? response.content ?? {} : {};
-    return <Stack spacing={0.75} sx={{ border: 1, borderColor: "divider", borderRadius: 1, p: 1.5, minWidth: 0 }}>
-      <Typography variant="caption" color="text.secondary">{status}</Typography>
-      <Typography variant="body2" sx={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{request.message}</Typography>
+    return <Stack spacing={0.25} sx={{ ml: 3, py: .5, minWidth: 0 }}>
+      <Typography variant="caption" fontWeight={600} color={request.approval && response.action === "accept" ? "success.main" : "text.secondary"}>{status}</Typography>
+      <Typography variant="body2" sx={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: 180, overflowY: "auto" }}>{request.message}</Typography>
       {Object.entries(fields).flatMap(([key, field]) => answers[key] === undefined ? [] : [
         <Box key={key} sx={{ minWidth: 0 }}>
           <Typography variant="caption" color="text.secondary">{field.title || key}</Typography>
@@ -35,11 +36,11 @@ export default function AgentInteractionCard({ request, agent, response }: { req
       ])}
     </Stack>;
   }
-  const respond = async (action: "accept" | "decline" | "cancel") => {
+  const respond = async (action: "accept" | "decline" | "cancel", decision?: string) => {
     setSubmitting(true);
     setError(undefined);
     try {
-      const content = request.approval || action !== "accept" ? null : Object.fromEntries(Object.entries(fields).flatMap(([key, field]) => {
+      const content = decision ? { decision } : request.approval || action !== "accept" ? null : Object.fromEntries(Object.entries(fields).flatMap(([key, field]) => {
         const value = values[key];
         if (field.type === "array") return required.has(key) || Array.isArray(value) && value.length ? [[key, value ?? []]] : [];
         if (value === undefined || value === "" && (field.type !== "string" || !required.has(key))) return [];
@@ -51,11 +52,13 @@ export default function AgentInteractionCard({ request, agent, response }: { req
       setSubmitting(false);
     }
   };
-  return <Box component="form" onSubmit={(event) => { event.preventDefault(); void respond("accept"); }}
+  return <Box component="form" onSubmit={(event) => { event.preventDefault(); if (!decisions) void respond("accept"); }}
     sx={{ border: 1, borderColor: "divider", borderRadius: 1, p: 1.5, minWidth: 0 }}>
     <Stack spacing={1.25}>
       <Typography variant="caption" color="text.secondary">{agent && `${agent} · `}{request.approval ? "等待授权" : "需要你的回复"}</Typography>
-      <Typography variant="body2" sx={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{request.message}</Typography>
+      <Typography variant="body2" sx={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere",
+        ...(request.approval && { maxHeight: "min(34vh, 320px)", overflowY: "auto", userSelect: "text",
+          fontFamily: "monospace", bgcolor: "action.hover", px: 1, py: .75, borderRadius: 1 }) }}>{request.message}</Typography>
       {!request.approval && Object.entries(fields).map(([key, field]) => {
         if (field.type === "array") {
           const selected = Array.isArray(values[key]) ? values[key] : [];
@@ -92,7 +95,10 @@ export default function AgentInteractionCard({ request, agent, response }: { req
       <Stack direction="row" spacing={0.5} justifyContent="flex-end" flexWrap="wrap">
         <Button size="small" color="inherit" disabled={submitting} onClick={() => void respond("cancel")}>取消</Button>
         <Button size="small" color="inherit" disabled={submitting} onClick={() => void respond("decline")}>{request.approval ? "拒绝" : "跳过"}</Button>
-        <Button size="small" type="submit" variant="contained" disabled={submitting}>{request.approval ? "允许本次" : "提交"}</Button>
+        {decisions ? decisions.map(({ const: value, title }) =>
+          <Button key={value} type="button" size="small" variant={value === "once" ? "contained" : "outlined"}
+            disabled={submitting} onClick={() => void respond("accept", value)}>{title}</Button>)
+          : <Button size="small" type="submit" variant="contained" disabled={submitting}>{request.approval ? "允许本次" : "提交"}</Button>}
       </Stack>
     </Stack>
   </Box>;

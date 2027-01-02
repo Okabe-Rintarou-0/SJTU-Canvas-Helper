@@ -1,16 +1,23 @@
+import { usePlayerFullscreen } from "./use_player_fullscreen";
+import { usePageContext } from "../lib/page_agent_context";
+import { useClassAudio, type ClassClip } from "../lib/class_audio";
+import { DownloadIcon } from "../lib/action_icons";
+import { EXTERNAL_AGENT_NAMES, externalAgentEnabled, type ExternalAgentProvider } from "../lib/external_agents";
+import { Menu, MenuItem } from "@mui/material";
+import ArrowDropDownRoundedIcon from "@mui/icons-material/ArrowDropDownRounded";
+import AgentProviderIcon from "./agent_provider_icon";
 import SubtitlesOutlinedIcon from "@mui/icons-material/SubtitlesOutlined";
 import { canvasAgentSession, type AgentEvent } from "../lib/canvas_agent_session";
 import type { AgentReference } from "../lib/agent_references";
 import VideoPlayerControls, { PlayerIcon, PlayerPill, type PlayerPanel } from "./video_player_controls";
 import CheckRoundedIcon from "@mui/icons-material/CheckRounded";
 import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
-import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
 import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
 import SwapHorizRoundedIcon from "@mui/icons-material/SwapHorizRounded";
 import ChatBubbleOutlineRoundedIcon from "@mui/icons-material/ChatBubbleOutlineRounded";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { Alert, Box, Button, Chip, CircularProgress, Card, Dialog, DialogActions, DialogContent, DialogTitle, Divider, FormControlLabel, IconButton, Popover, Slider, Stack, Switch, Tooltip, Typography } from "@mui/material";
+import { Alert, Box, Button, Chip, CircularProgress, Card, Dialog, DialogActions, DialogContent, DialogTitle, Divider, FormControlLabel, IconButton, Popover, Slider, Stack, Switch, Typography } from "@mui/material";
 import Draggable from "react-draggable";
 import { surfaceCardSx } from "../lib/styles";
 import { getConfig } from "../lib/config";
@@ -25,7 +32,7 @@ import PlaybackProxyAlert from "./playback_proxy_alert";
 import { recordingTopic, validVideoTopic } from "../lib/video_topics";
 import { alignedTime, audioOffset, chapterAt, hasKnownAudio, observeSilentVideo, playbackTime, recordingEdges, subtitleCues, suggestedAudioTrack, synchronizeMedia, videoRates, watchPlaybackAfterRateChange } from "../lib/video_playback";
 import { bestPlaybackSource, canPlayRecording, openVideoCloudFile, playbackSources, sourceLabels, videoSyncKeys, type PlaybackSource, type VideoMediaUrl, type VideoSyncStatus } from "../lib/video_sync";
-import { exitVideoPictureInPicture, isVideoInPictureInPicture, restoreVideoPictureInPicture } from "../lib/video_picture_in_picture";
+import { exitVideoPictureInPicture, isVideoInPictureInPicture, restoreVideoPictureInPicture, supportsVideoPictureInPicture } from "../lib/video_picture_in_picture";
 import type { DownloadCourse } from "../lib/downloads";
 
 function playbackURL(url: string, port: number, source: CanvasVideo["source"]): string {
@@ -44,13 +51,19 @@ function playbackURL(url: string, port: number, source: CanvasVideo["source"]): 
 type PlayerProps = {
   course?: DownloadCourse; referenceCourseId?: number; account?: string; syncStatus?: VideoSyncStatus; initialSource?: PlaybackSource;
   session: VideoSession; initialKey: string; seconds?: number; seekRequest?: string; compact?: boolean; visible?: boolean;
+  onPictureInPictureChange?: (floating: boolean) => void;
+  onProgressTime?: (key: string, seconds: number) => void;
   onActiveChange?: (key: string) => void; topics?: Record<string, string>;
   onTopicChange?: (key: string, topic: string) => void; onClose: () => void; onSummarize?: (video: CanvasVideo) => void;
   onDownload?: (video: CanvasVideo, track: number) => void;
   recordingReference?: (video: CanvasVideo) => AgentReference | undefined;
   onOpenProofread?: (id: string) => void;
-  onAsk?: (video: CanvasVideo, timeMs: number) => boolean;
+  onAsk?: (video: CanvasVideo, timeMs: number, clip?: ClassClip) => boolean;
 };
+
+// Raw tracks use numbers 1–100. The composite is a playback choice only.
+const compositeIndex = 100;
+const cameraLabel = (index: number) => index === compositeIndex ? "合成机位" : "机位 " + (index + 1);
 
 export default function VideoLibraryPlayer(props: PlayerProps) {
   const { session, course, onClose } = props;
@@ -65,7 +78,7 @@ type PlaybackPrompt = { key: string; kind: "leading" | "trailing" | "ended" | "t
 const subtitleLabels = { canvas: "Canvas 原始字幕", canvasAi: "Canvas AI+", local: "AI 精校字幕" };
 const emptyPlayback = { paused: true, time: 0, duration: 0, buffered: [] as { start: number; end: number }[] };
 
-function PlayerSession({ session, course, referenceCourseId, account, syncStatus, initialSource, initialKey, seconds = 0, seekRequest, compact, visible = true, onActiveChange, topics = {}, onTopicChange, onClose, onSummarize, onDownload, onAsk, recordingReference, onOpenProofread }: PlayerProps) {
+function PlayerSession({ session, course, referenceCourseId, account, syncStatus, initialSource, initialKey, seconds = 0, seekRequest, compact, visible = true, onPictureInPictureChange, onProgressTime, onActiveChange, topics = {}, onTopicChange, onClose, onSummarize, onDownload, onAsk, recordingReference, onOpenProofread }: PlayerProps) {
   const [active, setActive] = useState(() => session.videos.some((v) => recordingKey(v) === initialKey) ? initialKey : recordingKey(session.videos.find((v) => canPlayRecording(v, syncStatus)) ?? session.videos[0]));
   useEffect(() => { onActiveChange?.(active); }, [active, onActiveChange]);
   const [tracks, setTracks] = useState<VideoPlayInfo[]>([]);
@@ -101,10 +114,10 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
   const [muted, setMuted] = useState(false);
   const [playback, setPlayback] = useState(emptyPlayback);
   const [controlsAwake, setControlsAwake] = useState(true);
-  const [fullscreen, setFullscreen] = useState(false);
   const [panel, setPanel] = useState<{ key: PlayerPanel; anchor: HTMLButtonElement }>();
   const panelId = useId();
   const stageRef = useRef<HTMLDivElement>(null);
+  const { fullscreen, toggleFullscreen } = usePlayerFullscreen(stageRef, visible, setSourceNotice);
   const stopResize = useRef<() => void>();
   const clickTimer = useRef<number>();
   const idleTimer = useRef<number>();
@@ -132,6 +145,9 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
   activeRef.current = active;
   const mounted = useRef(true);
   const [loading, setLoading] = useState(false);
+  const [buffering, setBuffering] = useState(true);
+  const [seekTarget, setSeekTarget] = useState<number | undefined>(seconds > 0 ? seconds : undefined);
+  const [slow, setSlow] = useState(false);
   const [error, setError] = useState("");
   const [proxyError, setProxyError] = useState<PlaybackProxyError>();
   const [retry, setRetry] = useState(0);
@@ -184,7 +200,7 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
   const secondaryUrl = mediaKey === active ? cameraUrl(secondary) : undefined;
   const choiceKey = active + ":" + main;
   const fallbackUrl = cameraUrl(0);
-  const cloudFile = syncStatus?.[active]?.find((entry) => entry.target === "cloud" && entry.asset.kind === "video" && entry.asset.track === main + 1);
+  const cloudFile = syncStatus?.[active]?.find((entry) => entry.target === "cloud" && (main === compositeIndex ? entry.asset.kind === "composite" : entry.asset.kind === "video" && entry.asset.track === main + 1));
   const autoAudio = main > 0 && !!fallbackUrl && (primarySource === "online"
     ? suggestedAudioTrack(main, true, tracks[main]) === 0
     : media.some((entry) => entry.url === mainUrl && entry.needsAudio));
@@ -197,11 +213,21 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
     remember();
     setAudioChoices((previous) => ({ ...previous, [choiceKey]: index }));
   };
+  const clip = useClassAudio(audioUrl ? useSecondaryAudio ? subRef : audioRef : mainRef, onAsk ? audioUrl || mainUrl : undefined, false);
+  const item = visible && onAsk ? recordingReference?.(video) : undefined;
+  usePageContext(item?.kind === "video" ? { references: [item] } : undefined, () => {
+    if (item?.kind !== "video") return {};
+    const seconds = mainRef.current?.currentTime;
+    if (mediaKey !== active || seconds == null || !Number.isFinite(seconds)) return { references: [item] };
+    const timeMs = Math.max(0, Math.round(seconds * 1000));
+    return { references: [{ ...item, id: item.id + ":" + timeMs, timeMs }] };
+  });
   const askAtCurrentTime = () => {
     const element = mainRef.current;
     if (!element || !Number.isFinite(element.currentTime)) return;
     const timeMs = Math.max(0, Math.round(element.currentTime * 1000));
-    const opened = onAsk?.(video, timeMs);
+    const audio = clip();
+    const opened = audio ? onAsk?.(video, timeMs, audio) : onAsk?.(video, timeMs);
     if (!opened) return;
     setPanel(undefined);
     if (fullscreen) void toggleFullscreen();
@@ -242,6 +268,33 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
     installTrack(key, track, topic);
     setProofreading({ key, running: false, message: "已更新本节精校字幕" });
   }), [installTrack]);
+
+  const [proofreadMenu, setProofreadMenu] = useState<HTMLElement | null>(null);
+  const [providers, setProviders] = useState<ExternalAgentProvider[]>();
+  useEffect(() => {
+    if (!proofreadMenu) return;
+    let stale = false;
+    setProviders(undefined);
+    void Promise.all([invoke<ExternalAgentProvider[]>("list_external_agents"), getConfig()]).then(([items, config]) => {
+      if (!stale) setProviders(items.filter(item => externalAgentEnabled(item, config)));
+    }).catch(() => { if (!stale) setProviders([]); });
+    return () => { stale = true; };
+  }, [proofreadMenu]);
+  useEffect(() => { setProofreadMenu(null); }, [active]);
+  const proofreadExternally = async (provider: ExternalAgentProvider) => {
+    setProofreadMenu(null);
+    const reference = recordingReference?.(video);
+    if (!reference || reference.kind !== "video" || reference.recordingKey !== active) return;
+    setPanel(undefined);
+    if (fullscreen) void toggleFullscreen();
+    try {
+      const title = [video.courseBeginTime?.slice(0, 16), video.videoName || session.title, "字幕精校"].filter(Boolean).join(" · ");
+      const id = await canvasAgentSession.proofreadWithAgent(provider, reference, title, account);
+      if (mounted.current && activeRef.current === active) onOpenProofread?.(id);
+    } catch (error) {
+      if (mounted.current) setProofreading({ key: active, running: false, error: true, message: videoErrorMessage(error) });
+    }
+  };
 
   const proofread = async () => {
     if (proofreadRequest.current) return;
@@ -309,8 +362,11 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
     if (!pending) return;
     const { duration, seekable } = element;
     const target = Number.isFinite(duration) && duration > 0 ? Math.min(pending.seconds, duration) : pending.seconds;
-    if (Math.abs(element.currentTime - target) < 0.05) {
-      if (element.readyState >= 1 && !element.seeking) pendingSeeks.current.delete(element);
+    if (Math.abs(element.currentTime - target) < (pending.issued ? 0.25 : 0.05)) {
+      if (element.readyState >= 1 && !element.seeking) {
+        pendingSeeks.current.delete(element);
+        if (element === mainRef.current && element.readyState >= 2) setSeekTarget(undefined);
+      }
       return;
     }
     if (element.seeking || (!retry && pending.issued)) return;
@@ -329,6 +385,9 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
     if (!element) return;
     pendingSeeks.current.set(element, { seconds, issued: false });
     applyPendingSeek(element);
+    if (element === mainRef.current) {
+      setSeekTarget(seconds > 0 && pendingSeeks.current.has(element) ? seconds : undefined);
+    }
   };
 
   const vtt = useMemo(() => subtitleSrt ? srtToVtt(subtitleSrt) : "", [subtitleSrt]);
@@ -357,6 +416,7 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
     setPreferredSource(initialSource);
     setFailedUrls([]);
     seek.current = seconds;
+    setSeekTarget(seconds > 0 ? seconds : undefined);
     playbackStates.current.clear();
     if (session.videos.some((v) => recordingKey(v) === initialKey)) setActive(initialKey);
     if (active === initialKey) {
@@ -368,17 +428,47 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialKey, initialSource, seconds, seekRequest]);
 
+  const [floating, setFloating] = useState(false);
+  const pipHandler = useRef(onPictureInPictureChange);
+  pipHandler.current = onPictureInPictureChange;
   useEffect(() => {
-    if (visible) return;
+    const video = mainRef.current;
+    if (!video) return;
+    let inPip = false;
+    const update = (next: boolean) => {
+      if (next === inPip) return;
+      inPip = next;
+      setFloating(next);
+      pipHandler.current?.(next);
+    };
+    const enter = () => update(true);
+    const leave = () => update(false);
+    const syncMode = () => update(isVideoInPictureInPicture(video));
+    video.addEventListener("enterpictureinpicture", enter);
+    video.addEventListener("leavepictureinpicture", leave);
+    video.addEventListener("webkitpresentationmodechanged", syncMode);
+    syncMode();
+    return () => {
+      video.removeEventListener("enterpictureinpicture", enter);
+      video.removeEventListener("leavepictureinpicture", leave);
+      video.removeEventListener("webkitpresentationmodechanged", syncMode);
+      leave();
+    };
+  }, [active, main, mainRef, mainUrl, probeSilence]);
+
+  useEffect(() => {
+    if (visible || floating) return;
     setPanel(undefined);
     mainRef.current?.pause();
     subRef.current?.pause();
     audioRef.current?.pause();
-  }, [visible, mainRef, subRef, audioRef]);
+  }, [visible, floating, mainRef, subRef, audioRef]);
 
   useEffect(() => {
     let cancelled = false;
     setMediaKey(active);
+    setBuffering(true);
+    setSeekTarget(seek.current > 0 ? seek.current : undefined);
     setPlayback(emptyPlayback);
     setPanel(undefined);
     setLoading(true); setSubtitleLoading(true); setSubtitleError(false); setSubtitleSource(undefined); setError(""); setProxyError(undefined); setDownloadNotice(""); setSourceNotice(""); setTracks([]); setOnlineUrls([]); setMedia([]); setFailedUrls([]); setSubtitle(undefined); setSubtitleSrt(""); setSubtitleVersions([]); setShowChatter(false); setMain(0); setSecondary(-1);
@@ -386,11 +476,16 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
       let cached: VideoMediaUrl[] = [];
       let config: Awaited<ReturnType<typeof getConfig>>;
       try {
-        config = await getConfig();
-        if (account) {
-          const entries = await invoke<VideoMediaUrl[]>("get_video_media", { account, keys: videoSyncKeys(video) }).catch(() => []);
-          if (Array.isArray(entries)) cached = entries;
-        }
+        // Resolve the online stream concurrently, without blocking local playback
+        // or leaving an unhandled rejection if the user switches recordings.
+        const online = resolveRecording(video).then(result => ({ result }), reason => ({ reason }));
+        const [settings, entries] = await Promise.all([
+          getConfig(),
+          account ? invoke<VideoMediaUrl[]>("get_video_media", { account, keys: videoSyncKeys(video) }).catch(() => []) : [],
+        ]);
+        config = settings;
+        if (Array.isArray(entries)) cached = entries.map(entry => entry.asset.kind === "composite"
+          ? { ...entry, asset: { kind: "video", track: compositeIndex + 1 } } : entry);
         if (cached.length) await preparePlaybackProxy(config.proxy_port);
         if (cancelled) return;
         setMedia(cached);
@@ -399,7 +494,10 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
           setMain(cached.some((entry) => entry.target === first.target && entry.asset.kind === "video" && entry.asset.track === 1) ? 0 : first.asset.track - 1);
           setLoading(false);
         }
-        const { info, source } = await resolveRecording(video);
+        const resolution = await online;
+        if (cancelled) return;
+        if ("reason" in resolution) throw resolution.reason;
+        const { info, source } = resolution.result;
         const next = info.videoPlayResponseVoList.map((track) => playbackURL(track.rtmpUrlHdv, config.proxy_port, source));
         if (next.some((url) => url.startsWith("http://localhost:" + config.proxy_port + "/"))) {
           await preparePlaybackProxy(config.proxy_port);
@@ -458,12 +556,12 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
   // The proxy is shared with classroom live playback; App stops it when exiting.
   useEffect(() => {
     const primary = mainRef.current;
-    if (!primary || !visible) return;
+    if (!primary || (!visible && !floating)) return;
     const followers: { element: HTMLVideoElement; offset: number }[] = [];
     if (subRef.current && (sync || useSecondaryAudio)) followers.push({ element: subRef.current, offset: useSecondaryAudio ? offset : 0 });
     if (audioRef.current) followers.push({ element: audioRef.current, offset });
     return synchronizeMedia(primary, followers);
-  }, [mainUrl, secondaryUrl, audioUrl, sync, useSecondaryAudio, offset, visible, main, secondary, mainRef, subRef, audioRef]);
+  }, [mainUrl, secondaryUrl, audioUrl, sync, useSecondaryAudio, offset, visible, floating, main, secondary, mainRef, subRef, audioRef]);
 
   useEffect(() => {
     const element = mainRef.current;
@@ -498,7 +596,7 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
     const saved = playbackStates.current.get(index);
     seekElement(element, saved?.time ?? seek.current);
     element.playbackRate = rateRef.current;
-    if (!visible || (saved ? saved.paused : compact)) element.pause();
+    if ((!visible && !floating) || (saved ? saved.paused : compact)) element.pause();
     else void element.play().catch(() => {});
   };
   const changeMain = (next: number) => {
@@ -559,7 +657,19 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
       else startPrompt("tail");
     }
   };
+  const waiting = visible && !error && (loading || (!!mainUrl && (buffering || seekTarget !== undefined)));
+  useEffect(() => {
+    setSlow(false);
+    if (!waiting) return;
+    const timer = window.setTimeout(() => setSlow(true), 9000);
+    return () => window.clearTimeout(timer);
+  }, [waiting, active, retry, seekRequest]);
   const updatePlayback = (element: HTMLVideoElement) => {
+    if (element.readyState >= 1 && Number.isFinite(element.currentTime)) onProgressTime?.(active, element.currentTime);
+    if (element.readyState >= 2 && !element.seeking) {
+      setBuffering(false);
+      if (!pendingSeeks.current.has(element)) setSeekTarget(undefined);
+    }
     const ranges = element.buffered;
     setPlayback({
       paused: element.paused, time: element.currentTime,
@@ -606,19 +716,8 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
     window.clearTimeout(clickTimer.current);
     stopResize.current?.();
   }, [active]);
-  useEffect(() => {
-    const onFullscreen = () => { setFullscreen(document.fullscreenElement === stageRef.current); wake(); };
-    document.addEventListener("fullscreenchange", onFullscreen);
-    return () => document.removeEventListener("fullscreenchange", onFullscreen);
-  }, [wake]);
+  useEffect(() => { if (fullscreen) wake(); }, [fullscreen, wake]);
 
-  const toggleFullscreen = async () => {
-    const stage = stageRef.current;
-    try {
-      if (document.fullscreenElement === stage) await document.exitFullscreen?.();
-      else await stage?.requestFullscreen?.();
-    } catch (error) { setSourceNotice(videoErrorMessage(error)); }
-  };
   const togglePlay = () => {
     wake();
     const element = mainRef.current;
@@ -652,7 +751,7 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
         if ((compact || event.target.closest("aside, header")) && !stageRef.current?.contains(event.target)) return;
       }
       const pane = mainRef.current?.closest("[data-pane]");
-      if (pane && document.querySelector("[data-pane=secondary]") && !pane.contains(event.target as Node)) return;
+      if (pane && !pane.hasAttribute("data-active-pane")) return;
       const shortcut = event.code === "Space" ? " " : event.key.toLowerCase();
       if (shortcut === " " && event.target instanceof Element && event.target.closest("button, a, summary, [role=button]")) return;
       const element = mainRef.current;
@@ -668,7 +767,7 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
           if (next !== undefined) changeRate(next);
           break;
         }
-        case "f": void toggleFullscreen(); break;
+        case "f": if (!event.repeat) void toggleFullscreen(); break;
         case "m": toggleMute(); break;
         case "c": setCaptions((previous) => !previous); break;
         default: return;
@@ -833,14 +932,14 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
     camera: <>
       {panelHeading("主机位")}
       <Stack direction="row" flexWrap="wrap" gap={0.5}>{cameraIndices.map((index) =>
-        choice(`机位 ${index + 1}`, main === index, () => { if (main !== index) changeMain(index); }))}</Stack>
+        choice(cameraLabel(index), main === index, () => { if (main !== index) changeMain(index); }))}</Stack>
       {cameraIndices.length > 1 && <>
         {panelDivider}
         {panelHeading("副屏")}
         <Stack direction="row" flexWrap="wrap" gap={0.5}>
           {choice("关闭副屏", secondary < 0, () => changeSecondary(-1))}
           {cameraIndices.filter((index) => main !== index).map((index) =>
-            choice(`副屏机位 ${index + 1}`, secondary === index, () => changeSecondary(index)))}
+            choice("副屏" + cameraLabel(index), secondary === index, () => changeSecondary(index)))}
         </Stack>
         {secondary >= 0 && subtleAction("交换主副屏", () => changeMain(secondary))}
       </>}
@@ -852,7 +951,7 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
       </>}
       {(audioUrl || quietSuggestion || (!audioUrl && main > 0 && fallbackUrl)) && panelDivider}
       {audioUrl && <Stack direction="row" flexWrap="wrap" alignItems="center" justifyContent="space-between" gap={0.5}>
-        <Typography sx={{ fontSize: 12, color: "rgba(255,255,255,.72)" }}>已借用机位 {chosenAudio + 1} 声音</Typography>
+        <Typography sx={{ fontSize: 12, color: "rgba(255,255,255,.72)" }}>已借用{cameraLabel(chosenAudio)} 声音</Typography>
         {subtleAction("恢复当前机位原声", () => borrowAudio(-1))}
       </Stack>}
       {quietSuggestion && subtleAction("检测到无声 · 借用机位 1 声音", () => borrowAudio(0))}
@@ -899,7 +998,7 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
         <Stack direction="row" flexWrap="wrap" gap={0.5}>
           {choice("当前机位原声", !audioUrl, () => chooseAudio(-1))}
           {cameraIndices.filter((index) => index !== main).map((index) =>
-            choice(`借用机位 ${index + 1} 声音`, !!audioUrl && chosenAudio === index, () => chooseAudio(index)))}
+            choice("借用" + cameraLabel(index) + " 声音", !!audioUrl && chosenAudio === index, () => chooseAudio(index)))}
         </Stack>
       </>}
       {audioUrl && <>
@@ -952,13 +1051,29 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
   return <Card sx={{ ...surfaceCardSx, minWidth: 0, p: 1 }}>
     <Stack spacing={0.75}>
       {!fullscreen && alerts}
-      <Box ref={stageRef} aria-label="录像播放画面" onPointerMove={wake} onPointerDown={wake} onKeyDown={wake} sx={{
+      <Box ref={stageRef} data-player-stage="" aria-label="录像播放画面" onPointerMove={wake} onPointerDown={wake} onKeyDown={wake} sx={{
         bgcolor: "#000", aspectRatio: "16/9", position: "relative", overflow: "hidden", borderRadius: "8px", containerType: "inline-size",
         cursor: controlsShown ? undefined : "none", "&:fullscreen": { width: "100%", height: "100%", borderRadius: 0 },
       }}>
-        {loading && <CircularProgress sx={{ position: "absolute", top: "45%", left: "48%" }} />}
+        {waiting && <Stack role="status" direction="row" alignItems="center" spacing={1} sx={{
+          position: "absolute", zIndex: 3, top: "45%", left: "50%", transform: "translate(-50%, -50%)",
+          px: 1.5, py: .9, bgcolor: "rgba(0,0,0,.72)", color: "white", borderRadius: 2, whiteSpace: "nowrap", pointerEvents: "none",
+        }}>
+          <CircularProgress size={16} color="inherit" />
+          <Typography variant="body2">{loading ? "正在获取播放地址" : seekTarget !== undefined ? "正在定位" : "正在缓冲录像"}
+            {seekTarget !== undefined && " · " + playbackTime(seekTarget)}</Typography>
+          {slow && <Button size="small" color="inherit" sx={{ pointerEvents: "auto" }} onClick={() => {
+            seek.current = seekTarget ?? mainRef.current?.currentTime ?? 0;
+            playbackStates.current.clear();
+            setRetry(value => value + 1);
+          }}>重试</Button>}
+        </Stack>}
         {mainUrl && <video key={`${active}:${main}:${mainUrl}:${probeSilence}`} ref={attachMain} src={mainUrl}
           crossOrigin={mainUrl.startsWith("http://localhost:") ? "anonymous" : undefined} playsInline autoPlay={!compact && visible} preload="auto"
+          onLoadStart={() => setBuffering(true)}
+          onWaiting={() => setBuffering(true)}
+          onPlaying={event => updatePlayback(event.currentTarget)}
+          onLoadedData={event => { applyPendingSeek(event.currentTarget); updatePlayback(event.currentTarget); }}
           onLoadedMetadata={(event) => { setError(""); setProxyError(undefined); restore(mainRef.current, main); updatePlayback(event.currentTarget); }}
           onCanPlay={(event) => { applyPendingSeek(event.currentTarget); updatePlayback(event.currentTarget); }}
           onProgress={(event) => { applyPendingSeek(event.currentTarget); updatePlayback(event.currentTarget); }}
@@ -997,7 +1112,7 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
               position: "absolute", inset: "0 0 auto", color: "white", px: 0.5, opacity: 0,
               transition: "opacity 180ms", background: "linear-gradient(rgba(0,0,0,.85), transparent)",
             }}>
-              <Typography variant="caption" noWrap sx={{ mr: "auto" }}>机位 {secondary + 1}</Typography>
+              <Typography variant="caption" noWrap sx={{ mr: "auto" }}>{cameraLabel(secondary)}</Typography>
               <PlayerIcon label="交换主副屏" onClick={() => changeMain(secondary)}><SwapHorizRoundedIcon /></PlayerIcon>
               <PlayerIcon label="关闭副屏" onClick={() => changeSecondary(-1)}><CloseRoundedIcon /></PlayerIcon>
             </Stack>
@@ -1046,8 +1161,8 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
         {mainUrl && <VideoPlayerControls key={active} {...playback} chapters={chapters} shown={controlsShown} muted={muted || volume === 0} volume={volume}
           start={markedEdges?.hasLeadingExcluded && markedEdges.contentStartMs !== undefined ? markedEdges.contentStartMs / 1000 : undefined}
           end={markedEdges?.hasTrailingExcluded && markedEdges.contentEndMs !== undefined ? markedEdges.contentEndMs / 1000 : undefined}
-          next={nextKey ? autoAdvance : undefined} rate={rate} camera={`机位 ${main + 1}${secondary >= 0 ? " · 双屏" : ""}`}
-          captions={captions} pictureInPicture={typeof mainRef.current?.requestPictureInPicture === "function" && document.pictureInPictureEnabled !== false
+          next={nextKey ? autoAdvance : undefined} rate={rate} camera={`${cameraLabel(main)}${secondary >= 0 ? " · 双屏" : ""}`}
+          captions={captions} pictureInPicture={supportsVideoPictureInPicture(mainRef.current)
             ? () => void pictureInPicture() : undefined}
           fullscreen={fullscreen} toggleFullscreen={() => void toggleFullscreen()} togglePlay={togglePlay} toggleMute={toggleMute}
           changeVolume={changeVolume} seek={manualSeek} openPanel={(key, anchor) => setPanel({ key, anchor })} panel={panel?.key} wake={wake} />}
@@ -1090,17 +1205,16 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
               aria-current={recordingKey(item) === active || undefined} disabled={!playable(item)} onClick={() => switchVideo(recordingKey(item))}
               sx={{ whiteSpace: "nowrap", flexShrink: 0, borderRadius: "6px", py: 0.2, px: 1, minHeight: 26 }}>第 {index + 1} 节 · {timeLabel(item)}</Button>)}
           </Stack>}
-          {topic && <Tooltip title={topic} slotProps={{ popper: { container: popupContainer } }}>
-            <Typography variant="caption" noWrap sx={{ minWidth: 0, color: "text.secondary" }}>{topic}</Typography>
-          </Tooltip>}
+          {topic && <Typography variant="caption" noWrap title={topic} sx={{ minWidth: 0, color: "text.secondary" }}>{topic}</Typography>}
           {primarySource && primarySource !== "online" && <Chip size="small" label={sourceLabels[primarySource]} sx={{ height: 22 }} />}
-          {audioUrl && <Typography variant="caption" color="text.secondary" noWrap>已借用机位 {chosenAudio + 1} 声音</Typography>}
+          {audioUrl && <Typography variant="caption" color="text.secondary" noWrap>已借用{cameraLabel(chosenAudio)} 声音</Typography>}
           {quietSuggestion && <Button size="small" onClick={() => chooseAudio(0)}>检测到无声 · 借用机位 1 声音</Button>}
         </Stack>
         <Stack direction="row" alignItems="center" gap={0.25} flexWrap="wrap" sx={{ ml: "auto" }}>
           {onAsk && <Button size="small" startIcon={<ChatBubbleOutlineRoundedIcon />} onClick={() => askAtCurrentTime()}
             disabled={loading || !mainUrl || !!error} title="引用当前位置并提问" aria-label="问 Agents">提问</Button>}
           {onSummarize && <Button size="small" startIcon={<AutoAwesomeRoundedIcon />} disabled={!canSummarizeRecording(video)} title="总结当前小节" aria-label="总结当前小节" onClick={() => onSummarize(video)}>总结</Button>}
+          <Stack direction="row" alignItems="center">
           {(proofreadId || supportsProofread) && <Button size="small"
             startIcon={activeProofread?.running ? <CircularProgress size={14} color="inherit" /> : <SubtitlesOutlinedIcon />}
             disabled={!proofreadId && (loading || !!proofreading?.running)}
@@ -1108,7 +1222,24 @@ function PlayerSession({ session, course, referenceCourseId, account, syncStatus
             onClick={proofreadId ? openProofread : () => void proofread()}>
             {activeProofread?.running ? proofreadBatch ? "精校 " + proofreadBatch : "精校中" : proofreadId ? "精校记录" : "精校"}
           </Button>}
-          {tracks[main] && <Button size="small" startIcon={<DownloadRoundedIcon />}
+          {supportsProofread && onOpenProofread && recordingReference?.(video)?.kind === "video" && <>
+            <IconButton size="small" aria-label="选择字幕精校 Agent" title="选择字幕精校 Agent"
+              disabled={loading || !!proofreading?.running} color="primary" sx={{ p: 0 }}
+              onClick={event => setProofreadMenu(event.currentTarget)}><ArrowDropDownRoundedIcon fontSize="small" /></IconButton>
+            <Menu anchorEl={proofreadMenu} open={!!proofreadMenu} container={popupContainer} onClose={() => setProofreadMenu(null)}>
+              <MenuItem dense sx={{ gap: 1 }} onClick={() => { setProofreadMenu(null); void proofread(); }}>
+                <AgentProviderIcon provider="canvas" size={16} /> Canvas Agent
+              </MenuItem>
+              <Divider />
+              <Typography variant="caption" color="text.secondary" sx={{ px: 2 }}>
+                {providers?.length ? "外部 Agent · 确认后更新本地字幕" : providers ? "未检测到已启用的外部 Agent" : "正在检查可用 Agent…"}
+              </Typography>
+              {providers?.map(provider => <MenuItem key={provider} dense sx={{ gap: 1 }} onClick={() => void proofreadExternally(provider)}>
+                <AgentProviderIcon provider={provider} size={16} /> {EXTERNAL_AGENT_NAMES[provider]}
+              </MenuItem>)}
+            </Menu></>}
+          </Stack>
+          {tracks[main] && <Button size="small" startIcon={<DownloadIcon size={16} />}
             onClick={() => setDownload({ video, track: tracks[main], index: main })} title="下载当前小节" aria-label="下载当前小节">下载</Button>}
           {primarySource === "cloud" && cloudFile && <Button size="small" onClick={() => {
             void openVideoCloudFile(cloudFile.path).catch((error) => setSourceNotice(`打开云盘文件失败：${videoErrorMessage(error)}`));

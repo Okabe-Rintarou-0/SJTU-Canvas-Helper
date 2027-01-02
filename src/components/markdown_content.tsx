@@ -13,6 +13,39 @@ import "katex/dist/katex.min.css";
 import MermaidDiagram from "./mermaid_diagram";
 import styles from "../css/markdown.module.css";
 
+// Some CLIs emit LaTeX delimiters that CommonMark consumes as escapes.
+// Normalize only prose, leaving fenced snippets, inline code and Mermaid intact.
+function normalizeAgentMath(source: string) {
+  if (!/\\[[(]/.test(source)) return source;
+  let fence: string | undefined;
+  const lines = source.split("\n");
+  const delimiter = /^([ \t>]*)(\x60{3,}|~{3,})(.*)$/;
+  const prose = /(\x60+)[^\n]*?\1|\\\\|\\\((.+?)\\\)|\\\[(.+?)\\\]/g;
+  let block = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const match = delimiter.exec(line);
+    if (fence) {
+      if (match && match[2].startsWith(fence) && !match[3].trim()) fence = undefined;
+      continue;
+    }
+    if (match) { fence = match[2]; block = -1; continue; }
+    if (line.trim() === "\\[") { block = i; continue; }
+    if (block !== -1 && line.trim() === "\\]") {
+      lines[block] = lines[block].replace("\\[", () => "$");
+      lines[i] = line.replace("\\]", () => "$");
+      block = -1;
+      continue;
+    }
+    lines[i] = line.replace(prose, (raw, code, inline, display) => {
+      if (code || !(inline || display)) return raw;
+      if (display && line.trim() === raw) return "$\n" + display + "\n$";
+      return "$" + (inline ?? display) + "$";
+    });
+  }
+  return lines.join("\n");
+}
+
 const remarkPlugins = [remarkGfm, remarkMath];
 const rehypePlugins: Options["rehypePlugins"] = [[rehypeKatex, { errorColor: "inherit" }]];
 const inlineFormula = /^\$((?:\\.|[^\\$\r\n])+)\$$/;
@@ -58,6 +91,19 @@ function remarkRecoverCjkStrong() {
   };
 }
 
+// Markdown parsers accept unclosed fences at EOF. Only defer that final block.
+function deferOpenDiagram() {
+  return (tree: MarkdownRoot, file: { value: unknown }) => {
+    visit(tree, "code", node => {
+      if (node.lang !== "mermaid" || !node.position) return;
+      const raw = String(file.value).slice(node.position.start.offset, node.position.end.offset);
+      const fence = /^(`{3,}|~{3,})/.exec(raw)?.[1];
+      const last = raw.slice(raw.lastIndexOf("\n") + 1).replace(/^[> \t]*/, "").trimEnd();
+      if (fence && (!last.startsWith(fence) || [...last].some(ch => ch !== fence[0]))) node.lang = "text";
+    });
+  };
+}
+
 const remarkFilePlugins = [...remarkPlugins, remarkRecoverCjkStrong];
 
 const rehypeAssistantPlugins = [rehypeRecoverWrappedMath, ...rehypePlugins];
@@ -69,14 +115,19 @@ function PlainCode({ source, language }: { source: string; language: string }) {
 const HighlightedCode = lazy(() => import("./highlighted_agent_code").catch(() => ({ default: PlainCode })));
 
 export default function MarkdownContent({ children, components, recoverWrappedMath = false, recoverCjkStrong = false,
-  renderMermaid = false, highlightCode = false }: {
+  streaming = false, renderMermaid = false, highlightCode = false }: {
   children: string;
   components?: Components;
   recoverWrappedMath?: boolean;
   recoverCjkStrong?: boolean;
   renderMermaid?: boolean;
+  streaming?: boolean;
   highlightCode?: boolean;
 }) {
+  const plugins = useMemo(() => {
+    const base = recoverCjkStrong ? remarkFilePlugins : remarkPlugins;
+    return streaming ? [...base, deferOpenDiagram] : base;
+  }, [recoverCjkStrong, streaming]);
   const markdownComponents = useMemo<Components | undefined>(() => {
     if (!renderMermaid && !highlightCode) return components;
     const DefaultPre = components?.pre ?? "pre";
@@ -115,8 +166,8 @@ export default function MarkdownContent({ children, components, recoverWrappedMa
         "& > :first-child": { mt: 0 }, "& > :last-child": { mb: 0 },
       },
     }}>
-      <Markdown remarkPlugins={recoverCjkStrong ? remarkFilePlugins : remarkPlugins} rehypePlugins={recoverWrappedMath ? rehypeAssistantPlugins : rehypePlugins} components={markdownComponents}>
-        {children}
+      <Markdown remarkPlugins={plugins} rehypePlugins={recoverWrappedMath ? rehypeAssistantPlugins : rehypePlugins} components={markdownComponents}>
+        {recoverWrappedMath ? normalizeAgentMath(children) : children}
       </Markdown>
     </Box>
   );

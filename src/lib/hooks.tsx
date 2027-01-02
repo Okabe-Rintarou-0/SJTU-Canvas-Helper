@@ -1,3 +1,5 @@
+import { hasModifier } from "./shortcuts";
+import { usePageState } from "./page_memory";
 import { usePageActivity } from "./page_activity";
 /* eslint react-refresh/only-export-components: "off" -- These hooks also provide dialog content. */
 import { PaneCourse, PaneSurface } from "./split_context";
@@ -27,7 +29,6 @@ import {
   Folder,
   LOG_LEVEL_ERROR,
   ModuleItem,
-  RelationshipTopo,
   User,
   UserSubmissions,
   isFile,
@@ -43,41 +44,55 @@ const LoginAlertModal = lazy(() => import("../components/login_alert_modal").the
 const EMPTY_ARRAY: never[] = [];
 const EMPTY_FILES: File[] = [];
 
-type PreviewSelection = { file: File; group?: File[] };
+type PreviewSelection = { file: File; group?: File[]; quick?: boolean };
 
-export function usePreview({ course, footer }: {
+export function usePreview({ course, footer, readerKey, library, askFile }: {
+  library?: { current: number; folders: Folder[]; children: Folder[]; files: File[] };
+
+  askFile?: (file: File, page?: number) => void;
+  readerKey?: string;
   course?: Course;
   footer?: (file: File) => ReactNode;
 } = {}) {
-  const [selection, setSelection] = useState<PreviewSelection>();
+  const [reading, setReading] = usePageState<PreviewSelection | undefined>("reader:" + readerKey, undefined);
+  const [temporary, setTemporary] = useState<PreviewSelection>();
+  const selection = temporary ?? (readerKey ? reading : undefined);
   const pane = useContext(PaneSurface);
-  const hovered = useRef<PreviewSelection>();
+  const hovered = useRef<PreviewSelection & { row?: HTMLElement }>();
   const onLeaveEntry = useCallback(() => { hovered.current = undefined; }, []);
-  const onHoverEntry = useCallback((entry: Entry, group?: File[]) => {
-    hovered.current = !selection && isFile(entry) ? { file: entry, group } : undefined;
+  const onHoverEntry = useCallback((entry: Entry, group?: File[], row?: HTMLElement) => {
+    hovered.current = !selection && isFile(entry) ? { file: entry, group, row } : undefined;
   }, [selection]);
   const setPreviewEntry = useCallback((file?: File, group?: File[]) => {
     hovered.current = undefined;
-    setSelection(file && { file, group });
-  }, []);
+    const next = file && { file, group };
+    setTemporary(readerKey ? undefined : next);
+    if (readerKey) setReading(next);
+  }, [readerKey, setReading]);
 
   useEffect(() => {
     if (selection) return;
     const quickLook = (event: KeyboardEvent) => {
-      if (pane && event.target instanceof Element && event.target !== document.body && !pane.contains(event.target)) return;
       if (event.key !== " " || !hovered.current || event.defaultPrevented || event.repeat || event.isComposing ||
-          event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+          event.altKey || hasModifier(event) || event.shiftKey) return;
+      const { row, file, group } = hovered.current;
+      if (row && (!row.isConnected || row.closest('[hidden],[inert],[aria-hidden="true"]') ||
+          !row.matches(":hover"))) return;
+      if (!row && pane && !pane.matches(":hover")) return;
       const target = event.target;
       if (target instanceof HTMLElement && (target.isContentEditable || target.closest(
-        'input,textarea,select,button,a,video,audio,[data-preview-root],[role="button"],[role="tree"],[role="slider"],[role="separator"],[role="combobox"]'
+        'input,textarea,select,video,audio,[data-preview-root],[role="dialog"],[role="menu"],[role="tree"],[role="slider"],[role="separator"],[role="combobox"]'
       ))) return;
+      // A previously clicked toolbar button can retain keyboard focus while the pointer is over a file.
       event.preventDefault();
-      setPreviewEntry(hovered.current.file, hovered.current.group);
+      event.stopPropagation();
+      setTemporary({ file, group, quick: true });
+      hovered.current = undefined;
     };
-    document.addEventListener("keydown", quickLook);
+    window.addEventListener("keydown", quickLook, true);
     window.addEventListener("blur", onLeaveEntry);
     return () => {
-      document.removeEventListener("keydown", quickLook);
+      window.removeEventListener("keydown", quickLook, true);
       window.removeEventListener("blur", onLeaveEntry);
     };
   }, [selection, setPreviewEntry, onLeaveEntry, pane]);
@@ -85,13 +100,19 @@ export function usePreview({ course, footer }: {
   const file = selection?.file;
   const group = selection?.group;
   const index = group && file ? group.findIndex(item => samePreviewFile(item, file)) : -1;
-  const navigation = group && group.length > 1 && index >= 0 ? {
+  const navigation = group && (group.length > 1 || library) && index >= 0 ? {
     items: group, index, count: group.length,
-    step: (step: number) => setPreviewEntry(group[(index + step + group.length) % group.length], group),
+    step: (step: number) => {
+      const next = group[(index + step + group.length) % group.length];
+      if (selection?.quick) setTemporary({ file: next, group, quick: true });
+      else setPreviewEntry(next, group);
+    },
   } : undefined;
   const previewer = file && (
     <Suspense fallback={null}>
-      <PreviewModal open files={[file]} navigation={navigation} syncedSource={{ course }} footer={footer?.(file)}
+      <PreviewModal open quick={selection?.quick} dockable={!!readerKey} askFile={askFile}
+        onPin={selection?.quick && readerKey ? () => setPreviewEntry(file, group) : undefined}
+        library={library && { ...library, select: setPreviewEntry }} files={[file]} navigation={navigation} syncedSource={{ course }} footer={footer?.(file)}
         handleCancelPreview={() => setPreviewEntry()} />
     </Suspense>
   );
@@ -116,7 +137,7 @@ export function useLoginModal({ onLogin }: { onLogin?: () => void }) {
 const loadingLabels: Record<string, string> = {
   list_courses: "正在读取课程", list_user_submissions: "正在读取提交记录", list_course_assignments: "正在读取作业",
   list_course_students: "正在读取学生名单", list_course_folders: "正在读取目录", list_folder_folders: "正在读取目录",
-  list_folder_files: "正在读取文件", list_external_module_items: "正在读取课程资料", collect_relationship: "正在整理课程关系",
+  list_folder_files: "正在读取文件", list_external_module_items: "正在读取课程资料",
 };
 
 export function useData<T>(
@@ -247,9 +268,7 @@ export function useStudents(courseId?: number, notifyOnError = true) {
   };
 }
 
-export function useRelationship() {
-  return useData<RelationshipTopo>("collect_relationship", true);
-}
+
 
 export function useFolderFiles(folderId?: number) {
   const args = useMemo(() => ({ folderId }), [folderId]);
@@ -272,7 +291,7 @@ export function useCourseFolders(courseId?: number) {
 export const useKeyPress = (targetKey: string, action: () => void) => {
   useEffect(() => {
     const keyHandler = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key === targetKey) {
+      if (hasModifier(event) && event.key === targetKey) {
         event.preventDefault();
         action();
       }

@@ -1,18 +1,21 @@
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { markdown } from "@codemirror/lang-markdown";
 import { Annotation, Compartment, EditorState, Prec, Transaction } from "@codemirror/state";
-import { EditorView, keymap, placeholder } from "@codemirror/view";
+import { referenceMentions, type AgentReference } from "../lib/agent_references";
+import { Decoration, EditorView, keymap, placeholder } from "@codemirror/view";
 import { Box } from "@mui/material";
 import { useCallback, useImperativeHandle, useLayoutEffect, useRef, type RefObject } from "react";
 import { agentEditorMarkdown, editMarkdownOnKeyDown, inMarkdownCode } from "../lib/agent_editor_markdown";
 
-export type AgentMessageInputHandle = { focus: () => void; appendQuote: (text: string) => void };
+export type AgentMessageInputHandle = { focus: () => void; selection: () => [number, number] | undefined; appendQuote: (text: string) => void };
 type InputProps = {
   value: string;
+  references?: readonly AgentReference[];
   historyKey: string;
   inputRef: RefObject<AgentMessageInputHandle>;
   sendWithModifier: boolean;
   onSend: () => void;
+  onCommandKey?: (event: KeyboardEvent) => boolean;
   onChange: (value: string, referenceCursor?: number) => void;
   disabled: boolean;
   placeholder: string;
@@ -21,6 +24,21 @@ type InputProps = {
 const externalDraft = Annotation.define<boolean>();
 const markdownLanguage = markdown({ addKeymap: false, pasteURLAsLink: false });
 const editorKeymap = keymap.of([...historyKeymap, ...defaultKeymap.filter(({ key }) => key !== "Enter")]);
+
+function mentionOptions(refs: readonly AgentReference[] = []) {
+  const marks = (state: EditorState) => Decoration.set(referenceMentions(state.doc.toString(), refs)
+    .map(({ from, to, reference }) => Decoration.mark({
+      class: "cm-agent-mention", attributes: { title: reference.label },
+    }).range(from, to)));
+  // Keep the serialized delimiters for unambiguous editing, hide them on the chip.
+  const delimiters = (state: EditorState) => Decoration.set(referenceMentions(state.doc.toString(), refs)
+    .flatMap(({ from, to, reference }) => {
+      const prefix = reference.kind === "conversation" ? 2 : 1;
+      return reference.mention?.[prefix] === "「" && reference.mention.endsWith("」")
+        ? [Decoration.replace({}).range(from + prefix, from + prefix + 1), Decoration.replace({}).range(to - 1, to)] : [];
+    }));
+  return [EditorView.decorations.compute(["doc"], marks), EditorView.decorations.compute(["doc"], delimiters), EditorView.atomicRanges.of(view => marks(view.state))];
+}
 
 function inputOptions({ disabled, placeholder: hint }: Pick<InputProps, "disabled" | "placeholder">) {
   return [
@@ -46,12 +64,15 @@ function syncDraft(view: EditorView, value: string) {
   }
   view.dispatch({
     changes: { from, to: oldEnd, insert: value.slice(from, newEnd) },
+    ...((/[@$]/.test(before[from - 1]) && value[from] === "「" || /^[@$]「/.test(value.slice(from))) && view.state.selection.main.head === oldEnd
+      ? { selection: { anchor: newEnd } } : {}),
     annotations: [externalDraft.of(true), Transaction.addToHistory.of(false)],
   });
 }
 
 export default function AgentMessageInput(props: InputProps) {
   const parent = useRef<HTMLDivElement>(null);
+  const mentions = useRef(new Compartment());
   const editor = useRef<EditorView>();
   const latest = useRef(props);
   const draft = useRef(props.value);
@@ -65,11 +86,12 @@ export default function AgentMessageInput(props: InputProps) {
     return EditorState.create({
       doc, selection: { anchor: doc.length },
       extensions: [
+        mentions.current.of(mentionOptions(latest.current.references)),
         options.current.of(inputOptions(latest.current)),
         markdownLanguage, agentEditorMarkdown, EditorView.lineWrapping,
         history(), editorKeymap,
         Prec.high(EditorView.domEventHandlers({
-          keydown: (event, view) => editMarkdownOnKeyDown(event, view, latest.current.sendWithModifier, latest.current.onSend),
+          keydown: (event, view) => (!view.composing && !event.isComposing && event.keyCode !== 229 && latest.current.onCommandKey?.(event)) || editMarkdownOnKeyDown(event, view, latest.current.sendWithModifier, latest.current.onSend),
         })),
         EditorView.updateListener.of((update) => {
           if (!update.docChanged || update.transactions.some((tr) => tr.annotation(externalDraft))) return;
@@ -85,6 +107,10 @@ export default function AgentMessageInput(props: InputProps) {
 
   useImperativeHandle(props.inputRef, () => ({
     focus: () => editor.current?.focus(),
+    selection: () => {
+      const range = editor.current?.state.selection.main;
+      return range && [range.from, range.to];
+    },
     appendQuote: (text) => {
       const view = editor.current;
       if (!view || view.state.readOnly) return;
@@ -102,6 +128,7 @@ export default function AgentMessageInput(props: InputProps) {
   }, [createState]);
 
   useLayoutEffect(() => {
+    const previousRefs = latest.current.references;
     latest.current = props;
     const view = editor.current;
     if (!view) return;
@@ -111,6 +138,9 @@ export default function AgentMessageInput(props: InputProps) {
       appliedOptions.current = { disabled, placeholder: hint };
       view.setState(createState());
       return;
+    }
+    if (props.references !== previousRefs) {
+      view.dispatch({ effects: mentions.current.reconfigure(mentionOptions(props.references)) });
     }
     if (appliedOptions.current.disabled !== disabled || appliedOptions.current.placeholder !== hint) {
       appliedOptions.current = { disabled, placeholder: hint };
@@ -128,6 +158,7 @@ export default function AgentMessageInput(props: InputProps) {
     "& .cm-scroller": { font: "inherit", maxHeight: "9em", scrollbarGutter: "stable" },
     "& .cm-content": { p: 0, minHeight: "3em", caretColor: (theme) => theme.palette.text.primary },
     "& .cm-line": { px: 0 },
+    "& .cm-agent-mention": { color: "primary.main", bgcolor: "action.selected", borderRadius: "4px", fontWeight: 600 },
     "& .cm-placeholder": { color: "text.disabled" },
     "& .cm-line.cm-md-list": {
       paddingInlineStart: "calc(var(--agent-list-indent) + var(--agent-marker-width))",

@@ -45,6 +45,7 @@ pub enum Payload {
     Text {
         text: String,
     },
+    Workspace { workspace: crate::conversation_files::Scope, name: String },
     File {
         id: i64,
         course: Option<i64>,
@@ -90,7 +91,7 @@ impl Transfer {
         };
         match self.payload {
             Payload::Text { .. } => vec![format(CF_UNICODETEXT.0, TYMED_HGLOBAL, -1)],
-            Payload::File { .. } => {
+            Payload::File { .. } | Payload::Workspace { .. } => {
                 let mut formats = vec![
                     format(self.descriptor, TYMED_HGLOBAL, -1),
                     format(self.contents, TYMED_ISTREAM, 0),
@@ -230,9 +231,30 @@ impl Drop for PendingFile {
     }
 }
 
+fn transfer_name(payload: &Payload, name: &str) -> String {
+    // Only workspace paths use '/' as a separator. Canvas names are opaque labels.
+    let filename = match payload {
+        Payload::Workspace { .. } => name.rsplit('/').next().unwrap(),
+        _ => name,
+    };
+    crate::utils::download::safe_name(filename)
+}
+
 // Start staging on the first exit from the window, before Explorer enters its synchronous
 // GetData callback. The worker never makes calls back into the UI apartment.
 fn prepare(payload: &Payload) -> Option<PendingFile> {
+    if let Payload::Workspace { workspace, name } = payload {
+        let filename = transfer_name(payload, name);
+        let (workspace, name) = (workspace.clone(), name.clone());
+        return Some(PendingFile::start(async move {
+            let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let bytes = workspace.folder()?.bytes(&name)?;
+            tokio::fs::write(dir.path().join(filename), bytes)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(dir)
+        }));
+    }
     let Payload::File {
         id,
         course,
@@ -301,9 +323,9 @@ impl IDataObject_Impl for Transfer_Impl {
         self.QueryGetData(request).ok()?;
         match &self.payload {
             Payload::Text { text } => global(&text.encode_utf16().chain([0]).collect::<Vec<_>>()),
-            Payload::File { name, .. } if unsafe { (*request).cfFormat } == self.descriptor => {
+            Payload::File { name, .. } | Payload::Workspace { name, .. } if unsafe { (*request).cfFormat } == self.descriptor => {
                 let mut filename = [0_u16; 260];
-                let safe = crate::utils::download::safe_name(name);
+                let safe = transfer_name(&self.payload, name);
                 let encoded = safe.encode_utf16().collect::<Vec<_>>();
                 if encoded.len() >= filename.len() {
                     return Err(E_FAIL.into());
@@ -320,8 +342,8 @@ impl IDataObject_Impl for Transfer_Impl {
                     fgd: [file],
                 }])
             }
-            Payload::File { name, .. } => {
-                let safe = crate::utils::download::safe_name(name);
+            Payload::File { name, .. } | Payload::Workspace { name, .. } => {
+                let safe = transfer_name(&self.payload, name);
                 self.poll_file(true);
                 let folder = self
                     .cache

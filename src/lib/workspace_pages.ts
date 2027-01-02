@@ -27,6 +27,19 @@ function TodayIcon(props: LucideProps) {
   return createElement(Icon, props);
 }
 
+export const startupKey = "canvas-start-page";
+export function startupPage() {
+  try {
+    const key = localStorage.getItem(startupKey);
+    return pages.find(p => p.key === key && p.key !== "settings")?.key ?? "today";
+  } catch { return "today"; }
+}
+
+export function reviewSeason(date = new Date()) {
+  if (date.getMonth() === 11 && date.getDate() >= 25) return date.getFullYear();
+  if (date.getMonth() === 0 && date.getDate() <= 7) return date.getFullYear() - 1;
+}
+
 export const pages = [
   { key: "today", aliases: ["首页", "今日"], label: "今天", short: "今天", icon: TodayIcon },
   { key: "files", aliases: ["课程文件", "课件", "文件夹"], label: "文件管理", short: "文件", icon: FolderClosed },

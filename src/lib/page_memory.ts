@@ -1,6 +1,6 @@
 import { createContext, useContext, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { WorkspaceActivity } from "./workspace_activity";
-import { PaneCourse, PaneSurface } from "./split_context";
+import { PaneCourse } from "./split_context";
 
 // A pane owns its browsing state. Nothing here is written to disk or shared with another account.
 export const PageMemory = createContext<Map<string, unknown> | null>(null);
@@ -22,7 +22,6 @@ export function usePageState<T>(key: string, initial: T | (() => T)): [T, Dispat
 export function usePageScroll(path: string, view: string | undefined, explicit: boolean) {
   const memory = useContext(PageMemory);
   const course = useContext(PaneCourse);
-  const surface = useContext(PaneSurface);
   const page = useRef<HTMLDivElement>(null);
   const active = useContext(WorkspaceActivity);
   const key = "scroll:" + path + ":" + (view ?? course?.selectedCourseId ?? "");
@@ -46,7 +45,9 @@ export function usePageScroll(path: string, view: string | undefined, explicit: 
       observer = new ResizeObserver(() => { if (restore()) stop(); });
       observer.observe(pane?.querySelector("[data-pane-page]:not([hidden] *)") ?? document.body);
     }
-    const save = () => { if (!observer) memory.set(key, top()); };
+    const save = () => {
+      if (!observer && !pane?.querySelector("[data-reader-host]:not(:empty)")) memory.set(key, top());
+    };
     const timer = observer ? window.setTimeout(stop, 6000) : undefined;
     target.addEventListener("scroll", save);
     for (const event of ["wheel", "pointerdown", "keydown"]) target.addEventListener(event, stop, true);
@@ -56,6 +57,6 @@ export function usePageScroll(path: string, view: string | undefined, explicit: 
       target.removeEventListener("scroll", save);
       for (const event of ["wheel", "pointerdown", "keydown"]) target.removeEventListener(event, stop, true);
     };
-  }, [memory, key, active, surface, explicit]);
+  }, [memory, key, active, explicit]);
   return page;
 }

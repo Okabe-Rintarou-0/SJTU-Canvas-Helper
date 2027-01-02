@@ -1,8 +1,8 @@
 import { usePageState } from "../lib/page_memory";
 import { useReferenceLocation } from "../lib/agent_reference_location";
 import { Box, ButtonBase, Button, Stack, Typography } from "@mui/material";
-import { ChevronRight, Star } from "lucide-react";
-import { useContext, useRef } from "react";
+import { ChevronDown, ChevronRight, ChevronUp, Star } from "lucide-react";
+import { useContext, useId, useRef } from "react";
 import { CourseFavoritesContext } from "../lib/course_favorites";
 import { useWorkspace } from "../lib/workspace_preferences";
 import { courseTitle, courseNumber, coursePriority, currentTerm, isTeachingCourse, translateCourseTermSeasons } from "../lib/course_terms";
@@ -17,59 +17,85 @@ export default function CourseDirectory({ courses, onSelect, getCourseKeys = cou
   const favorites = useContext(CourseFavoritesContext)?.entries ?? [];
   const { pathname } = useReferenceLocation();
   const page = useRef(pathname);
-  const [scope, setScope] = usePageState<"current" | "all" | "pinned">("directory:" + page.current, "current");
-  const groups = new Map<string, Course[]>();
+  const [expanded, setExpanded] = usePageState("directory:expanded:" + page.current, false);
+  const [favoritesOnly, setFavoritesOnly] = usePageState("directory:favorites:" + page.current, false);
+  const historyId = useId();
   const pinned = [...new Set(favorites.flatMap(entry => courses.filter(course => getCourseKeys(course).includes(entry.key))))];
-  const current = courses.filter(course => currentTerm(course.term));
-  const active = (scope === "current" && !current.length) || (scope === "pinned" && !pinned.length) ? "all" : scope;
-  const filters = [
-    { id: "current", text: "本学期", count: current.length },
-    { id: "pinned", text: "收藏课程", count: pinned.length },
-    { id: "all", text: "全部学期", count: courses.length },
-  ] as const;
-  if (active === "pinned") groups.set("收藏课程", pinned);
-  for (const course of [...courses].sort((a, b) => coursePriority(a, role === "teaching") - coursePriority(b, role === "teaching") || (b.term?.id ?? 0) - (a.term?.id ?? 0))) {
-    if (active === "pinned" || (active === "current" && !current.includes(course))) continue;
-    const term = currentTerm(course.term) ? "本学期" : translateCourseTermSeasons(course.term?.name || "其他课程");
-    if (!groups.has(term)) groups.set(term, []);
-    groups.get(term)!.push(course);
+  const filtered = favoritesOnly && pinned.length > 0;
+  const current: Course[] = [];
+  const other = new Map<string, Course[]>();
+  const teaching = role === "teaching";
+  for (const course of [...courses].sort((a, b) => coursePriority(a, teaching) - coursePriority(b, teaching)
+    || (b.term?.id ?? 0) - (a.term?.id ?? 0))) {
+    if (currentTerm(course.term)) current.push(course);
+    else {
+      const label = translateCourseTermSeasons(course.term?.name || "其他课程");
+      const group = other.get(label);
+      if (group) group.push(course);
+      else other.set(label, [course]);
+    }
   }
 
+  const grid = (entries: Course[]) => (
+    <Box sx={{ display: "grid", columnGap: 4, gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 320px), 1fr))" }}>
+      {entries.map(course => (
+        <ButtonBase key={course.id} onClick={() => onSelect(course.id)}
+          sx={{ textAlign: "left", justifyContent: "space-between", gap: 1, px: 1, py: 2, minWidth: 0,
+            borderTop: 1, borderColor: "divider", "&:hover, &:focus-visible": { bgcolor: "action.hover" },
+            "&:hover svg": { color: "primary.main" } }}>
+          <Box aria-hidden sx={{ width: 3, height: 34, flexShrink: 0, mr: .75, borderRadius: 2,
+            bgcolor: ["#6492cf", "#43a18b", "#d99b50", "#9276ce", "#cf7783", "#659da9"][Math.abs(course.id) % 6] }} />
+          <Box sx={{ minWidth: 0, flex: 1 }}>
+            <Typography variant="body1" fontWeight={600} sx={{ overflowWrap: "anywhere" }}>{courseTitle(course.name)}</Typography>
+            <Typography variant="body2" color="text.secondary" noWrap title={course.teachers?.map(teacher => teacher?.display_name).join("、")}>
+              {[isTeachingCourse(course) && "教学", courseNumber(course, role === "teaching"),
+                course.teachers?.map(teacher => teacher?.display_name).filter(Boolean).join("、"),
+                entries === pinned && translateCourseTermSeasons(course.term?.name || "其他课程")].filter(Boolean).join(" · ")}
+            </Typography>
+          </Box>
+          {pinned.includes(course) && <Star size={15} fill="#e5a435" color="#e5a435" />}
+          <Box color="text.secondary" display="flex"><ChevronRight size={16} /></Box>
+        </ButtonBase>
+      ))}
+    </Box>
+  );
+  const count = courses.length - current.length;
+  const heading = filtered ? "收藏课程" : current.length ? "本学期" : "课程";
   return <Stack gap={2} component="section" aria-label="选择课程" sx={{ pt: 1 }}>
-    <Stack direction="row" gap={1} flexWrap="wrap" role="group" aria-label="课程范围">
-      {filters.map(({ id, text, count }) => count > 0 && <Button size="small" key={id} aria-pressed={active === id}
-        onClick={() => setScope(id)} color={active === id ? "primary" : "inherit"}
-        sx={{ borderRadius: 5, px: 1.75, gap: 1, bgcolor: active === id ? "action.selected" : undefined,
-          color: active === id ? "primary.main" : "text.secondary" }}>
-        {id === "pinned" && <Star size={14} />}{text}<Box component="span" fontSize={12}>{count}</Box>
-      </Button>)}
+    <Stack direction="row" alignItems="center" gap={1} sx={{ minHeight: 32 }}>
+      <Typography component="h2" variant="subtitle1" fontWeight={650}>
+        {heading}
+      </Typography>
+      <Typography variant="body2" color="text.secondary" flex={1}>
+        {filtered ? pinned.length : current.length || courses.length}
+      </Typography>
+      {!!pinned.length && <Button size="small" aria-pressed={filtered} onClick={() => setFavoritesOnly(!filtered)}
+        color={filtered ? "primary" : "inherit"} startIcon={<Star size={15} fill={filtered ? "currentColor" : "none"} />}
+        sx={{ color: filtered ? "primary.main" : "text.secondary", bgcolor: filtered ? "action.selected" : undefined }}>
+        收藏课程 · {pinned.length}
+      </Button>}
     </Stack>
-    {[...groups].map(([label, entries]) => (
-      <Box key={label}>
-        {active === "all" && <Typography component="h2" variant="subtitle2" mb={1}
-          color={label === "本学期" ? "primary.main" : "text.secondary"}>{label} · {entries.length}</Typography>}
-        <Box sx={{ display: "grid", columnGap: 4, gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 320px), 1fr))" }}>
-          {entries.map(course => (
-            <ButtonBase key={course.id} onClick={() => onSelect(course.id)}
-              sx={{ textAlign: "left", justifyContent: "space-between", gap: 1, px: 1, py: 2, minWidth: 0,
-                borderTop: 1, borderColor: "divider", "&:hover, &:focus-visible": { bgcolor: "action.hover" },
-                "&:hover svg": { color: "primary.main" } }}>
-              <Box aria-hidden sx={{ width: 3, height: 34, flexShrink: 0, mr: .75, borderRadius: 2,
-                bgcolor: ["#6492cf", "#43a18b", "#d99b50", "#9276ce", "#cf7783", "#659da9"][Math.abs(course.id) % 6] }} />
-              <Box sx={{ minWidth: 0, flex: 1 }}>
-                <Typography variant="body1" fontWeight={600} sx={{ overflowWrap: "anywhere" }}>{courseTitle(course.name)}</Typography>
-                <Typography variant="body2" color="text.secondary" noWrap title={course.teachers?.map(teacher => teacher?.display_name).join("、")}>
-                  {[isTeachingCourse(course) && "教学", courseNumber(course, role === "teaching"),
-                    course.teachers?.map(teacher => teacher?.display_name).filter(Boolean).join("、"),
-                    entries === pinned && translateCourseTermSeasons(course.term?.name || "其他课程")].filter(Boolean).join(" · ")}
-                </Typography>
-              </Box>
-              {pinned.includes(course) && <Star size={15} fill="#e5a435" color="#e5a435" />}
-              <Box color="text.secondary" display="flex"><ChevronRight size={16} /></Box>
-            </ButtonBase>
-          ))}
-        </Box>
-      </Box>
-    ))}
+    {filtered ? grid(pinned) : <>
+      {!!current.length && grid(current)}
+      {!!count && <Box id={historyId} hidden={!!current.length && !expanded}>
+        {(!current.length || expanded) && <Stack gap={3}>
+          {[...other].map(([label, entries]) => <Box key={label}>
+            <Typography component="h3" variant="subtitle2" mb={1} color="text.secondary">
+              {label} · {entries.length}
+            </Typography>
+            {grid(entries)}
+          </Box>)}
+        </Stack>}
+      </Box>}
+      {!!current.length && !!count && <ButtonBase aria-expanded={expanded} aria-controls={historyId}
+        onClick={() => setExpanded(!expanded)} sx={{
+          width: "100%", minHeight: 40, gap: 1, color: "text.secondary", typography: "body2",
+          "&::before, &::after": { content: '""', flex: 1, borderTop: 1, borderColor: "divider" },
+          "&:hover, &:focus-visible": { color: "primary.main" },
+        }}>
+        {expanded ? "收起其他学期" : "展开其他学期"} · {count} 门
+        {expanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+      </ButtonBase>}
+    </>}
   </Stack>;
 }

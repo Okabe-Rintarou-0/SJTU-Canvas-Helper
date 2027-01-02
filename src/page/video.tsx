@@ -1,6 +1,6 @@
 import PageActivity from "../components/page_activity";
 import { courseTitle } from "../lib/course_terms";
-import { VideoCourseBridge, PaneCourse, SplitDock, type OpenRecording } from "../lib/split_context";
+import { PaneCourse, SplitDock, type OpenRecording } from "../lib/split_context";
 import WorkspaceSelect from "../components/workspace_select";
 import { useContext, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -130,16 +130,12 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
   useEffect(() => { let cancelled = false; void invoke<AccountInfo>("read_account_info").then((info) => { if (!cancelled) setAccount(info.current_account); }).catch(() => {}); return () => { cancelled = true; }; }, [refresh]);
   const [space, setSpace] = useState<Course[]>([]);
   const courses = useMemo(() => mergeVideoCourses(canvas.data, space), [canvas.data, space]);
-  const bridge = useContext(VideoCourseBridge);
   const companion = useContext(PaneCourse);
   const [courseKey, setCourseKey] = useState<string | undefined>(() =>
     companion && companion.selectedCourseId > 0 ? videoCourseKey(companion.selectedCourseId) : undefined);
   const selectedCourse = courseKey ? courses.find((course) => videoCourseKey(course.canvasId, course.teachingClassId) === courseKey
     || videoCourseKey(undefined, course.teachingClassId) === courseKey) : undefined;
   const courseId = selectedCourse?.id;
-  useEffect(() => {
-    if (active && bridge && !companion) bridge.current = selectedCourse?.canvasId;
-  }, [active, bridge, companion, selectedCourse?.canvasId]);
   const canvasCourseKey = videoCourseKey(selectedCourse?.canvasId);
   const spaceCourseKey = videoCourseKey(undefined, selectedCourse?.teachingClassId);
   const isCurrentCourseSummary = useCallback((namespace: string) => {

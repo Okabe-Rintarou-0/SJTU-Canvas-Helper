@@ -3,6 +3,12 @@ type WebKitVideo = HTMLVideoElement & {
   webkitSetPresentationMode?: (mode: string) => void;
 };
 
+export function supportsVideoPictureInPicture(video: WebKitVideo | null): boolean {
+  return !!video && (typeof video.requestPictureInPicture === "function"
+    ? document.pictureInPictureEnabled !== false
+    : typeof video.webkitSetPresentationMode === "function");
+}
+
 export function isVideoInPictureInPicture(video: HTMLVideoElement): boolean {
   return document.pictureInPictureElement === video
     || (video as WebKitVideo).webkitPresentationMode === "picture-in-picture";

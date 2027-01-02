@@ -92,6 +92,7 @@ describe("video player compatibility", () => {
     });
     fireEvent.loadedMetadata(video);
     expect(video.currentTime).toBe(0);
+    expect(screen.getByText(/正在定位.*00:12/)).toBeVisible();
     bufferedEnd = 80;
     fireEvent.progress(video);
     expect(video.currentTime).toBe(12.54);
@@ -103,6 +104,9 @@ describe("video player compatibility", () => {
     seeking = false;
     fireEvent.seeked(video);
     expect(video.currentTime).toBe(37.8);
+    Object.defineProperty(video, "readyState", { configurable: true, value: 3 });
+    fireEvent.canPlay(video);
+    expect(screen.queryByText(/正在定位/)).not.toBeInTheDocument();
     expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
   });
 

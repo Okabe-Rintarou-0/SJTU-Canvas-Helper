@@ -43,7 +43,7 @@ export function useAgentCourses(includeVideo = false) {
     }));
   }, [canvas, video, role]);
   return {
-    options, loadingCanvas: isLoading, loadingVideo: includeVideo && !video,
+    options, canvas, loadingCanvas: isLoading, loadingVideo: includeVideo && !video,
     videoError: video && "error" in video ? video.error : undefined,
     reloadVideo: () => { setVideo(undefined); setVideoRequest((value) => value + 1); },
   };

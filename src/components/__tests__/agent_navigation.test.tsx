@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import type { ReactNode } from "react";
+import { AppMessageProvider } from "../../lib/message";
 import CanvasAgentPage from "../../page/agent";
 import { canvasAgentSession, type AgentEvent } from "../../lib/canvas_agent_session";
 import { createDataMock } from "../../test/app_data_mock";
@@ -10,7 +11,7 @@ import type { AgentReference } from "../../lib/agent_references";
 import type { LlmApiKeyEntry } from "../../lib/model";
 
 const mocks = vi.hoisted(() => ({ invoke: vi.fn(), renderMermaid: vi.fn(), modifierToSend: false, disabledAgents: [] as string[], models: [] as LlmApiKeyEntry[],
-  courses: [] as { id: number; name: string; course_code?: string; term?: { id: number; name: string } }[] }));
+  courses: [] as { id: number; name: string; course_code?: string; teachers?: never[]; term?: { id: number; name: string } }[] }));
 const data = createDataMock();
 vi.mock("@tauri-apps/api/core", () => ({
   Channel: class { onmessage?: (event: AgentEvent) => void; },
@@ -27,7 +28,9 @@ vi.mock("../../lib/hooks", () => ({
     agent_send_with_modifier: mocks.modifierToSend,
   } } }),
 }));
-vi.mock("../../lib/utils", () => ({ formatDate: (value: string) => value }));
+vi.mock("@tauri-apps/api/webviewWindow", () => ({ getCurrentWebviewWindow: () => ({ listen: async () => () => {} }) }));
+vi.mock("@tauri-apps/api/webview", () => ({ getCurrentWebview: () => ({ onDragDropEvent: async () => () => {} }) }));
+vi.mock("../../lib/utils", () => ({ renderFileNameIcon: () => null, formatDate: (value: string) => value }));
 vi.mock("../../lib/mermaid", () => ({ renderMermaid: mocks.renderMermaid }));
 vi.mock("../layout", () => ({ default: ({ children }: { children: ReactNode }) => <>{children}</> }));
 
@@ -52,6 +55,7 @@ it("keeps an answered Agent question visible when its reply finishes", async () 
   expect(screen.getByRole("button", { name: "提交" })).toBeEnabled();
   act(() => notify({ type: "interaction_closed", id: "question", response: { action: "accept", content: { scope: "key" } } }));
   await act(async () => { finish({ text: "开始复习。", references: [], stopped: false }); await sending; });
+  fireEvent.click(screen.getByText("工作过程"));
   expect(screen.getByText("你希望复习什么？")).toBeVisible();
   expect(screen.getByText("重点知识")).toBeVisible();
   expect(screen.getByText("已回答")).toBeVisible();
@@ -167,11 +171,10 @@ it("attaches a conversation with $ by ID, grants only the selected history, and 
   render(<MemoryRouter initialEntries={["/agent"]}><CanvasAgentPage /></MemoryRouter>);
   await screen.findByRole("button", { name: "上次的复习 · Canvas Agent" });
   const input = screen.getByRole("textbox", { name: "消息" });
-  enterAgentDraft(input, "接着讲 $上次");
+  enterAgentDraft(input, "接着讲 @@上次");
   await screen.findByRole("dialog", { name: "引用其他会话" });
   fireEvent.click(await screen.findByRole("option", { name: /上次的复习/ }));
-  expect(agentDraft(input)).toBe("接着讲 ");
-  expect(screen.getByRole("button", { name: "上次的复习" })).toBeVisible();
+  expect(agentDraft(input)).toMatch(/^接着讲 .*上次的复习/);
   expect(mocks.invoke).not.toHaveBeenCalledWith("canvas_agent_chat", expect.anything());
   fireEvent.click(screen.getByRole("button", { name: "发送" }));
   const citation = await screen.findByRole("button", { name: "上次笔记" });
@@ -284,7 +287,7 @@ it("adds selected reply text as a quote without sending or overwriting the draft
   try {
     selection.selectAllChildren(screen.getByText(reply.content));
     fireEvent(document, new Event("selectionchange"));
-    fireEvent.click(await screen.findByRole("button", { name: "引用并评注" }));
+    fireEvent.click(await screen.findByRole("button", { name: "引用" }));
     expect(agentDraft(input)).toBe(`我有个疑问\n\n> ${reply.content}\n\n`);
     expect(canvasAgentSession.getSnapshot().input).toBe(agentDraft(input));
     expect(mocks.invoke).not.toHaveBeenCalledWith("canvas_agent_chat", expect.anything());
@@ -317,10 +320,10 @@ it("renders a completed Mermaid block and leaves its source accessible", async (
   const message = { id: "diagram", role: "assistant" as const, content: `\`\`\`mermaid\n${source}\n\`\`\``, createdAt: "2026-11-28" };
   const image = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20/%3E";
   mocks.renderMermaid.mockResolvedValueOnce(image);
-  canvasAgentSession.update({ messages: [{ ...message, pending: true }] });
+  canvasAgentSession.update({ messages: [{ ...message, content: message.content.slice(0,-3), pending: true }] });
   await act(async () => { render(<MemoryRouter><CanvasAgentPage /></MemoryRouter>); });
   expect(mocks.renderMermaid).not.toHaveBeenCalled();
-  act(() => canvasAgentSession.update({ messages: [message] }));
+  act(() => canvasAgentSession.update({ messages: [{ ...message, pending: true }] }));
   expect(await screen.findByRole("img", { name: "Mermaid 图表" })).toHaveAttribute("src", image);
   expect(mocks.renderMermaid).toHaveBeenCalledWith(`${source}\n`, false);
   fireEvent.click(screen.getByRole("button", { name: "放大图表" }));
@@ -473,7 +476,7 @@ it("keeps the message and attached sources when changing the Agent for a new con
   ] });
   await act(async () => { render(<CanvasAgentPage />); });
   fireEvent.mouseDown(screen.getByRole("combobox", { name: "Agent" }));
-  expect(screen.queryByRole("option", { name: "Codex CLI" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("option", { name: /^Codex\b/ })).not.toBeInTheDocument();
   fireEvent.click(await screen.findByRole("option", { name: "OpenCode" }));
   expect(agentDraft(screen.getByRole("textbox", { name: "消息" }))).toBe("总结这节课");
   expect(screen.getByRole("button", { name: "课程大纲" })).toBeVisible();
@@ -527,7 +530,7 @@ it("continues an unsent conversation after visiting a different conversation", a
   fireEvent.click(screen.getByRole("button", { name: "新会话" }));
   enterAgentDraft(input, "给新会话的消息");
   act(() => canvasAgentSession.addDraftReference(source));
-  fireEvent.click(screen.getByRole("button", { name: "绑定课程" }));
+  fireEvent.click(screen.getByRole("button", { name: "修改或取消绑定课程" }));
   const picker = within(screen.getByRole("dialog", { name: "设置会话课程" }));
   fireEvent.change(picker.getByRole("textbox", { name: "搜索课程或学期" }), { target: { value: "手动" } });
   fireEvent.click(picker.getByRole("button", { name: /手动绑定的课程/ }));
@@ -545,6 +548,39 @@ it("continues an unsent conversation after visiting a different conversation", a
   fireEvent.click(screen.getByRole("button", { name: "发送" }));
   await waitFor(() => expect(canvasAgentSession.getSnapshot().conversations.find(({ title }) => title === "给新会话的消息"))
     .toMatchObject({ courseId: 8 }));
+});
+
+it("keeps archived chats searchable and readable, with undo and explicit restore", async () => {
+  await data.invoke({ account: "Default", request: { op: "put", category: "history", collection: "canvas-agent", version: 1,
+    key: "keep", value: { id: "keep", title: "期末笔记", provider: "canvas", updatedAt: "2026-11-28", messages: [] } } });
+  render(<AppMessageProvider><CanvasAgentPage /></AppMessageProvider>);
+  const row = { name: "期末笔记 · Canvas Agent" };
+  const archive = { name: "归档会话 · 期末笔记" };
+  fireEvent.click(await screen.findByRole("button", archive));
+  expect(screen.queryByRole("button", row)).toBeNull();
+  expect(canvasAgentSession.getSnapshot().currentId).toBeUndefined();
+  fireEvent.click(await screen.findByRole("button", { name: "撤销" }));
+  fireEvent.click(await screen.findByRole("button", archive));
+  const search = screen.getByRole("searchbox", { name: "搜索会话或课程" });
+  fireEvent.change(search, { target: { value: "期末" } });
+  const found = await screen.findByRole("button", row);
+  expect(found).toHaveAttribute("aria-description", "已归档");
+  fireEvent.click(found);
+  fireEvent.change(search, { target: { value: "" } });
+  expect(screen.queryByRole("button", row)).toBeNull();
+  expect(canvasAgentSession.getSnapshot().currentId).toBe("keep");
+  fireEvent.click(screen.getByRole("button", { name: "筛选会话类型" }));
+  const archived = screen.getByRole("menuitemcheckbox", { name: /已归档/ });
+  const active = screen.getByRole("menuitemcheckbox", { name: /活跃会话/ });
+  fireEvent.click(archived);
+  expect(active).toBeChecked();
+  expect(archived).toBeChecked();
+  fireEvent.click(active);
+  expect(active).not.toBeChecked();
+  fireEvent.keyDown(archived, { key: "Escape" });
+  fireEvent.click(await screen.findByRole("button", { name: "恢复会话 · 期末笔记" }));
+  expect(screen.queryByRole("button", row)).toBeNull();
+  expect(canvasAgentSession.getSnapshot().conversations[0].archived).toBe(false);
 });
 
 it("groups history by course and keeps the active chat open when its course is collapsed or changed", async () => {
@@ -587,16 +623,21 @@ it("groups history by course and keeps the active chat open when its course is c
 
 it("attaches a Canvas reference with @ and opens the source selected by the assistant", async () => {
   const source: AgentReference = { id: "r-assignment", kind: "assignment", label: "课程报告", courseId: 7, assignmentId: 54 };
-  const recording: AgentReference = { id: "r-video", kind: "video", label: "实验课录像", scope: { source: "videoSpace", id: 90 }, recordingKey: "videoSpace:12" };
+  const recording: AgentReference = { id: "ui-video-videoSpace:12", kind: "video", label: "第2周 周一 · 第1节", scope: { source: "videoSpace", id: 90 }, recordingKey: "videoSpace:12" };
   mocks.courses = [
     { id: 1, name: "其他课", course_code: "OTHER", term: { id: 21, name: "Spring 2026" } },
-    { id: 7, name: "实验课", course_code: "LAB", term: { id: 20, name: "2025-2026 秋" } },
+    { id: 7, name: "实验课", course_code: "LAB", teachers: [], term: { id: 20, name: "2025-2026 秋" } },
   ];
   mocks.invoke.mockImplementation(async (command, args) => {
     if (command === "list_video_space_courses") return [
       { id: 90, name: "实验课教学班", course_code: "LAB", term: { id: 1, name: "2025-2026-1" }, teachers: [] },
       { id: 91, name: "实验课", course_code: "LAB", term: { id: 2, name: "2026-2027-1" }, teachers: [] },
     ];
+    if (command === "get_academic_calendar") return null;
+    if (command === "get_video_space_videos" && args.teachingClassId === 90) return [{
+      videoName: "实验课录像", courseBeginTime: "2025-09-15 08:00", courseEndTime: "2025-09-15 08:45",
+      videoId: "12", source: "videoSpace", weekNumber: 2,
+    }];
     if (command === "list_agent_references") {
       if (args.scope.source === "videoSpace" && args.scope.id === 90 && args.kind === "video") return [recording];
       return args.scope.id === 7 && args.kind === "assignment" ? [source] : [];
@@ -612,23 +653,24 @@ it("attaches a Canvas reference with @ and opens the source selected by the assi
   const input = screen.getByRole("textbox", { name: "消息" });
   enterAgentDraft(input, "什么时候交 @");
   const picker = await screen.findByRole("dialog", { name: "添加 Canvas 引用" });
-  fireEvent.mouseDown(within(picker).getByRole("combobox", { name: "课程" }));
-  expect((await screen.findAllByRole("option")).map((item) => item.textContent)).toEqual([
-    "其他课 · 2026 春", "实验课 · 2025-2026 秋",
-  ]);
-  fireEvent.click(screen.getByRole("option", { name: /实验课/ }));
-  fireEvent.mouseDown(within(picker).getByRole("combobox", { name: "类型" }));
-  fireEvent.click(await screen.findByRole("option", { name: "视频空间" }));
-  fireEvent.click(await within(picker).findByRole("button", { name: "实验课录像" }));
-  expect(canvasAgentSession.getSnapshot().draftReferences).toEqual([{ ...recording, canvasCourseId: 7 }]);
+  const search = within(picker).getByRole("combobox", { name: "搜索课程" });
+  fireEvent.keyDown(search, { key: "ArrowDown" });
+  fireEvent.keyDown(search, { key: "Enter" });
+  expect(mocks.invoke).not.toHaveBeenCalledWith("list_agent_references", expect.anything());
+  expect(mocks.invoke).not.toHaveBeenCalledWith("list_video_space_courses");
+  fireEvent.click(screen.getByRole("option", { name: "课堂录像" }));
+  const videoPicker = within(await screen.findByRole("dialog", { name: "添加 Canvas 引用" }));
+  const resource = videoPicker.getByRole("combobox", { name: "搜索课程资料" });
+  await videoPicker.findByRole("option", { name: /第2周/ });
+  fireEvent.keyDown(resource, { key: "Enter" });
+  expect(canvasAgentSession.getSnapshot().draftReferences).toMatchObject([{ ...recording, canvasCourseId: 7 }]);
   fireEvent.click(screen.getByRole("button", { name: "添加引用" }));
   const nextPicker = within(await screen.findByRole("dialog", { name: "添加 Canvas 引用" }));
-  fireEvent.mouseDown(nextPicker.getByRole("combobox", { name: "课程" }));
-  fireEvent.click(await screen.findByRole("option", { name: /实验课/ }));
-  fireEvent.mouseDown(nextPicker.getByRole("combobox", { name: "类型" }));
-  fireEvent.click(await screen.findByRole("option", { name: "作业" }));
-  fireEvent.click(await nextPicker.findByRole("button", { name: "课程报告" }));
-  expect(agentDraft(input)).toBe("什么时候交 ");
+  fireEvent.click(await nextPicker.findByRole("option", { name: /实验课/ }));
+  fireEvent.click(screen.getByRole("option", { name: "作业" }));
+  fireEvent.change(screen.getByRole("combobox", { name: "搜索课程资料" }), { target: { value: "报告" } });
+  fireEvent.click(await screen.findByRole("option", { name: "课程报告" }));
+  expect(agentDraft(input)).toMatch(/什么时候交 .*第2周.*课程报告/);
   fireEvent.click(screen.getByRole("button", { name: "发送" }));
   const citation = await screen.findByRole("button", { name: "报告要求" });
   const payload = mocks.invoke.mock.calls.find(([command]) => command === "canvas_agent_chat")![1];
@@ -640,8 +682,43 @@ it("attaches a Canvas reference with @ and opens the source selected by the assi
   expect(within(panel).getByRole("link", { name: "在原页面打开" })).toHaveAttribute("href", "/assignments?id=7&assignmentId=54");
   await waitFor(() => expect(screen.getByRole("button", { name: "添加引用" })).toBeEnabled());
   fireEvent.click(screen.getByRole("button", { name: "添加引用" }));
-  expect(within(await screen.findByRole("dialog", { name: "添加 Canvas 引用" }))
-    .getByRole("combobox", { name: "课程" })).toHaveValue("实验课 · 2025-2026 秋");
+  const courses = within(await screen.findByRole("dialog", { name: "添加 Canvas 引用" }));
+  expect(courses.getByRole("option", { selected: true })).toHaveAccessibleName(/实验课/);
+});
+
+it("opens a workspace outline from the reply and resolves its timestamp against the conversation", async () => {
+  vi.stubGlobal("__TAURI_INTERNALS__", {});
+  try {
+    const source: AgentReference = { id: "r-progress", kind: "video", label: "课堂进度",
+      scope: { source: "videoSpace", id: 7 }, recordingKey: "videoSpace:10" };
+    const file = { name: "大纲.md", directory: false, revision: "1", size: 100, modified: 0 };
+    mocks.invoke.mockImplementation(async (command) => {
+      if (command === "conversation_files") return [file];
+      if (command === "conversation_file_bytes") return new TextEncoder().encode("[学期教学进度表](#ref=r-progress&timeMs=444000)").buffer;
+      if (command === "get_agent_reference_video") return new Promise(() => {});
+      return [];
+    });
+    await canvasAgentSession.loadHistory();
+    canvasAgentSession.setDraftCourse(7);
+    canvasAgentSession.update({ messages: [{
+      id: "reply", role: "assistant", createdAt: "2026-11-21", references: [source],
+      content: "已保存 `大纲.md`。另一个路径 `../大纲.md` 不在此工作区。",
+    }] });
+    render(<MemoryRouter><CanvasAgentPage /></MemoryRouter>);
+    const open = await screen.findByRole("button", { name: "大纲.md" });
+    expect(screen.queryByRole("button", { name: "../大纲.md" })).not.toBeInTheDocument();
+    fireEvent.click(open);
+    expect(mocks.invoke).toHaveBeenCalledWith("conversation_file_bytes", expect.objectContaining({
+      name: "大纲.md", workspace: expect.objectContaining({ workspaceCourseId: 7 }),
+    }));
+    fireEvent.click(await screen.findByRole("button", { name: "学期教学进度表" }, { timeout: 5000 }));
+    expect(await screen.findByRole("progressbar", { name: "正在读取录像" })).toBeVisible();
+    expect(screen.getByTitle("00:07:24")).toBeVisible();
+    expect(mocks.invoke).toHaveBeenCalledWith("get_agent_reference_video", { scope: source.scope, recordingKey: source.recordingKey });
+  } finally {
+    cleanup();
+    vi.unstubAllGlobals();
+  }
 });
 
 it("switches back to the same recording window for a second timestamp and keeps the other window", async () => {
@@ -662,7 +739,7 @@ it("switches back to the same recording window for a second timestamp and keeps 
   fireEvent.click(screen.getByRole("button", { name: "25:35" }));
   expect(sidebar.getAllByRole("tab")).toHaveLength(2);
   expect(sidebar.getByRole("tab", { name: "DEMO207 · 第二堂课", selected: true })).toHaveAttribute("title", source.label);
-  expect(sidebar.getByText("课堂录像 · 00:25:35.670")).toBeVisible();
+  expect(sidebar.getByTitle("00:25:35.670")).toBeVisible();
   expect(sidebar.getByRole("link")).toHaveAttribute("href", "/video?courseId=7&recording=canvas%3A10&timeMs=1535670");
   expect(mocks.invoke.mock.calls.filter(([command]) => command === "get_agent_reference_video")).toHaveLength(1);
   fireEvent.click(sidebar.getByRole("button", { name: "收起引用侧栏" }));

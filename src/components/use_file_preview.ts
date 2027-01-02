@@ -16,7 +16,7 @@ type Attempt = {
 };
 
 export function useFilePreview(file: File, source: SyncedPreviewSource | undefined, options: {
-  allowCanvas: boolean; preferLocal: boolean; requestKey?: string; sourceBytes?: ArrayBuffer;
+  suspended?: boolean; allowCanvas: boolean; preferLocal: boolean; requestKey?: string; sourceBytes?: ArrayBuffer;
 }) {
   const config = useSyncExternalStore(configStore.subscribe, () => configStore.getState().config.data);
   const canSwitch = options.allowCanvas && canUseCanvas(file);
@@ -30,7 +30,7 @@ export function useFilePreview(file: File, source: SyncedPreviewSource | undefin
   const [loaded, setLoaded] = useState<PreparedFile & { id: number; prepareMs: number }>();
   const [connected, setConnected] = useState<number>();
   const prepared = loaded?.id === attempt.id ? loaded : undefined;
-  const { requestKey, sourceBytes } = options;
+  const { requestKey, sourceBytes, suspended } = options;
   useEffect(() => {
     if (requestKey === undefined) return;
     setAttempt(previous => previous.mode === "local" && !previous.error ? previous
@@ -63,7 +63,7 @@ export function useFilePreview(file: File, source: SyncedPreviewSource | undefin
   const inputs = useRef({ file, source, plaintext: config?.serve_as_plaintext, fail });
   useEffect(() => { inputs.current = { file, source, plaintext: config?.serve_as_plaintext, fail }; });
   useEffect(() => {
-    if (attempt.error) return;
+    if (suspended || attempt.error) return;
     setLoaded(undefined);
     if (attempt.mode !== "local") return;
     const controller = new AbortController();
@@ -79,7 +79,7 @@ export function useFilePreview(file: File, source: SyncedPreviewSource | undefin
       if (!signal.aborted) fail(reason instanceof Error ? reason.message : undefined);
     });
     return () => controller.abort();
-  }, [attempt, sourceBytes]);
+  }, [attempt, sourceBytes, suspended]);
 
   return {
     attempt, phase, prepared, fail, canSwitch, start, connected: connected === attempt.id,

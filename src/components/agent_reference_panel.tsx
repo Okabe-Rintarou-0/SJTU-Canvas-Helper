@@ -1,3 +1,8 @@
+import { SplitContext } from "../lib/split_context";
+import { useReferenceLocation } from "../lib/agent_reference_location";
+import { Columns2 } from "lucide-react";
+import { useContext } from "react";
+import WorkspaceReader, { type WorkspaceFile } from "./workspace_reader";
 import SidebarGrip from "./sidebar_grip";
 import { useWorkspace } from "../lib/workspace_preferences";
 import { courseNumber, courseTitle } from "../lib/course_terms";
@@ -21,9 +26,10 @@ import type { AskAboutPdf, FilePageRequest } from "./preview_pdf_question";
 const FilePreviewContent = lazy(() => import("./preview_modal").then(({ FilePreviewContent }) => ({ default: FilePreviewContent })));
 const fillWindow = { height: "100%" };
 
-export type ReferenceWindow = { key: string; reference: CanvasResourceReference; seekRequest?: string };
+export type ReferenceWindow = { key: string; reference: CanvasResourceReference | WorkspaceFile; seekRequest?: string };
 
 function ReferencedFile({ source, course, pageRequest, onAskAboutPdf, active }: {
+
   active: boolean;
   source: NonNullable<PdfExcerptReference["file"]>; course?: Course; pageRequest?: FilePageRequest; onAskAboutPdf: AskAboutPdf;
 }) {
@@ -68,8 +74,10 @@ function ReferencedAssignment({ courseId, assignmentId }: Extract<AgentReference
   </Stack>;
 }
 
-function ReferencedVideo({ reference, seekRequest, active, onClose }: {
-  reference: Extract<AgentReference, { kind: "video" }>; seekRequest?: string; active: boolean; onClose: () => void;
+function ReferencedVideo({ reference, account, seekRequest, active, onClose, onPip, onProgressTime }: {
+  onProgressTime: (key: string, seconds: number) => void;
+  account?: string;
+  reference: Extract<AgentReference, { kind: "video" }>; seekRequest?: string; active: boolean; onClose: () => void; onPip: (floating: boolean) => void;
 }) {
   const { scope, recordingKey, timeMs } = reference;
   const result = useReferencedVideo(scope.source, scope.id, recordingKey);
@@ -77,13 +85,21 @@ function ReferencedVideo({ reference, seekRequest, active, onClose }: {
   const session = useMemo(() => video && { id: recordingKey, title: video.videoName, videos: [video] }, [recordingKey, video]);
   const seconds = timeMs == null ? undefined : timeMs / 1000;
   if (result?.error) return <Alert severity="error">无法打开录像。{result.error}</Alert>;
-  if (!session) return <CircularProgress size={22} aria-label="正在读取录像" />;
-  return <VideoLibraryPlayer compact visible={active} referenceCourseId={canvasReferenceCourseId(reference)} session={session} initialKey={recordingKey}
+  if (!session) return <Stack role="status" alignItems="center" justifyContent="center" spacing={1}
+    sx={{ aspectRatio: "16/9", minHeight: 120, bgcolor: "action.hover", borderRadius: 1 }}>
+    <CircularProgress size={21} aria-label="正在读取录像" />
+    <Typography variant="body2" color="text.secondary">
+      正在查找录像…
+    </Typography>
+  </Stack>;
+  return <VideoLibraryPlayer compact onProgressTime={onProgressTime} account={account} visible={active} onPictureInPictureChange={onPip} referenceCourseId={canvasReferenceCourseId(reference)} session={session} initialKey={recordingKey}
     recordingReference={() => reference} seconds={seconds} seekRequest={seekRequest} onClose={onClose} />;
 }
 
-function ReferencedLesson({ reference, active, onClose }: {
-  reference: Extract<AgentReference, { kind: "videoLesson" }>; active: boolean; onClose: () => void;
+function ReferencedLesson({ reference, account, active, onClose, onPip, onProgressTime }: {
+  onProgressTime: (key: string, seconds: number) => void;
+  account?: string;
+  reference: Extract<AgentReference, { kind: "videoLesson" }>; active: boolean; onClose: () => void; onPip: (floating: boolean) => void;
 }) {
   const result = useReferencedLesson(reference.recordings);
   if (result?.error) return <Alert severity="error">无法打开整堂课。{result.error}</Alert>;
@@ -92,7 +108,7 @@ function ReferencedLesson({ reference, active, onClose }: {
   const first = videos.find((video) => video.playable || video.alternatives?.some((item) => item.playable)) ?? videos[0];
   return <Stack spacing={1}>
     {!!unavailable && <Alert severity="warning">有 {unavailable} 个小节暂时无法打开。</Alert>}
-    <VideoLibraryPlayer compact visible={active} referenceCourseId={canvasReferenceCourseId(reference)} session={{ id: reference.lessonId, title: reference.label, videos }}
+    <VideoLibraryPlayer compact onProgressTime={onProgressTime} account={account} visible={active} onPictureInPictureChange={onPip} referenceCourseId={canvasReferenceCourseId(reference)} session={{ id: reference.lessonId, title: reference.label, videos }}
       recordingReference={(video) => {
         const target = reference.recordings.find(item => item.recordingKey === recordingKey(video));
         return target && { ...target, kind: "video", id: "ui-video-" + target.recordingKey, label: video.videoName };
@@ -101,12 +117,16 @@ function ReferencedLesson({ reference, active, onClose }: {
   </Stack>;
 }
 
-export default function AgentReferencePanel({ windows, activeKey, visible, onSelect, onClose, onHide, overlay, conversationId, onAskAboutPdf }: {
+export default function AgentReferencePanel({ windows, activeKey, visible, onSelect, onClose, onHide, overlay, conversationId, account, onAskAboutPdf, onOpenFile, onPip }: {
+  onOpenFile: (file: WorkspaceFile) => void;
+  onPip: (key: string, floating: boolean) => void;
   windows: ReferenceWindow[]; activeKey: string; visible: boolean;
   onSelect: (key: string) => void; onClose: (key: string) => void; onHide: () => void; overlay?: boolean;
-  conversationId?: string;
+  conversationId?: string; account?: string;
   onAskAboutPdf: AskAboutPdf;
 }) {
+  const split = useContext(SplitContext);
+  const { pathname } = useReferenceLocation();
   const baseId = useId();
   const { data: courses } = useCourses();
   const courseById = useMemo(() => new Map(courses.map((course) => [course.id, course])), [courses]);
@@ -114,6 +134,7 @@ export default function AgentReferencePanel({ windows, activeKey, visible, onSel
   const tabId = (key: string) => `${baseId}-tab-${encodeURIComponent(key)}`;
   const panelId = (key: string) => `${baseId}-window-${encodeURIComponent(key)}`;
   const activeTabId = tabId(activeKey);
+  const times = useRef(new Map<string, { recording: string; seconds: number }>());
   const tabList = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const list = tabList.current;
@@ -130,7 +151,14 @@ export default function AgentReferencePanel({ windows, activeKey, visible, onSel
     onClose(key);
     if (remaining) document.getElementById(tabId(remaining.key))?.focus({ preventScroll: true });
   };
-  return <Stack component="aside" aria-label="引用预览" hidden={!visible} sx={{
+  return <Stack component="aside" aria-label="引用预览" hidden={!visible}
+    onKeyDown={event => {
+      if (event.key === "Escape" && !event.defaultPrevented && !event.nativeEvent.isComposing &&
+          !document.fullscreenElement && !document.querySelector('.MuiModal-root:not([aria-hidden="true"]),dialog[open]')) {
+        event.stopPropagation();
+        onHide();
+      }
+    }} sx={{
     position: overlay ? "absolute" : { xs: "absolute", lg: "relative" },
     inset: overlay ? "0" : { xs: "0 0 0 auto", lg: "auto" },
     gridArea: overlay ? "2 / 1 / -1 / -1" : undefined,
@@ -144,16 +172,16 @@ export default function AgentReferencePanel({ windows, activeKey, visible, onSel
       <Stack ref={tabList} role="tablist" direction="row" aria-label="引用窗口"
         sx={{ flex: 1, minWidth: 0, minHeight: 38, overflowX: "auto", scrollbarWidth: "thin" }}>
         {windows.map(({ key, reference }, index) => {
-          const courseId = canvasReferenceCourseId(reference);
+          const courseId = reference.kind === "workspace" ? undefined : canvasReferenceCourseId(reference);
           const course = courseId === undefined ? undefined : courseById.get(courseId);
           const code = course && courseNumber(course);
-          const label = course?.name && code && code.length < course.name.length
+          const label = reference.kind === "workspace" ? reference.label : course?.name && code && code.length < course.name.length
             ? reference.label.replace(course.name, () => code) : courseTitle(reference.label);
           const selected = key === activeKey;
           return <Stack role="presentation" key={key} direction="row" alignItems="center"
             sx={{ flexShrink: 0, pr: 0.25, borderBottom: 2, borderColor: selected ? "primary.main" : "transparent" }}>
             <ButtonBase role="tab" id={tabId(key)} aria-controls={panelId(key)} aria-selected={selected}
-              tabIndex={selected ? 0 : -1} title={reference.label} onClick={() => onSelect(key)}
+              tabIndex={selected ? 0 : -1} title={reference.kind === "workspace" ? reference.file.name : reference.label} onClick={() => onSelect(key)}
               onKeyDown={(event) => {
                 if (event.key === "Delete") {
                   event.preventDefault();
@@ -182,27 +210,50 @@ export default function AgentReferencePanel({ windows, activeKey, visible, onSel
       <IconButton size="small" aria-label="收起引用侧栏" onClick={onHide}><ChevronRightRoundedIcon fontSize="small" /></IconButton>
     </Stack>
     {windows.map(({ key, reference, seekRequest }) => {
+      if (reference.kind === "workspace") return <Stack key={key} id={panelId(key)} role="tabpanel" aria-labelledby={tabId(key)}
+        hidden={key !== activeKey} sx={{ flex: 1, minHeight: 0, "&[hidden]": { display: "none" } }}>
+        <WorkspaceReader reference={reference} active={visible && key === activeKey} onOpenFile={onOpenFile} onAskAboutPdf={onAskAboutPdf} />
+      </Stack>;
       const route = referenceRoute(reference);
+      const remember = (recording: string, seconds: number) => times.current.set(key, { recording, seconds });
+      const promote = () => {
+        if (!route) return;
+        const position = times.current.get(key);
+        const [path, query] = route.slice(1).split("?");
+        const params = new URLSearchParams(query);
+        if (position) {
+          params.set("timeMs", String(Math.round(position.seconds * 1000)));
+          params.set("recording", position.recording);
+        }
+        onHide();
+        split.setPage(path + "?" + params);
+      };
       const excerpt = reference.kind === "pdfExcerpt" ? reference : undefined;
       const fileSource = reference.kind === "file" ? reference : excerpt?.file;
       const page = reference.kind === "file" ? reference.page : excerpt?.startPage;
-      const pageRequest = page === undefined ? undefined : { page, key: seekRequest ?? reference.id };
+      const sheet = reference.kind === "file" ? reference.sheet : excerpt?.sheet;
+      const pageRequest = page || sheet ? { page: page ?? 1, sheet, key: seekRequest ?? reference.id } : undefined;
       return <Stack key={key} id={panelId(key)} role="tabpanel" aria-labelledby={tabId(key)} hidden={key !== activeKey}
         sx={{ flex: 1, minHeight: 0, "&[hidden]": { display: "none" } }}>
         <Stack direction="row" justifyContent="space-between" alignItems="center" gap={1} sx={{ px: 1.5, pt: 0.75 }}>
-          <Typography variant="caption" color="text.secondary">
+          <Typography variant="caption" color="text.secondary" title={reference.kind === "video" ?
+            reference.timeMs == null ? "整节录像" : formatVideoTimestamp(reference.timeMs / 1000) : undefined}>
             {REFERENCE_KINDS[reference.kind]}
-            {reference.kind === "video" && reference.timeMs != null && ` · ${formatVideoTimestamp(reference.timeMs / 1000)}`}
             {excerpt && ` · ${pdfExcerptPageLabel(excerpt)}`}
+            {reference.kind === "file" && sheet && " " + sheet}
             {reference.kind === "file" && page !== undefined && ` · 第 ${page} 页`}
           </Typography>
-          {route && <Button component={RouterLink} to={route} state={conversationId ? { agentConversationId: conversationId } : undefined}
+          <Stack direction="row" alignItems="center" flexWrap="wrap" justifyContent="end">
+          {route && split.openCompanion && pathname !== route.split("?")[0] && <Button size="small" startIcon={<Columns2 size={15} />}
+            onClick={promote}>{split.open ? "在" + split.peerLabel + "打开" : "分屏打开"}{REFERENCE_KINDS[reference.kind]}</Button>}
+          {route && !split.openCompanion && <Button component={RouterLink} to={route} state={conversationId ? { agentConversationId: conversationId } : undefined}
             onClick={(event) => {
               if (overlay && event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) onHide();
             }}
             endIcon={<OpenInNewRoundedIcon />} size="small">
             在原页面打开
           </Button>}
+          </Stack>
         </Stack>
         {excerpt && <Box component="details" open={fileSource ? undefined : true} sx={{ px: 1.5, py: 0.5 }}>
           <Typography component="summary" variant="caption" sx={{ cursor: "pointer" }}>查看摘录</Typography>
@@ -215,10 +266,10 @@ export default function AgentReferencePanel({ windows, activeKey, visible, onSel
           {fileSource && <ReferencedFile active={visible && key === activeKey} source={fileSource} course={fileSource.courseId === null ? undefined : courseById.get(fileSource.courseId)}
             pageRequest={pageRequest} onAskAboutPdf={onAskAboutPdf} />}
           {reference.kind === "assignment" && <ReferencedAssignment {...reference} />}
-          {reference.kind === "video" && <ReferencedVideo reference={reference} seekRequest={seekRequest}
-            active={visible && key === activeKey} onClose={() => onClose(key)} />}
-          {reference.kind === "videoLesson" && <ReferencedLesson reference={reference}
-            active={visible && key === activeKey} onClose={() => onClose(key)} />}
+          {reference.kind === "video" && <ReferencedVideo account={account} reference={reference} seekRequest={seekRequest}
+            active={visible && key === activeKey} onProgressTime={remember} onPip={floating => onPip(key, floating)} onClose={() => onClose(key)} />}
+          {reference.kind === "videoLesson" && <ReferencedLesson account={account} reference={reference}
+            active={visible && key === activeKey} onProgressTime={remember} onPip={floating => onPip(key, floating)} onClose={() => onClose(key)} />}
           {reference.kind === "syllabus" && <SyllabusContent courseId={reference.courseId} compact />}
         </Box>
       </Stack>;

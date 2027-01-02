@@ -21,30 +21,51 @@ export function selectionAnchor(container: HTMLElement, range: Range, halfButton
   return { left: container.scrollLeft + left, top: container.scrollTop + top };
 }
 
-export function useSelectionAction<T>(containerRef: RefObject<HTMLDivElement>, read: (container: HTMLElement) => T | undefined) {
+export function useSelectionAction<T>(containerRef: RefObject<HTMLDivElement>, read: (container: HTMLElement) => T | undefined, waitForRelease = false) {
   const [selected, setSelected] = useState<T>();
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
     const doc = container.ownerDocument;
     let frame: number | undefined;
+    let selecting = false;
+    const down = (event: PointerEvent) => {
+      if (event.button !== 0 || (event.target as Element)?.closest("button")) return;
+      selecting = true;
+      setSelected(undefined);
+    };
+    const release = () => {
+      if (!selecting) return;
+      selecting = false;
+      update();
+    };
     const update = () => {
-      if (frame !== undefined) return;
+      if (selecting || frame !== undefined) return;
       frame = requestAnimationFrame(() => {
         frame = undefined;
-        setSelected(read(container));
+        if (!selecting) setSelected(read(container));
       });
     };
     update();
+    if (waitForRelease) {
+      container.addEventListener("pointerdown", down, true);
+      doc.addEventListener("pointerup", release, true);
+      doc.addEventListener("pointercancel", release, true);
+      window.addEventListener("blur", release);
+    }
     doc.addEventListener("selectionchange", update);
     doc.addEventListener("scroll", update, { passive: true, capture: true });
     window.addEventListener("resize", update);
     return () => {
+      container.removeEventListener("pointerdown", down, true);
+      doc.removeEventListener("pointerup", release, true);
+      doc.removeEventListener("pointercancel", release, true);
+      window.removeEventListener("blur", release);
       doc.removeEventListener("selectionchange", update);
       doc.removeEventListener("scroll", update, true);
       window.removeEventListener("resize", update);
       if (frame !== undefined) cancelAnimationFrame(frame);
     };
-  }, [containerRef, read]);
+  }, [containerRef, read, waitForRelease]);
   return [selected, setSelected] as const;
 }

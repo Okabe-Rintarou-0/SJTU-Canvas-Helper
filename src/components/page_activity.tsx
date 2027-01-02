@@ -1,5 +1,6 @@
 import { Box, CircularProgress, Portal } from "@mui/material";
 import { useCallback, useContext, useState, type PropsWithChildren } from "react";
+import { floatingNoticeSx } from "../lib/feedback";
 import { PaneSurface } from "../lib/split_context";
 import { Registry, usePageActivity, type Activity, type Register } from "../lib/page_activity";
 
@@ -37,8 +38,8 @@ function Indicator({ label, detail }: Activity) {
         ...(!surface && { "body:has(nav[data-placement=side]) &": { left: { xs: 64, sm: 88 } } }),
         zIndex: (theme) => theme.zIndex.appBar - 1, pointerEvents: "none",
         display: "flex", alignItems: "center", gap: 1, px: 1.5, py: 0.75,
-        maxWidth: surface ? "calc(100% - 40px)" : "calc(100% - 108px)", borderRadius: 6, bgcolor: "background.paper",
-        color: "text.secondary", boxShadow: 2, typography: "caption",
+        maxWidth: surface ? "calc(100% - 40px)" : "calc(100% - 108px)", ...floatingNoticeSx,
+        color: "text.secondary", typography: "body2", fontSize: 13, lineHeight: 1.5,
         animation: "activity-enter 160ms ease 600ms both",
         "@keyframes activity-enter": { from: { opacity: 0 }, to: { opacity: 1 } },
       }}>

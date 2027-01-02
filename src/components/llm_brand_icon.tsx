@@ -64,7 +64,7 @@ function modelFamily(name: string, id = "") {
   }
 }
 
-export function ModelIcon({ name, id }: { name: string; id?: string }) {
+export function ModelIcon({ name, id, size = 18 }: { name: string; id?: string; size?: number }) {
   const family = modelFamily(name, id);
-  return family ? <LlmBrandIcon provider={family} size={18} /> : <MemoryRoundedIcon sx={{ fontSize: 18, flexShrink: 0 }} />;
+  return family ? <LlmBrandIcon provider={family} size={size} /> : <MemoryRoundedIcon sx={{ fontSize: size, flexShrink: 0 }} />;
 }

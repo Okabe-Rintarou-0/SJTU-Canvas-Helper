@@ -1,11 +1,13 @@
+import WorkspaceHints, { hintStyle } from "./components/workspace_hints";
 import { CssBaseline, GlobalStyles } from "@mui/material";
 import { alpha, createTheme, darken, getContrastRatio, lighten, ThemeProvider } from "@mui/material/styles";
-import { lazy, Suspense, useMemo } from "react";
+import { lazy, Suspense, useLayoutEffect, useMemo } from "react";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 
 import AppRouter from "./components/router";
 import "./css/global.css";
 import { useConfigSelector } from "./lib/hooks";
+import { noticeIcons } from "./lib/feedback";
 import { AppMessageProvider } from "./lib/message";
 import { UpdateNoticeProvider } from "./lib/update_notice";
 import { useAppZoom } from "./lib/app_zoom";
@@ -20,8 +22,13 @@ function App() {
   const standalone = "__TAURI_INTERNALS__" in window && getCurrentWebviewWindow().label.startsWith("local-preview-");
   const config = useConfigSelector((state) => state.config.data);
 
+  const mode = (config?.theme ?? document.documentElement.dataset.theme) === "dark" ? "dark" : "light";
+  // The fixed workspace exposes the root canvas, including during unsaved previews.
+  useLayoutEffect(() => {
+    document.documentElement.dataset.theme = mode;
+  }, [mode]);
+
   const muiTheme = useMemo(() => {
-    const mode = (config?.theme ?? document.documentElement.dataset.theme) === "dark" ? "dark" : "light";
     const accent = config?.color_primary ?? DEFAULT_PRIMARY;
     const dark = mode === "dark";
     // Keep custom hues readable on the page, including the default bright green.
@@ -307,20 +314,42 @@ function App() {
           },
         },
         MuiTooltip: {
+          defaultProps: { enterDelay: 420, enterNextDelay: 220, leaveDelay: 100 },
           styleOverrides: {
-            tooltip: {
-              borderRadius: 8,
-              fontSize: 12,
-            },
+            tooltip: hintStyle(dark),
+            arrow: { color: dark ? "#353a43" : "#282e37" },
           },
         },
         MuiAlert: {
+          defaultProps: {
+            closeText: "关闭提示",
+            iconMapping: {
+              info: <noticeIcons.info size={18} />, success: <noticeIcons.success size={18} />,
+              warning: <noticeIcons.warning size={18} />, error: <noticeIcons.error size={18} />,
+            },
+          },
           styleOverrides: {
-            root: {
-              borderRadius: 8,
+            root: ({ theme, ownerState }) => {
+              const tone = theme.palette[ownerState.color ?? ownerState.severity ?? "success"].main;
+              return {
+                borderRadius: 10, padding: "6px 12px", gap: 9, alignItems: "center",
+                ...(ownerState.variant === "standard" && {
+                  backgroundColor: alpha(tone, dark ? 0.09 : 0.045), color: textPrimary,
+                  border: "1px solid " + alpha(tone, dark ? 0.26 : 0.19),
+                  "& .MuiAlert-icon": { color: dark ? lighten(tone, 0.18) : darken(tone, 0.18) },
+                }),
+              };
+            },
+            icon: { margin: 0, padding: 0, opacity: 1, flexShrink: 0, alignItems: "center" },
+            message: { padding: "3px 0", minWidth: 0, lineHeight: 1.55, overflowWrap: "anywhere" },
+            action: {
+              padding: 0, marginRight: -5, alignItems: "center", flexShrink: 0, gap: 4,
+              "& .MuiButton-root": { minWidth: 0, fontSize: 13, padding: "4px 8px", color: primary },
+              "& .MuiIconButton-root": { color: textSecondary, padding: 6 },
             },
           },
         },
+        MuiAlertTitle: { styleOverrides: { root: { fontSize: 14, fontWeight: 600, marginBottom: 2 } } },
         MuiSkeleton: {
           styleOverrides: {
             root: {
@@ -330,11 +359,12 @@ function App() {
         },
       },
     });
-  }, [config?.color_primary, config?.theme]);
+  }, [config?.color_primary, mode]);
 
   return (
     <ThemeProvider theme={muiTheme}>
       <CssBaseline enableColorScheme />
+      <WorkspaceHints />
       <GlobalStyles
         styles={{
           "::selection": {

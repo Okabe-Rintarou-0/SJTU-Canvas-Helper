@@ -90,7 +90,23 @@ export default memo(function CourseSelect({
   const selectedCourse =
     formattedCourses.find((course) => course.id === value) ?? null;
 
-  const title = asTitle && selectedCourse ? courseTitle(selectedCourse.name) : "";
+  const selectedLabel = (option: typeof formattedCourses[number]) => {
+    const name = courseTitle(option.name);
+    const peers = formattedCourses.filter(item => item.id !== option.id && courseTitle(item.name) === name);
+    if (!peers.length) return name;
+    const parts = [name];
+    let remaining = peers;
+    for (const key of ["termLabel", "number", "teacherLabel", "sourceLabel"] as const) {
+      const value = option[key];
+      if (!value || remaining.every(other => other[key] === value)) continue;
+      parts.push(value);
+      remaining = remaining.filter(other => other[key] === value);
+      if (!remaining.length) break;
+    }
+    if (remaining.length) parts.push("#" + option.id);
+    return parts.join(" ");
+  };
+  const title = asTitle && selectedCourse ? selectedLabel(selectedCourse) : "";
   const hasCourses = courses.length > 0;
   const theme = useTheme();
 
@@ -133,7 +149,7 @@ export default memo(function CourseSelect({
         event.defaultMuiPrevented = true;
         if (!event.repeat) star.click();
       }}
-      getOptionLabel={(option) => title ? courseTitle(option.name) : option.label}
+      getOptionLabel={selectedLabel}
       getOptionKey={(option) => option.id}
       isOptionEqualToValue={(option, currentValue) => option.id === currentValue.id}
       noOptionsText="暂无可用课程"
